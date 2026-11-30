@@ -1,6 +1,6 @@
 ---
 title: Implementing a v2 client
-description: Design client recovery around durable intent records, replay deadlines, Operations, generations, and authorization changes.
+description: Follow a v2 Resource over HTTP, then build a client that preserves intent and recovers after lost responses.
 prev:
   text: Getting started
   link: /start/
@@ -11,7 +11,102 @@ next:
 
 # Implementing a v2 client {#client}
 
-This guide is for building a v2 client; the Takoform Go client, [`hostclient`](https://pkg.go.dev/github.com/tako0614/takoform/hostclient), speaks v1. Read a v2 Host's [Discovery](/glossary#discovery) response for `baseUrl`, authentication guidance, and `replayWindowSeconds` (the [replay window](/glossary#replay-window)); build each request from the Form specification at its exact URL. Check `support`, whether a request is admissible, and each operation's outcome as separate facts. Whether you may change a Space is settled per change, by the Host's answer to that change, acceptance or a `401`, `403`, or `404`: a [preview](/spec/host-api/v2/http#previews), where advertised, is only advice, and Resource and Offering lists show only what you may see, so an empty one proves nothing.
+This guide is for building a v2 client; the Takoform Go client, [`hostclient`](https://pkg.go.dev/github.com/tako0614/takoform/hostclient), speaks v1. Follow one Resource over HTTP first, then record each intended change before sending it and decide what to do when a response is lost. The [HTTP API](/spec/host-api/v2/http) settles exact wire behavior; the Form at its exact URL defines the Resource-specific `spec` and observations.
+
+## Follow one Resource over HTTP {#request-path}
+
+This abbreviated trace uses a fictional Host and [KeyValueEntry Form](/spec/host-api/v2/forms#key-value-entry). It omits response fields and headers; the [complete transcript](/spec/host-api/v2/examples) shows every message. The Host operator supplies a real origin, authentication, and Space. The Form author supplies the exact Form URL.
+
+First read [Discovery](/spec/host-api/v2/http#discovery) without credentials. Use its `baseUrl`, authentication documentation, and `replayWindowSeconds`; then ask that Host about the exact Form URL. A positive `support` answer reports implementation, not permission or capacity.
+
+```http
+GET /.well-known/takoform/v2 HTTP/1.1
+Host: host.example
+
+HTTP/1.1 200 OK
+{"baseUrl":"https://host.example/apis/forms.takoform.com/v2","limits":{"replayWindowSeconds":86400}}
+```
+
+```http
+GET /apis/forms.takoform.com/v2/support?form=https%3A%2F%2Fforms.publisher.example%2Fkey-value-entry%2F1.0.0 HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+
+HTTP/1.1 200 OK
+{"supported":true}
+```
+
+For one new intent, save the request and a fresh key before sending. The Host returns an Operation, not a completed Resource. In this example its body names `op_create_1` and Resource UID `r_1`.
+
+```http
+POST /apis/forms.takoform.com/v2/resources HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+Content-Type: application/json
+Idempotency-Key: 946eec36-4a6a-41de-8f3c-e83d2c58c246
+
+{"form":"https://forms.publisher.example/key-value-entry/1.0.0","space":"default","name":"greeting","spec":{"key":"greeting","value":"hello"}}
+
+HTTP/1.1 202 Accepted
+Location: https://host.example/apis/forms.takoform.com/v2/operations/op_create_1
+Retry-After: 1
+
+{"id":"op_create_1","resourceUid":"r_1","status":"queued"}
+```
+
+After `Retry-After`, read that Operation until it is terminal, then read `r_1`. `status: succeeded` means the Form-defined action finished; compare Resource `generation` and `observedGeneration` to see what the Host verified. Neither result alone is a general application-health signal.
+
+```http
+GET /apis/forms.takoform.com/v2/operations/op_create_1 HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+
+HTTP/1.1 200 OK
+{"id":"op_create_1","resourceUid":"r_1","status":"succeeded","effect":"complete"}
+```
+
+```http
+GET /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+
+HTTP/1.1 200 OK
+{"uid":"r_1","generation":1,"observedGeneration":1,"observed":{"entryExists":true,"key":"greeting","value":"hello"}}
+```
+
+Delete is a **new** intent. Use the generation just read, here `1`, and a new key. Once acknowledged, follow `op_delete_1` to success; a later Resource `404` or `410` by itself does not prove the backend effect.
+
+```http
+DELETE /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+Idempotency-Key: e1a20f10-0ac6-491d-b665-04de19f965f4
+Takoform-Expected-Generation: 1
+
+HTTP/1.1 202 Accepted
+Location: https://host.example/apis/forms.takoform.com/v2/operations/op_delete_1
+Retry-After: 1
+
+{"id":"op_delete_1","resourceUid":"r_1","status":"queued"}
+```
+
+If the Delete response disappears, repeat that **same DELETE request**, including the key and generation, while the original replay window remains open. If still authorized, a still-running Operation may again produce `202` with the same `Location`; a settled one produces `200` with that Operation. Do not choose another key to test whether deletion happened. After the window, use known Operation and Resource evidence to reconcile instead of blindly resending.
+
+```http
+DELETE /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+Host: host.example
+Authorization: Bearer <host-credential>
+Idempotency-Key: e1a20f10-0ac6-491d-b665-04de19f965f4
+Takoform-Expected-Generation: 1
+
+HTTP/1.1 202 Accepted
+Location: https://host.example/apis/forms.takoform.com/v2/operations/op_delete_1
+Retry-After: 1
+
+{"id":"op_delete_1","resourceUid":"r_1","status":"queued"}
+```
+
+The same replay rule applies to Create and Update. Read the [full examples](/spec/host-api/v2/examples) for update, conflicts, and failure branches before implementing them.
 
 ## Record intent before sending {#intent}
 

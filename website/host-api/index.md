@@ -1,6 +1,6 @@
 ---
 title: Implementing Host API v2
-description: Design the durability boundary that keeps Resources, Operations, and retry records coherent across restarts.
+description: Follow a v2 Host request path, then design durable acceptance, observation, replay, and restart recovery.
 prev:
   text: Guides by role
   link: /guides/
@@ -11,7 +11,33 @@ next:
 
 # Implementing Host API v2 {#host-api}
 
-This is design guidance, not a reference Host implementation. A v2 Host manages more than HTTP responses: it owns accepted work, Resource generations, and the state verified at its execution target. This guide focuses on the durability boundary, then shows how to check a running Host against the Takoform repository's baseline probe. The [HTTP API](/spec/host-api/v2/http) is the source for exact paths, statuses, and retention requirements.
+This guide starts with one Resource's HTTP path, then explains the durable records behind each response and how to check a running Host. It is design guidance, not a reference implementation. The [HTTP API](/spec/host-api/v2/http) defines exact paths, statuses, and retention; each exact Form defines its Resource's behavior.
+
+## Trace one Resource through the Host {#request-path}
+
+The request lines below follow the fictional [KeyValueEntry Form](/spec/host-api/v2/forms#key-value-entry) on `host.example`. They omit headers and bodies; the [Client guide](/client/#request-path) shows short exchanges, and the [full examples](/spec/host-api/v2/examples) show complete messages. `{root}` in the HTTP contract is Discovery's `baseUrl`, here `/apis/forms.takoform.com/v2`.
+
+```http
+GET /.well-known/takoform/v2 HTTP/1.1
+GET /apis/forms.takoform.com/v2/support?form=https%3A%2F%2Fforms.publisher.example%2Fkey-value-entry%2F1.0.0 HTTP/1.1
+POST /apis/forms.takoform.com/v2/resources HTTP/1.1
+GET /apis/forms.takoform.com/v2/operations/op_create_1 HTTP/1.1
+GET /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+DELETE /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+DELETE /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
+```
+
+| Request | What the Host must keep separate |
+| --- | --- |
+| Discovery | Return the v2 API root, authentication guidance, capabilities, and replay window. Discovery does not assert support for any Form. |
+| `support` for the exact Form URL | Report technical implementation of that Form; admission still depends on the principal, input, references, and current conditions. |
+| Create with a new `Idempotency-Key` | Validate and durably accept one Resource UID, generation 1, Operation, and replay mapping before any backend effect. Return that Operation with `Location`; an unfinished response is `202` with `Retry-After`. |
+| Operation GET | Read progress of the accepted change. Polling does not dispatch another backend request. |
+| Resource GET | Return accepted `spec` and the last verified `observed`, `observedGeneration`, and `observedAt`; a successful Operation is not a universal health check. |
+| Admissible Delete with a new key and `Takoform-Expected-Generation: 1` | Accept another Operation on the same UID; remove only what the Form declares owned and keep the name reserved until deletion completes. |
+| The identical Delete after a lost response | Check the original key before deciding that the UID is busy or gone. For an authorized replay within retention, return the original delete Operation, never a second deletion. |
+
+That last request is a replay, not new intent. If the first Delete response was lost, the client sends the **same** method, path, key, generation, and body (none here). A still-running original may return `202`; a settled one returns `200`. Both name the same Operation. The Host's replay mapping and execution correspondence must survive a process restart. The [retry contract](/spec/host-api/v2/http#retry) defines equality and retention; the [Client guide](/client/#request-path) shows the actual headers.
 
 ## Make acceptance one durable fact {#acceptance}
 
