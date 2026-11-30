@@ -377,7 +377,12 @@ export default defineConfig({
     ["link", { rel: "icon", href: "data:," }],
     ["meta", { property: "og:type", content: "website" }],
     ["meta", { property: "og:site_name", content: "Takoform" }],
-    ["meta", { name: "twitter:card", content: "summary" }],
+    ["meta", { property: "og:image", content: "https://takoform.com/og.png" }],
+    ["meta", { property: "og:image:width", content: "1200" }],
+    ["meta", { property: "og:image:height", content: "630" }],
+    ["meta", { property: "og:image:alt", content: "Takoform — Host API v2 specification for resource management." }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ["meta", { name: "twitter:image", content: "https://takoform.com/og.png" }],
     ["meta", { name: "color-scheme", content: "light dark" }],
   ],
   // VitePress takes <meta name="description"> from pageData.description, so the

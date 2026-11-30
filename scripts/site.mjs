@@ -152,6 +152,7 @@ const REQUIRED_HAND_AUTHORED_PAGE_SOURCES = HAND_AUTHORED_PAGE_SOURCES;
 export const HAND_AUTHORED_PUBLIC_FILES = Object.freeze([
   `${SITE_PUBLIC_ROOT}/_headers`,
   `${SITE_PUBLIC_ROOT}/_redirects`,
+  `${SITE_PUBLIC_ROOT}/og.png`,
   `${SITE_PUBLIC_ROOT}/robots.txt`,
 ]);
 

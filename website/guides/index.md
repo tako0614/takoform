@@ -12,10 +12,10 @@ Each role has one path: start with the guide pages, then read the normative text
 
 ## Users {#users}
 
-You call a Host's API, directly or through a tool that explicitly supports v2.
+You call a Host's API directly over HTTP (`curl`) or through a Terraform / OpenTofu Provider that explicitly supports v2 and the exact Form URLs you need.
 
-1. [Getting started](/start/): one Resource from Discovery to delete.
-2. [Using v2](/use/): check the Host and the exact Form, then choose how to call the API.
+1. [Getting started](/start/): one Resource from Discovery and `support` to create, update, and delete.
+2. [Using v2](/use/): verify your Host and exact Form URL, run copyable `curl` commands, or choose a v2-compatible Terraform / OpenTofu Provider.
 3. [Request/response examples](/spec/host-api/v2/examples): lost responses, conflicts, and partial failure.
 4. [HTTP API](/spec/host-api/v2/http): the normative requests and responses.
 
@@ -46,4 +46,4 @@ You run the server that implements Forms and serves the Host API.
 
 ## Moving from v1 {#migration}
 
-v2 does not require packages or Snapshots, and the specification does not automatically convert them. Check the product that owns existing Resources or Providers for its migration plan. The [v2 migration guide](/spec/host-api/v2/migration) explains questions to resolve; the [frozen v1 specification](/spec/host-api/v1) retains the earlier contract.
+v2 does not use v1 Form Packages or Snapshots, and the specification does not automatically convert existing v1 Resources or client state. Check the product that manages your existing Resources or Terraform / OpenTofu workspaces for its migration plan. The [v2 migration guide](/spec/host-api/v2/migration) lists the questions to resolve; [v1 documentation](/v1/) and the [frozen v1 specification](/spec/host-api/v1) retain the earlier contract.

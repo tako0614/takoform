@@ -34,4 +34,4 @@ sources are linked from their specification pages. Previously published
 
 - [Schema index](/schemas/)
 - [Source code](https://github.com/tako0614/takoform)
-- [Takoform Provider for OpenTofu / Terraform](https://github.com/tako0614/terraform-provider-takoform/blob/main/README.md#choose-a-provider-version)
+- [Takoform Provider for OpenTofu / Terraform](https://github.com/tako0614/terraform-provider-takoform/blob/main/README.md#current-path-host-api-v2) (verify exact Registry availability, Host API version, and supported Form URLs; v4 state is not automatically migrated to v5)

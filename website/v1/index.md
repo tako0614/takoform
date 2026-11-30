@@ -71,4 +71,4 @@ To author a v1 Form Package, write the Form Definition, then build and verify th
 
 - [Schema index](/schemas/) — Published JSON schemas.
 - [Conformance](/spec/conformance) and [verification tools](/conformance/) — What checks cover and where they stop.
-- [Takoform Provider versions](https://github.com/tako0614/terraform-provider-takoform/blob/main/README.md#choose-a-provider-version) — Which OpenTofu / Terraform Provider version speaks your Host API version.
+- [Takoform Provider versions](https://github.com/tako0614/terraform-provider-takoform/blob/main/README.md#current-path-host-api-v2) — Which OpenTofu / Terraform Provider version speaks your Host API version (4.x targets v1; 5.x targets Host API v2 and does not automatically migrate v4 state; verify exact Registry availability before pinning).

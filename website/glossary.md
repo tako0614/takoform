@@ -71,7 +71,7 @@ An Operation's `status` is `queued`, `running`, `waiting_input`, or `reconciling
 
 ## Idempotency-Key {#idempotency-key}
 
-A client-provided key that identifies retries of the same request. A retry using the key must preserve the original request contents.
+A client-provided key that identifies retries of the same request. Reuse the exact same key (and identical request body and headers) only when retrying a lost response for that same operation within the [replay window](/glossary#replay-window); generate a fresh key for every new create, update, or delete.
 
 ## replay window {#replay-window}
 

@@ -108,7 +108,7 @@ describe("takoform.com site derivation", () => {
     expect(useShellBlocks.some((block) => block.includes("-X POST") && block.includes("CREATE_KEY=")),
       "rerunning the Using v2 create command keeps its key").toBe(false);
     for (const page of ["website/v1/index.md", "website/site.md"]) {
-      expect(readFileSync(page, "utf8"), `${page} links the Provider's version table`).toContain("README.md#choose-a-provider-version");
+      expect(readFileSync(page, "utf8"), `${page} links the Provider's version table`).toContain("README.md#current-path-host-api-v2");
     }
     expect(authoring.indexOf("{#publish}"), "publishing comes before checking a Host").toBeLessThan(authoring.indexOf("{#check}"));
     // The shell walkthrough reads only variables it sets and uses every one,
@@ -1245,6 +1245,7 @@ or identity they call “current” is the one in Host API v1.
       expect.arrayContaining([
         "website/public/_headers",
         "website/public/_redirects",
+        "website/public/og.png",
         "website/public/robots.txt",
       ]),
     );
@@ -1258,6 +1259,7 @@ or identity they call “current” is the one in Host API v1.
           "website/glossary.md",
           "website/public/_headers",
           "website/public/_redirects",
+          "website/public/og.png",
           "website/public/robots.txt",
         ],
         new Set(),
@@ -1279,9 +1281,26 @@ or identity they call “current” is the one in Host API v1.
       { rel: "icon", href: "data:," },
     ]);
     expect(config.themeConfig?.logo).toBeUndefined();
-    expect(config.head.some(([, attrs]) =>
-      /^(?:og:image|twitter:image)(?::|$)/u.test(attrs.property ?? attrs.name ?? ""),
-    )).toBe(false);
+    expect(config.head).toContainEqual([
+      "meta",
+      { property: "og:image", content: "https://takoform.com/og.png" },
+    ]);
+    expect(config.head).toContainEqual([
+      "meta",
+      { property: "og:image:width", content: "1200" },
+    ]);
+    expect(config.head).toContainEqual([
+      "meta",
+      { property: "og:image:height", content: "630" },
+    ]);
+    expect(config.head).toContainEqual([
+      "meta",
+      { name: "twitter:card", content: "summary_large_image" },
+    ]);
+    expect(config.head).toContainEqual([
+      "meta",
+      { name: "twitter:image", content: "https://takoform.com/og.png" },
+    ]);
     expect(inspectPublishedSourceAllowlist(
       ["website/public/favicon.svg", "website/public/social-card.png"], new Set(),
     )).toHaveLength(2);
