@@ -16,21 +16,22 @@ const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_COMMIT = "fedcba9876543210fedcba9876543210fedcba98";
 const VERSION = "v1.1.0";
 
-function releaseBody(version, overrides = {}) {
+function releaseBody(version, overrides = {}, repository = CORE_RELEASE.githubRepository) {
   return JSON.stringify({
     tag_name: version,
     name: `Takoform Core ${version}`,
     draft: false,
     prerelease: false,
-    html_url: `https://github.com/${CORE_RELEASE.githubRepository}/releases/tag/${version}`,
-    tarball_url: `${CORE_RELEASE.githubApi}/repos/${CORE_RELEASE.githubRepository}/tarball/${version}`,
-    zipball_url: `${CORE_RELEASE.githubApi}/repos/${CORE_RELEASE.githubRepository}/zipball/${version}`,
+    html_url: `https://github.com/${repository}/releases/tag/${version}`,
+    tarball_url: `${CORE_RELEASE.githubApi}/repos/${repository}/tarball/${version}`,
+    zipball_url: `${CORE_RELEASE.githubApi}/repos/${repository}/zipball/${version}`,
     ...overrides,
   });
 }
 
 function fixture({
   published = false,
+  repository = CORE_RELEASE.githubRepository,
   tag = published,
   tagCommit = COMMIT,
   tagReadbacks,
@@ -40,6 +41,7 @@ function fixture({
   releaseTitle = `Takoform Core ${version}`,
 } = {}) {
   const calls = [];
+  const publicOrigin = "https://github.com/" + repository + ".git";
   let tagCreated = tag;
   let releaseCreated = published;
   let mainRead = 0;
@@ -51,7 +53,7 @@ function fixture({
       return { status: 0, stdout: `${ROOT}\n`, stderr: "" };
     }
     if (command === "git" && args.join(" ") === "remote get-url origin") {
-      return { status: 0, stdout: "https://github.com/tako0614/takoform.git\n", stderr: "" };
+      return { status: 0, stdout: publicOrigin + "\n", stderr: "" };
     }
     if (command === "git" && args[0] === "status") {
       return { status: 0, stdout: "", stderr: "" };
@@ -61,7 +63,7 @@ function fixture({
     }
     if (
       command === "git" &&
-      args.join(" ") === `ls-remote --heads ${CORE_RELEASE.publicOrigin} refs/heads/main`
+      args.join(" ") === `ls-remote --heads ${publicOrigin} refs/heads/main`
     ) {
       const mainCommit = mainCommits[Math.min(mainRead, mainCommits.length - 1)];
       mainRead += 1;
@@ -111,7 +113,7 @@ function fixture({
     releaseRequests.push(releaseCreated);
     return {
       status: releaseCreated ? 200 : 404,
-      body: releaseCreated ? releaseBody(version, { name: releaseTitle }) : "Not Found",
+      body: releaseCreated ? releaseBody(version, { name: releaseTitle }, repository) : "Not Found",
     };
   };
   return { calls, releaseRequests, run, request };
@@ -555,4 +557,16 @@ describe("minimal Core release", () => {
       "not one stable Core source release",
     );
   });
+});
+
+test("uses the company GitHub release repository and preserves the Go module address", async () => {
+  const f = fixture({ repository: "takos-inc/takoform" });
+  const result = await runCoreRelease(parseCoreReleaseArgs([VERSION]), {
+    root: ROOT,
+    run: f.run,
+    request: f.request,
+  });
+  expect(result.goModule).toBe("github.com/tako0614/takoform@" + VERSION);
+  expect(result.releaseURL).toBe("https://github.com/takos-inc/takoform/releases/tag/" + VERSION);
+  expect(f.calls.find((call) => call.command === "gh")?.args).toContain("takos-inc/takoform");
 });
