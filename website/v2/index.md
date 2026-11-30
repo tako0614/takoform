@@ -1,45 +1,45 @@
 ---
 title: Host API v2
-description: Read the Host API v2 specification, concepts and implementation guides.
+description: Identify the published Host API v2 specification, cite its English sections, and find implementation and conformance guidance.
 ---
 
 # Host API v2 {#v2}
 
-Host API v2 is a shared HTTP contract for creating, reading, updating, and deleting Resources managed by a Host. A Form defines Resource-specific meaning; the Host implements the Form; and the client operates with both in view.
+Host API v2 is the published common HTTP specification identified by `forms.takoform.com/v2`. Its standard API root is `/apis/forms.takoform.com/v2`; a client uses the actual `baseUrl` returned by the Host's [Discovery](/spec/host-api/v2/http#discovery). The API defines how a Host manages Resources; each exact Form URL defines the Resource-specific contract. A client needs both.
 
-## Read the specification {#chapters}
+## Read the specification and cite sections {#chapters}
 
-- [Overview and concepts](/spec/host-api/v2/) — Form, Host, Resource, Operation, and ownership boundaries.
-- [HTTP API](/spec/host-api/v2/http) — Discovery, requests/responses, authorization, generations, retries, and errors.
-- [Form requirements](/spec/host-api/v2/forms) — Resource-specific meaning that Form authors specify.
-- [Request-to-delete examples](/spec/host-api/v2/examples) — A non-normative transcript with a fictional Host and Form.
-- [Migration from v1](/spec/host-api/v2/migration) — Questions for an explicit product migration, not an automatic conversion procedure.
+The three English documents below are the normative specification. Their bytes are named by the [v2 freeze record](https://github.com/tako0614/takoform/blob/main/spec/host-api/v2.freeze.json). This `/v2/` entry and the implementation guides can improve without changing those requirements.
 
-The overview, HTTP API, and Form requirements are normative. Examples and migration guidance explain the specification.
+| Document | Find requirements for | English source |
+| --- | --- | --- |
+| [Overview and concepts](/spec/host-api/v2/) | Terms, Form and Host responsibilities, identity, compatibility, and [conformance claims](/spec/host-api/v2/#conformance) | [Source](/_source/host-api/v2/README.md.txt) |
+| [HTTP API](/spec/host-api/v2/http) | [Endpoint index](/spec/host-api/v2/http#endpoints), requests, authorization, generations, [retries](/spec/host-api/v2/http#retry), errors, and [Host conformance](/spec/host-api/v2/http#conformance) | [Source](/_source/host-api/v2/http.md.txt) |
+| [Form requirements](/spec/host-api/v2/forms) | The resource-specific contract an author publishes at an [exact Form URL](/spec/host-api/v2/forms#publication), lifecycle, support, and [author checklist](/spec/host-api/v2/forms#author-checklist) | [Source](/_source/host-api/v2/forms.md.txt) |
 
-## What is available today {#available}
+The overview, HTTP API, and Form requirements are normative. Examples and migration guidance explain the specification. Cite a requirement with the API identifier, document, and section link—for example, `forms.takoform.com/v2`, [HTTP API §6: Retry and retention](/spec/host-api/v2/http#retry). A Form URL and a client's software version have separate identities; neither changes the API version.
 
-- **From the Takoform repository.** The specification above, the guides on this
-  site and a limited [HTTP baseline probe](/host-api/#check) that you run
-  against your own Host. There is no v2 client library, reference Host or JSON
-  Schema; the repository's [Go libraries and command-line tools](/v1/#go)
-  implement v1.
-- **Hosts and Forms.** takoform.com runs no Host and keeps no Form catalog, and
-  the Hosts and Forms in the v2 pages use reserved example domains such as
-  `host.example` and `forms.publisher.example`; they are fictional. A Host
-  operator gives you its origin and the exact Form URLs it implements; a Form's
-  author publishes its URL.
-- **Terraform and OpenTofu.** Check each Provider's version-specific documentation
-  for Host API v2 support and exact Form mappings. Its software version is
-  separate from the API version and each Form's identity.
+[Request and response examples](/spec/host-api/v2/examples) illustrate a fictional Host and Form, including lost responses and failure recovery. [Migration from v1](/spec/host-api/v2/migration) lists decisions for an explicit transition. Both are informative; their example domains are not a running Host or published Form.
 
-Check the API version and exact Form support of the Host and client you use.
+## Publication and availability {#available}
+
+This site serves the three raw English normative sources linked above, plus the informative examples and migration guide. It runs no Host or Form catalog. The repository's [Go libraries and CLI tools](/v1/#go) implement v1; it supplies no v2 client library, reference Host, or JSON Schema. For a real v2 request, obtain a Host origin and an exact Form URL, then check [Discovery and support](/use/#host). Document publication alone establishes neither Host availability nor Form support.
+
+## Conformance and verification {#conformance}
+
+Common API conformance and conformance to an exact Form are separate claims. A Host must satisfy the [common HTTP requirements](/spec/host-api/v2/http#conformance), including authorization, generations, response loss, process restart, and partial effects, and must implement every required operation of each Form it reports as supported. Advertised optional capabilities carry their own requirements. The [overview's conformance section](/spec/host-api/v2/#conformance) explains what a claim should identify.
+
+The repository provides a caller-driven [HTTP baseline probe](/host-api/#check) and its [source and limits](https://github.com/tako0614/takoform/tree/main/conformance/v2). It checks a bounded request sequence against a disposable Form fixture supplied by the caller. A pass does not establish full Host or Form conformance: restart, fault, concurrency, principal isolation, and Form-specific behavior need separate evidence. Source publication or a local test is not proof that a particular Host is available or supports an exact Form URL.
+
+## Corrections and implementation paths {#corrections}
+
+Report a suspected error or unclear section in the [Takoform issue tracker](https://github.com/tako0614/takoform/issues), naming the API identifier, document, section link, and exact Form URL when relevant. The [publication and change guide](https://github.com/tako0614/takoform/blob/main/spec/publication-freeze.md) explains why an informative correction cannot reinterpret the frozen normative text; a change to protocol meaning requires another API major.
+
+For implementation, keep the normative section above open beside the appropriate guide. [Guides by role](/guides/) gives the full path; the [v2 glossary](/glossary) defines terms.
 
 ## Suggested reading order {#reading}
 
-Refer to the [v2 glossary](/glossary) for terminology. [Guides by role](/guides/) gives each path in full.
-
-- **Users:** Follow the fictional HTTP walkthrough in [Getting started](/start/), then check your Host and Form and choose how to call the API with [Using v2](/use/); the [request/response examples](/spec/host-api/v2/examples) show lost responses and conflicts.
-- **Client implementers:** Read [Getting started](/start/) and [Implementing a client](/client/) for intent records, replay deadlines, Operations, and generation conflicts; then consult the [HTTP retry contract](/spec/host-api/v2/http#retry).
-- **Form authors:** Read [The v2 model](/model/), then [Create a Form](/authoring/) to define `spec`, `observed`, `output`, and failure behavior; [Form requirements](/spec/host-api/v2/forms) settle the details.
-- **Host implementers:** Start with [Implementing a Host](/host-api/) for durability, then read the overview, HTTP API, and each implemented Form. [Check your Host](/host-api/#check) against the baseline probe once its endpoints respond.
+- **Users:** [Getting started](/start/) follows one Resource over HTTP; [Using v2](/use/) shows how to check a real Host and exact Form URL before choosing a client.
+- **Client implementers:** [Getting started](/start/) shows the exchanges; [Implementing a client](/client/) covers durable intent and recovery, with the [HTTP retry contract](/spec/host-api/v2/http#retry) for exact behavior.
+- **Form authors:** [The v2 model](/model/) sets the boundary; [Create a Form](/authoring/) leads to the normative [Form requirements](/spec/host-api/v2/forms).
+- **Host implementers:** [Implementing a Host](/host-api/) connects accepted work to durable state; return to the [HTTP API](/spec/host-api/v2/http) and each exact Form, then [check the Host](/host-api/#check).
