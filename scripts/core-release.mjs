@@ -13,6 +13,8 @@ import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const COMPANY_REPOSITORY = "takos-inc/takoform";
+
 export const CORE_RELEASE = Object.freeze({
   module: "github.com/tako0614/takoform",
   githubRepository: "tako0614/takoform",
@@ -21,6 +23,8 @@ export const CORE_RELEASE = Object.freeze({
   origins: Object.freeze([
     "https://github.com/tako0614/takoform.git",
     "git@github.com:tako0614/takoform.git",
+    "https://github.com/takos-inc/takoform.git",
+    "git@github.com:takos-inc/takoform.git",
   ]),
 });
 
@@ -164,7 +168,9 @@ function assertRepository(root, run, { requireClean }) {
 
   const commit = runChecked(run, "git", ["rev-parse", "HEAD"], { cwd: root });
   if (!COMMIT.test(commit)) throw new Error("Core release HEAD is not an exact Git commit");
-  return commit;
+  const repository = origin.endsWith(COMPANY_REPOSITORY + ".git") ? COMPANY_REPOSITORY : CORE_RELEASE.githubRepository;
+  const publicOrigin = "https://github.com/" + repository + ".git";
+  return { commit, repository, publicOrigin };
 }
 
 async function defaultRequest(path) {
@@ -179,8 +185,8 @@ async function defaultRequest(path) {
   return { status: response.status, body: await response.text() };
 }
 
-function releasePath(version) {
-  return `/repos/${CORE_RELEASE.githubRepository}/releases/tags/${encodeURIComponent(version)}`;
+function releasePath(version, repository) {
+  return `/repos/${repository}/releases/tags/${encodeURIComponent(version)}`;
 }
 
 function expectedReleaseTitle(version) {
@@ -256,13 +262,13 @@ function verifyPublicGoModule({ version, run }) {
   }
 }
 
-function readPublicTag({ version, run }) {
+function readPublicTag({ version, run, publicOrigin }) {
   const refs = runPublicGit(
     run,
     [
       "ls-remote",
       "--tags",
-      CORE_RELEASE.publicOrigin,
+      publicOrigin,
       `refs/tags/${version}`,
       `refs/tags/${version}^{}`,
     ],
@@ -270,11 +276,11 @@ function readPublicTag({ version, run }) {
   return refs === "" ? null : parseTagReadback(refs, version);
 }
 
-function readPublicMain(run) {
+function readPublicMain(run, publicOrigin) {
   const raw = runPublicGit(run, [
     "ls-remote",
     "--heads",
-    CORE_RELEASE.publicOrigin,
+    publicOrigin,
     "refs/heads/main",
   ]);
   const match = /^([0-9a-f]{40})\trefs\/heads\/main$/u.exec(raw);
@@ -284,8 +290,8 @@ function readPublicMain(run) {
   return match[1];
 }
 
-async function assertReleaseMissing({ version, request }) {
-  const response = await request(releasePath(version));
+async function assertReleaseMissing({ version, request, repository }) {
+  const response = await request(releasePath(version, repository));
   if (response.status === 200) {
     throw new Error(`GitHub Release ${version} already exists; releases are never overwritten`);
   }
@@ -311,7 +317,7 @@ function parseTagReadback(raw, version) {
   return refs.get(`refs/tags/${version}^{}`) ?? base;
 }
 
-function parseReleaseReadback(raw, version) {
+function parseReleaseReadback(raw, version, repository) {
   let release;
   try {
     release = JSON.parse(raw);
@@ -327,11 +333,11 @@ function parseReleaseReadback(raw, version) {
     release.draft !== false ||
     release.prerelease !== false ||
     typeof release.html_url !== "string" ||
-    !release.html_url.startsWith(`https://github.com/${CORE_RELEASE.githubRepository}/releases/tag/`) ||
+    !release.html_url.startsWith(`https://github.com/${repository}/releases/tag/`) ||
     typeof release.tarball_url !== "string" ||
-    !release.tarball_url.startsWith(`${CORE_RELEASE.githubApi}/repos/${CORE_RELEASE.githubRepository}/tarball/`) ||
+    !release.tarball_url.startsWith(`${CORE_RELEASE.githubApi}/repos/${repository}/tarball/`) ||
     typeof release.zipball_url !== "string" ||
-    !release.zipball_url.startsWith(`${CORE_RELEASE.githubApi}/repos/${CORE_RELEASE.githubRepository}/zipball/`)
+    !release.zipball_url.startsWith(`${CORE_RELEASE.githubApi}/repos/${repository}/zipball/`)
   ) {
     throw new Error(`public GitHub Release ${version} readback is not one stable Core source release`);
   }
@@ -345,24 +351,24 @@ export async function verifyCoreRelease(version, options = {}) {
   const root = realpathSync(options.root ?? ROOT);
   const run = options.run ?? defaultRun;
   const request = options.request ?? defaultRequest;
-  assertRepository(root, run, { requireClean: false });
+  const { repository, publicOrigin } = assertRepository(root, run, { requireClean: false });
   const { expectedCommit } = options;
   if (expectedCommit !== undefined && !COMMIT.test(expectedCommit)) {
     throw new Error("Core release verification requires one exact expected Git commit");
   }
 
-  const tagCommit = readPublicTag({ version, run });
+  const tagCommit = readPublicTag({ version, run, publicOrigin });
   if (tagCommit === null) throw new Error(`public Git tag ${version} does not exist`);
   if (expectedCommit !== undefined && tagCommit !== expectedCommit) {
     throw new Error(
       `public Git tag ${version} does not point to expected commit ${expectedCommit}`,
     );
   }
-  const response = await request(releasePath(version));
+  const response = await request(releasePath(version, repository));
   if (response.status !== 200) {
     throw new Error(`public GitHub Release ${version} readback failed with HTTP ${response.status}`);
   }
-  const release = parseReleaseReadback(response.body, version);
+  const release = parseReleaseReadback(response.body, version, repository);
   const goModule = verifyPublicGoModule({ version, run });
   return Object.freeze({
     mode: "verify",
@@ -385,13 +391,13 @@ export async function runCoreRelease(parsed, options = {}) {
     return verifyCoreRelease(parsed.version, { root, run, request });
   }
 
-  const commit = assertRepository(root, run, { requireClean: true });
-  const initialTag = readPublicTag({ version: parsed.version, run });
+  const { commit, repository, publicOrigin } = assertRepository(root, run, { requireClean: true });
+  const initialTag = readPublicTag({ version: parsed.version, run, publicOrigin });
   if (initialTag !== null && initialTag !== commit) {
     throw new Error(`Core tag ${parsed.version} already names another commit; releases are never overwritten`);
   }
   const publicationAction = initialTag === null ? "create" : "reconcile-existing-tag";
-  const publicMainCommit = readPublicMain(run);
+  const publicMainCommit = readPublicMain(run, publicOrigin);
   const publicMainMatchesHead = publicMainCommit === commit;
   const publishReady = publicationAction === "reconcile-existing-tag" || publicMainMatchesHead;
   if (parsed.mode === "publish" && !publishReady) {
@@ -399,7 +405,7 @@ export async function runCoreRelease(parsed, options = {}) {
       `Core tag creation HEAD ${commit} must already equal credential-free public refs/heads/main ${publicMainCommit}`,
     );
   }
-  await assertReleaseMissing({ version: parsed.version, request });
+  await assertReleaseMissing({ version: parsed.version, request, repository });
   runChecked(run, "bun", ["run", "check"], { cwd: root, inherit: true });
 
   if (parsed.mode === "dry-run") {
@@ -420,15 +426,15 @@ export async function runCoreRelease(parsed, options = {}) {
   // Reconciliation creates no Git identity, so it remains anchored to the
   // already-public exact tag even when main has advanced.
   if (publicationAction === "create") {
-    const confirmedPublicMainCommit = readPublicMain(run);
+    const confirmedPublicMainCommit = readPublicMain(run, publicOrigin);
     if (confirmedPublicMainCommit !== commit) {
       throw new Error(
         `credential-free public refs/heads/main changed after the owner gate: received ${confirmedPublicMainCommit}; want ${commit}`,
       );
     }
   }
-  await assertReleaseMissing({ version: parsed.version, request });
-  let tagCommit = readPublicTag({ version: parsed.version, run });
+  await assertReleaseMissing({ version: parsed.version, request, repository });
+  let tagCommit = readPublicTag({ version: parsed.version, run, publicOrigin });
   if (publicationAction === "reconcile-existing-tag" && tagCommit !== commit) {
     throw new Error(
       `public Git tag ${parsed.version} changed after the owner gate; reconciliation never creates or changes tags`,
@@ -441,7 +447,7 @@ export async function runCoreRelease(parsed, options = {}) {
       ["push", "origin", `${commit}:refs/tags/${parsed.version}`],
       { cwd: root, inherit: true },
     );
-    tagCommit = readPublicTag({ version: parsed.version, run });
+    tagCommit = readPublicTag({ version: parsed.version, run, publicOrigin });
   }
   if (tagCommit !== commit) {
     throw new Error(`public Git tag ${parsed.version} does not point to the released commit`);
@@ -454,7 +460,7 @@ export async function runCoreRelease(parsed, options = {}) {
       "create",
       parsed.version,
       "--repo",
-      CORE_RELEASE.githubRepository,
+      repository,
       "--title",
       expectedReleaseTitle(parsed.version),
       "--generate-notes",
