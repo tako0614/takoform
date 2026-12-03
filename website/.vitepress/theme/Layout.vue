@@ -5,7 +5,6 @@ import { onBeforeUnmount, onMounted } from "vue";
 
 import MirrorNotice from "./components/MirrorNotice.vue";
 import AdringWidget from "./components/AdringWidget.vue";
-import VersionContext from "./components/VersionContext.vue";
 import NotFoundPage from "./components/NotFoundPage.vue";
 
 const { Layout } = DefaultTheme;
@@ -28,9 +27,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", closeMobileNavigatio
 
 <template>
   <Layout>
-    <template #nav-bar-content-after>
-      <VersionContext />
-    </template>
     <template #not-found>
       <NotFoundPage />
     </template>
@@ -38,15 +34,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", closeMobileNavigatio
       <AdringWidget />
     </template>
     <template #doc-before>
-      <VersionContext variant="status" />
       <MirrorNotice
         v-if="frontmatter.canonicalSource"
         :source="frontmatter.canonicalSource"
         :url="frontmatter.canonicalUrl"
         :normative="frontmatter.normative === true"
         :source-language="frontmatter.sourceLanguage"
-        :release-state="frontmatter.releaseState"
-        :host-api-version="frontmatter.hostApiVersion"
       />
     </template>
   </Layout>

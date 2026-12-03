@@ -1,37 +1,57 @@
 ---
 title: About this site
+description: Scope, normative source mirrors, maturity status, licensing, and repository provenance for takoform.com.
 ---
 
-# <span id="この-site-について"></span>About this site {#about}
+# About this site
 
-Takoform is a common API and model for Hosts to provide resources defined by Forms. This site covers the API, Forms and implementation guidance.
+`takoform.com` publishes the Takoform v1 specification, implementation guides,
+and conformance probe documentation. This site operates no Host and runs
+neither a payment service nor a central Form registry. Verify Form contracts
+with their Authors and inspect Host support through each Host's
+`/.well-known/takoform` endpoint.
 
-Choose the API version in the header. All documentation is in English. Each specification page distinguishes normative text from explanation.
+## Contents
 
-## <span id="この-repository-が扱う範囲"></span>Scope {#scope}
+| Section | Material |
+| --- | --- |
+| Specification (`/spec/v1/`) | Overview and Conventions, Core Protocol, Settlement Profile, Authoring Contracts, Considerations and References, and Examples. |
+| Guides | Getting started, the v1 model, Client guide, Host guide, Authoring guide, Conformance probe guide, and Glossary. |
+| Conformance | Documentation for the black-box HTTP probe, disposable reference Host, and Core and Settlement requirement coverage tool in the repository. |
 
-- Host API and common model: resource identity, requests, responses and operations.
-- Form authoring: describing resource-specific inputs, outputs and behavior.
-- Implementation guides and examples for users, client implementers, Form authors and Host implementers.
-- Retained v1 JSON Schemas served at their identifier paths, with each profile's applicability listed in the index.
+## Normative sources and maturity
 
-Check individual Form details with its publisher and Host or client support with the product or environment you intend to use.
+Every page under `/spec/v1/` is mirrored from `spec/v1/` in the
+[Takoform repository](https://github.com/tako0614/takoform) and labeled as
+normative or non-normative. Raw Markdown files are served at `/_source/v1/*.md`:
 
-The guides use v2. The Go libraries and local package/Snapshot tools in the
-[Takoform repository](https://github.com/tako0614/takoform) implement v1.
-Specification publication, a passing local check and support on a running Host
-are separate facts. This site hosts no resource API or central Form catalog.
+| Raw file | Authority and maturity |
+| --- | --- |
+| <a href="/_source/v1/README.md" target="_blank" rel="noopener"><code>/_source/v1/README.md</code></a> | Normative; Editor's Draft |
+| <a href="/_source/v1/http.md" target="_blank" rel="noopener"><code>/_source/v1/http.md</code></a> | Normative; Editor's Draft |
+| <a href="/_source/v1/settlement.md" target="_blank" rel="noopener"><code>/_source/v1/settlement.md</code></a> | Normative when enabled; Editor's Draft (live payment-rail validation pending before v1 freeze) |
+| <a href="/_source/v1/authoring.md" target="_blank" rel="noopener"><code>/_source/v1/authoring.md</code></a> | Normative; Editor's Draft |
+| <a href="/_source/v1/considerations.md" target="_blank" rel="noopener"><code>/_source/v1/considerations.md</code></a> | Sections 3 and 4.1 normative; Editor's Draft |
+| <a href="/_source/v1/examples.md" target="_blank" rel="noopener"><code>/_source/v1/examples.md</code></a> | Informative |
 
-## Source and updates
+The SHA-256 digests of the five normative files are recorded in
+`spec/v1.freeze.json` and checked by `bun run check:spec`.
 
-The v1 and v2 normative texts are fixed. Examples, guides and site presentation
-may be improved without changing those contracts. Generated reference pages
-identify their source and whether the text is normative; the raw English v2
-sources are linked from their specification pages. Previously published
-`/en/` URLs redirect to the corresponding English root pages.
+## License
 
-## <span id="参考"></span>References {#references}
+The specification documents, guides, examples, and conformance tools in this
+repository are licensed under the Apache License, Version 2.0, including its
+contributor patent license. Read the full text in the repository's `LICENSE`
+file.
 
-- [Schema index](/schemas/)
-- [Source code](https://github.com/tako0614/takoform)
-- [Takoform Provider for OpenTofu / Terraform](https://github.com/tako0614/terraform-provider-takoform/blob/main/README.md#current-path-host-api-v2) (verify exact Registry availability, Host API version, and supported Form URLs; v4 state is not automatically migrated to v5)
+## Pre-1.0 archive
+
+Earlier pre-1.0 drafts and legacy packages remain in Git history on the
+`archive/pre-v1-forms-api` branch. Current specifications and documentation
+cover `takoform.com/v1` only.
+
+## References
+
+- [Takoform repository on GitHub](https://github.com/tako0614/takoform)
+- [Specification (`/spec/v1/`)](/spec/v1/)
+- [Conformance probe guide](/conformance/)

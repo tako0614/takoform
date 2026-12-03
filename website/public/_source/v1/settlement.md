@@ -1,0 +1,698 @@
+# Takoform v1: Settlement Profile
+
+Status: Editor's Draft, 2026-12-03. This document specifies the optional
+Settlement Profile for Hosts that publish comparable prices, show current
+spend, accept bounded funding or ongoing commercial billing, and guarantee safe
+exit. Together with the [Core Protocol](http.md), this profile remains Editor's
+Draft until validated against real Host and live payment-rail implementations.
+The [Overview](README.md) defines the requirements language
+([Section 2.1](README.md#21-requirements-language)), terms, and notation used
+here.
+
+## 1. Scope and routes
+
+A Host enables this profile by including `settlement` in `Discovery`
+([Core Protocol, Section 2](http.md#2-discovery)). A Host that omits
+`Discovery.settlement` implements no part of this document.
+
+The Settlement Profile adds nine routes under `{root}`, attaches optional
+`settlement` objects on Core `CreateResource`, `UpdateResource`, `Resource`,
+and `Operation`, and adds the optional `allowanceId` filter on
+`GET {root}/resources`.
+
+| Route | Purpose |
+| --- | --- |
+| `GET {root}/offerings` | [List Offerings and prices](#32-offerings-and-tariffs) |
+| `GET {root}/billing/summary` | [Read current spend, balance, and receipts](#33-billing-summary) |
+| `POST {root}/allowances` | [Open an Allowance](#42-opening-funding-and-closing-an-allowance) |
+| `GET {root}/allowances` | [List Allowances](#41-allowance-object-and-lifecycle) |
+| `GET {root}/allowances/{id}` | [Read an Allowance](#41-allowance-object-and-lifecycle) |
+| `POST {root}/allowances/{id}/fund` | [Top up or extend an Allowance](#42-opening-funding-and-closing-an-allowance) |
+| `POST {root}/allowances/{id}/close` | [Close an Allowance](#42-opening-funding-and-closing-an-allowance) |
+| `GET {root}/allowances/{id}/usage` | [Read itemized usage ledger](#6-usage-ledger) |
+| `POST {root}/resources/{uid}/billing` | [Switch Allowance or Offering revision](#52-changing-a-resources-billing-binding) |
+
+Base v1 settlement uses actual usage accounting over `action` (`create` and
+`update`) and `metered` components: a Principal pays for succeeded actions and
+measured use, never for failed Operations and never for `DELETE`. Subscriptions,
+plans, and shared multi-service credit wallets live outside Takoform in the
+Host's billing layer and are exposed through Payment Methods (such as a
+standing Allowance with `windowSeconds: null`, or `"free"` / `"included"`
+Offerings).
+
+In version 1 of this profile, enumerations for `Offering.pricing`,
+`taxMode`, `refundPolicy`, `billingModel`, `Allowance.status`,
+`closeReason`, `Component.kind`, and `UsageRecord.kind` are closed. Problem
+types, Payment Method identifiers, and extension URLs are open sets.
+
+## 2. Money, tax, and rounding
+
+- `AssetCode` is an uppercase three-letter [ISO4217] currency code
+  (`^[A-Z]{3}$`, such as `"USD"`, `"JPY"`) or an `ExactUrl` for a non-ISO asset.
+- `DecimalAmount` is a non-negative base-10 decimal string matching
+  `^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$` (for example `"0"`, `"10.00"`,
+  `"0.000007"`), with no sign, no exponent, and no unnecessary leading zeros.
+  Hosts MUST perform all monetary arithmetic in exact decimal or rational
+  arithmetic, never binary floating-point.
+- `taxMode` is `"exclusive"` (published prices exclude applicable sales tax,
+  VAT, or consumption tax, which the Host or Payment Method calculates based on
+  the customer's jurisdiction and reports separately in `taxAmount`) or
+  `"inclusive"` (published prices already include applicable tax). All
+  `Allowance` balances (`maxAmount`, `chargedAmount`, `heldAmount`,
+  `availableAmount`, `billedAmount`), `UsageRecord.amount`,
+  `AllowanceSettlement.finalAmount`, `AllowanceSettlement.billedAmount`,
+  `AllowanceSettlement.refundedAmount`, and `CurrencySummary` spend fields use
+  the published `taxMode` basis. `ReceiptSummary` represents funding receipts,
+  interim or final invoices, and credit notes with `subtotal + taxAmount` equal
+  to `total`: under `"exclusive"`, `subtotal` is pre-tax usage or deposit/credit
+  principal and `taxAmount` is added; under `"inclusive"`, `total` is
+  tax-inclusive and `taxAmount` is the tax portion included within it.
+  `AllowanceSettlement.taxAmount` follows the same `taxMode` convention; when
+  prepaid funds with upfront exclusive tax are refunded on close,
+  `AllowanceSettlement.refundedAmount` reports the refunded principal in the
+  published basis while any refundable exclusive tax adjustment is reflected on
+  the closing receipt or credit note and in the rail refund.
+- Metered charges round upward (`ceil`) to the Host's published billing
+  precision for `asset` (at most 8 decimal places) over the Meter's defined
+  aggregation interval. Each interval's charge is capped at the Allowance's
+  remaining `availableAmount`; any unpaid excess is absorbed by the Host. Rail
+  rounding to currency minor units and residual handling are declared by each
+  Payment Method specification.
+
+## 3. Discovery, Offerings, and billing summary
+
+### 3.1 Settlement discovery
+
+When enabled, `Discovery.settlement` conforms to `SettlementDiscovery`:
+
+```typescript
+type PaymentMethodSupport = {
+  method: string; // ExactUrl or registered short token
+  label?: string;
+  asset: AssetCode;
+  billingModel: "prepaid" | "postpaid" | "authorize_capture";
+  minAmount: DecimalAmount;
+  maxAmount: DecimalAmount;
+  supportsStanding: boolean;       // true permits windowSeconds: null
+  maxWindowSeconds: Integer | null;
+  supportsTopUp: boolean;          // true permits POST /allowances/{id}/fund addAmount
+  refundPolicy: "full" | "minus_rail_fee" | "credit_only" | "none";
+  autonomous: boolean;             // true if completable without interactive browser redirect
+  challengeRequired?: boolean;     // true only for cryptographic 402 Payment Methods (Section 8.2)
+};
+
+type SettlementDiscovery = {
+  publicOfferings: boolean;
+  taxMode: "exclusive" | "inclusive";
+  termsUrl: string;
+  reconcileLimitSeconds: Integer;
+  usageDelayLimitSeconds: Integer;
+  paymentMethods: PaymentMethodSupport[];
+};
+```
+
+- `termsUrl` satisfies the same URL rules as `Discovery.documentation`.
+- `reconcileLimitSeconds` and `usageDelayLimitSeconds` MUST each be at least `1`.
+- For `"authorize_capture"` methods (such as finite-lifetime card holds),
+  `supportsStanding` MUST be `false` and `maxWindowSeconds` MUST be non-null
+  and leave sufficient margin before the payment rail's authorization expiry to
+  drain holds and metering and complete capture.
+- `"prepaid"` and `"postpaid"` methods MAY set `supportsStanding: true` and
+  `maxWindowSeconds: null` so applications can run continuously without forced
+  periodic closing or moving Resources.
+- `refundPolicy` discloses before payment how unused prepaid funds are handled
+  on close (`"full"`: 100% returned; `"minus_rail_fee"`: returned minus actual
+  non-refundable processor fees disclosed in `termsUrl`; `"credit_only"`:
+  returned to the account's reusable Host credit balance; `"none"`: non-refundable).
+
+### 3.2 Offerings and Tariffs
+
+`GET {root}/offerings` returns `200` with `Page<Offering>`, ordered by `id`
+ascending. When `publicOfferings` is `true`, it is a public route (exempt from
+`Cache-Control: no-store`), requires no authentication, and MUST ignore
+`Authorization`. Optional query filters: `form` (`ExactUrl`), `interface`
+(`ExactUrl`), `asset` (`AssetCode`), `pricing` (`"metered" | "free" | "included"`).
+
+```typescript
+type TariffComponent =
+  | {
+      id: Identifier;
+      kind: "action";
+      action: "create" | "update";
+      price: DecimalAmount;
+    }
+  | {
+      id: Identifier;
+      kind: "metered";
+      meter: ExactUrl;
+      unitQuantity: string; // positive integer ^[1-9][0-9]{0,17}$
+      unitPrice: DecimalAmount;
+    };
+
+type Offering = {
+  id: Identifier;
+  revision: Identifier;
+  form: ExactUrl;
+  pricing: "metered" | "free" | "included";
+  asset: AssetCode;
+  taxMode: "exclusive" | "inclusive";
+  components: TariffComponent[];
+  exitGraceSeconds: Integer;
+  acceptedMethods?: string[];
+  termsUrl: string;
+};
+```
+
+- `GET {root}/offerings` publishes at most one active revision per `Offering.id`,
+  and every `Offering.taxMode` MUST match `Discovery.settlement.taxMode`.
+  Within an Offering, `TariffComponent.id` values MUST be unique, with at most
+  one `"create"` and one `"update"` action component.
+- Every `(id, revision)` is immutable once published. Changing any price,
+  component, or `exitGraceSeconds` requires a new `revision`.
+- `delete` MUST NOT be priced (`action` is only `"create"` or `"update"`).
+- `pricing: "free"` and `pricing: "included"` Offerings MUST have empty or
+  zero-priced `components`. `pricing: "free"` Offerings MAY be bound on
+  `POST {root}/resources` or `POST {root}/resources/{uid}/billing` without an
+  Allowance. `pricing: "included"` Offerings represent zero-priced account or
+  plan entitlements bound to a zero-cap (`maxAmount: "0"`) or active Allowance;
+  the Host MUST verify account eligibility before activating or binding an
+  `"included"` Offering (rejecting ineligible Principals with `403 forbidden`
+  or `402 payment-failed`).
+- `exitGraceSeconds` MUST be at least `1`; for data-bearing Forms on public
+  commercial Hosts, `exitGraceSeconds` SHOULD be at least `86400` (24 hours) so
+  a human or automated client can safely export or migrate data.
+
+### 3.3 Billing summary
+
+`GET {root}/billing/summary` requires authentication and returns `200` with a
+Principal-level overview answering current period spend, remaining balance, and
+latest receipts in one request:
+
+```typescript
+type ReceiptSummary = {
+  id: Identifier;
+  issuedAt: Timestamp;
+  asset: AssetCode;
+  subtotal: DecimalAmount;
+  taxAmount: DecimalAmount;
+  total: DecimalAmount;
+  url: string | null;
+};
+
+type CurrencySummary = {
+  asset: AssetCode;
+  estimatedSpend: DecimalAmount;   // accrued in [periodStart, periodEnd) (including unbilled usage)
+  billedSpend: DecimalAmount;      // usage invoiced or applied in [periodStart, periodEnd)
+  availableBalance: DecimalAmount; // total available headroom across active Allowances
+  activeAllowances: Integer;
+};
+
+type BillingSummary = {
+  principal: string;
+  periodStart: Timestamp;
+  periodEnd: Timestamp;
+  asOf: Timestamp;
+  currencies: CurrencySummary[];
+  latestReceipts: ReceiptSummary[];
+};
+```
+
+`BillingSummary.principal` MUST match `GET {root}/me`'s `principal`, and
+`periodStart` MUST precede `periodEnd`. `estimatedSpend` and `billedSpend` MUST
+aggregate only usage recorded and invoices issued within `[periodStart,
+periodEnd)` (never lifetime totals across prior periods). Every non-null
+`ReceiptSummary.url` and `Allowance.receiptUrl` MUST satisfy safe browser URL
+syntax (`https`, or loopback `http` only when `baseUrl` uses loopback `http`,
+no userinfo, no ASCII control characters, no `.`/`..` path segments); Clients
+MUST validate URL syntax before opening receipts and MUST NOT send Host API
+credentials to external receipt origins. Hosts MUST NOT report zero for
+currencies the calling Principal lacks permission to view; omit inaccessible
+data or return `403 forbidden`.
+
+## 4. Allowances and funding
+
+### 4.1 Allowance object and lifecycle
+
+An Allowance is a Principal-scoped spending cap funded or backed by one Payment
+Method in one `asset`. A Principal can share one standing Allowance across all
+of its Resources or open separate Allowances per app or environment.
+
+```typescript
+type NextAction = {
+  kind: "redirect" | string;
+  url?: string;
+  instructions?: string;
+  data?: Record<string, unknown>;
+};
+
+type AllowanceSettlement = {
+  settledAt: Timestamp;
+  closeReason: "client_requested" | "expired" | "funding_failed" | "host_terminated";
+  finalAmount: DecimalAmount;
+  taxAmount: DecimalAmount;
+  billedAmount: DecimalAmount;
+  refundedAmount: DecimalAmount;
+  receiptUrl: string | null;
+};
+
+type Allowance = {
+  id: Identifier;
+  asset: AssetCode;
+  method: string;
+  billingModel: "prepaid" | "postpaid" | "authorize_capture";
+  clientReference: string | null;
+  status: "pending" | "active" | "exhausted" | "closing" | "closed";
+  maxAmount: DecimalAmount;        // confirmed cumulative spending cap ("0" while pending, or when opened at "0" with minAmount "0")
+  chargedAmount: DecimalAmount;    // exact sum of UsageRecord.amount
+  heldAmount: DecimalAmount;       // exact sum of active Operation holds
+  availableAmount: DecimalAmount;  // max(0, maxAmount - chargedAmount - heldAmount)
+  billedAmount: DecimalAmount;     // cumulative usage billed or applied (excluding unapplied prepaid deposits)
+  windowSeconds: Integer | null;   // null = open-ended standing Allowance
+  windowStartedAt: Timestamp | null;
+  windowExpiresAt: Timestamp | null;
+  stoppedAt: Timestamp | null;
+  nextAction: NextAction | null;   // populated while initial funding or an interactive top-up awaits confirmation (for funding-authorized Principals)
+  receiptUrl: string | null;       // latest receipt/invoice URL, if any
+  failureMessage: string | null;   // human-readable reason if funding/settlement failed
+  settlement: AllowanceSettlement | null;
+  createdAt: Timestamp;
+};
+```
+
+Accounting invariants:
+
+- `chargedAmount + heldAmount <= maxAmount` MUST hold at all times (`maxAmount`
+  is the Allowance's cumulative spending ceiling; standing Allowances may be
+  topped up repeatedly via `/fund`, or Clients may switch Resources via
+  `/billing`, while revolving credit facilities are Payment Method-specific).
+- `availableAmount = max(0, maxAmount - chargedAmount - heldAmount)`.
+- `billedAmount <= chargedAmount` MUST hold at all times (`billedAmount` tracks
+  usage billed or applied in the published `taxMode` basis, excluding unapplied
+  prepaid deposits; exclusive tax is reported separately in `taxAmount` and
+  `ReceiptSummary.total`).
+- Transitions: `pending -> active | closed`, `active -> exhausted | closing`,
+  `exhausted -> active | closing`, `closing -> closed`. `closed` is terminal
+  (`settlement` is non-null iff `status` is `"closed"`).
+
+`GET {root}/allowances` lists readable Allowances ordered by `id` ascending
+with optional `status` and `clientReference` filters.
+`GET {root}/allowances/{id}` returns one Allowance (`not-found` if unreadable).
+Read-only Principals without funding authority receive `nextAction: null` and
+`403 forbidden` on funding mutations.
+
+### 4.2 Opening, funding, and closing an Allowance
+
+1. `POST {root}/allowances` opens an Allowance. Requires funding authority
+   (`403 forbidden` if absent), `Idempotency-Key`, and:
+
+   ```typescript
+   type OpenAllowance = {
+     method: string;
+     asset: AssetCode;
+     maxAmount: DecimalAmount;
+     windowSeconds?: Integer | null; // null or omitted = standing when supportsStanding is true
+     clientReference?: string;
+     extensions?: Record<ExactUrl, unknown>;
+   };
+   ```
+
+   - `(method, asset)` MUST match a `PaymentMethodSupport` `M` (`invalid-spec`).
+   - `M.minAmount <= maxAmount <= M.maxAmount` (`invalid-spec`).
+   - If `windowSeconds` is `null` or omitted, `M.supportsStanding` MUST be
+     `true` (`invalid-spec`). If non-null, `windowSeconds >= 1` and, when
+     `M.maxWindowSeconds` is non-null, `windowSeconds <= M.maxWindowSeconds`.
+   - Before activating an Allowance, the Host MUST verify backing funds,
+     credit, or entitlement through the Payment Method. Synchronous funding
+     confirmation (such as existing balance, card-on-file, postpaid credit, or
+     verified `$0` entitlement) responds `200` with the `"active"` `Allowance`.
+   - Asynchronous or interactive checkout (such as hosted card checkout,
+     wallet approval, 3DS2, or bank transfer) responds `202` with `Retry-After`
+     and the `"pending"` `Allowance` carrying `nextAction` (for `"redirect"`,
+     `url` MUST use `https` or loopback `http` only when `baseUrl` uses
+     loopback `http`, with no userinfo, no ASCII control characters, and no
+     `.`/`..` path segments; it MAY point to a Payment Method's hosted checkout
+     origin). Clients MUST validate `nextAction.url` before opening it, MUST
+     NOT send Host API credentials to external checkout origins, and poll
+     `GET {root}/allowances/{id}` until `"active"` or `"closed"`. On
+     confirmation, `nextAction` and `failureMessage` clear to `null`.
+     Idempotent replay returns the current `Allowance` (`202` with
+     `Retry-After` while `"pending"`, `200` once `"active"` or `"closed"`).
+   - Immediate payment decline (such as card declined, insufficient rail
+     balance, or ineligible account) MUST respond with `payment-failed` (`402`)
+     carrying a human-readable `detail` (never `200 OK`) and MUST NOT register
+     `Idempotency-Key` so the payer can retry with another method.
+
+2. `POST {root}/allowances/{id}/fund` tops up `maxAmount`, extends
+   `windowExpiresAt`, or both. Requires funding authority, `Idempotency-Key`,
+   and:
+
+   ```typescript
+   type FundAllowance = {
+     addAmount?: DecimalAmount;
+     extendSeconds?: Integer;
+     extensions?: Record<ExactUrl, unknown>;
+   };
+   ```
+
+   - Allowance MUST be `"active"` or `"exhausted"`, MUST NOT have passed
+     `windowExpiresAt`, and MUST NOT already have another interactive top-up in
+     progress (`allowance-state-conflict` `409` otherwise). At least one of
+     `addAmount > 0` or `extendSeconds >= 1` MUST be supplied (`invalid-spec`).
+   - `addAmount > 0` requires `M.supportsTopUp: true`,
+     `M.minAmount <= addAmount <= M.maxAmount`, and
+     `availableAmount + addAmount <= M.maxAmount` (`invalid-spec`).
+   - `extendSeconds` is rejected on standing Allowances (`windowExpiresAt` is
+     `null`) and, when `M.maxWindowSeconds` is non-null, MUST satisfy
+     `(windowExpiresAt + extendSeconds) - windowStartedAt <= M.maxWindowSeconds`
+     (`invalid-spec`).
+   - An in-flight top-up MUST NOT disrupt an `"active"` Allowance.
+   - Each asynchronous checkout or funding attempt MUST be durably bound to one
+     unique attempt identity (Principal, Allowance, attempt ID, amount, and
+     asset). Delayed or duplicate processor notifications for an earlier or
+     abandoned attempt MUST NOT confirm or fail a different attempt, and each
+     attempt's terminal outcome MUST be retained for idempotent replay. On
+     top-up confirmation or failure, `nextAction` clears to `null`; on
+     confirmation, `failureMessage` clears to `null`.
+   - When a top-up confirms on an `"exhausted"` Allowance (with `windowExpiresAt`
+     `null` or in the future) and `availableAmount > 0` (whenever any live
+     non-halted bound Resource has a positive-price metered component), the
+     Allowance transitions back to `"active"`, clears `stoppedAt`, and resumes
+     any Host-paused compute ([Section 7](#7-exit-protection)).
+   - Responds `200` with updated `Allowance` on synchronous confirmation, `202`
+     with `Retry-After` and `Allowance` (carrying `nextAction` while
+     interactive checkout is pending without changing `"active"` status) on
+     async funding, or `402 payment-failed` on immediate decline (without
+     registering `Idempotency-Key`). Idempotent replay returns the current
+     `Allowance` (`202` with `Retry-After` while that specific top-up attempt
+     is pending, `200` once confirmed or resolved).
+
+3. `POST {root}/allowances/{id}/close` requests early close. Requires funding
+   authority, `Idempotency-Key`, and no body (`allowance-state-conflict` if
+   already `"closed"`). Returns `200` with the `"closed"` `Allowance` or `202`
+   with `Retry-After` if draining open holds and final metering (`"closing"`).
+   Closing a `"pending"` Allowance or an Allowance with an in-flight checkout
+   cancels the pending checkout or refunds/credits any late-arriving payment
+   per `refundPolicy` without resurrecting the closed Allowance.
+
+   An Allowance also enters `"closing"` automatically when `windowExpiresAt` is
+   reached (`"expired"`), when `"exhausted"` and the latest `exitDeadline`
+   across its bound Resources passes (`"expired"`), or on documented Host
+   termination (`"host_terminated"`). While `"closing"`, no new bindings,
+   holds, or post-`stoppedAt` metered usage are accepted; before transitioning
+   to `"closed"` and freezing `settlement.finalAmount = chargedAmount`, the
+   Host MUST wait for all open holds to resolve (bounded by
+   `reconcileLimitSeconds`) and for final pre-`stoppedAt` metering to drain
+   (established by metering-pipeline drain confirmation or expiry of
+   `usageDelayLimitSeconds` after `stoppedAt`). The Host MUST NOT report
+   external collection or refund as complete in `settlement` before the payment
+   processor confirms or the Payment Method's settlement condition is met; once
+   confirmed, it calculates `taxAmount`, records `billedAmount` and
+   `refundedAmount` per disclosed `refundPolicy`, and attaches `receiptUrl`
+   when available.
+
+### 4.3 Payment redirects, ongoing billing, and crash safety
+
+- Ongoing periodic billing for standing Allowances: on a standing `"postpaid"`
+  or recurring-charge Allowance (`windowSeconds: null`), a Host MAY invoice or
+  collect accrued `chargedAmount - billedAmount` on its regular billing cycle
+  (for example, monthly) without closing the Allowance or interrupting running
+  Resources, updating `billedAmount`, `receiptUrl`, and
+  `GET {root}/billing/summary`.
+- Write-ahead durability: before calling an external payment processor to
+  charge, capture, void, or refund funds, the Host MUST durably persist the
+  intent and an external idempotency key so process restarts reconcile safely
+  without double-charging or double-refunding.
+
+### 4.4 Retention and idempotency
+
+Closed Allowances and their usage records MUST remain readable for at least
+`limits.replayWindowSeconds` after `settledAt` (and while any external refund
+or collection remains unresolved). Idempotency keys for funding and close
+routes follow [Core Protocol, Section 7](http.md#7-idempotency).
+
+## 5. Resource billing, switching, and Holds
+
+### 5.1 Binding Resources on create and update
+
+On a Settlement Host:
+
+- `CreateResource.settlement`: REQUIRED on `POST {root}/resources`
+  (`allowanceId` MAY be omitted or `null` only when `offering.pricing` is
+  `"free"`, in which case Allowance checks are skipped):
+  ```typescript
+  type CreateResourceSettlement = {
+    offering: { id: Identifier; revision: Identifier };
+    allowanceId?: Identifier | null; // required non-null unless offering.pricing === "free"
+  };
+  ```
+- `UpdateResource.settlement`: OPTIONAL on `PUT {root}/resources/{uid}`:
+  ```typescript
+  type UpdateResourceSettlement = {
+    expectedOffering?: { id: Identifier; revision: Identifier };
+  };
+  ```
+  If `expectedOffering` is supplied and differs from the Resource's current
+  `Resource.settlement.offering`, the Host MUST respond `offering-changed`
+  (`409`) so a concurrent billing change never silently charges an unexpected
+  tariff.
+- `Resource.settlement` on bound Resources:
+  ```typescript
+  type ResourceSettlement = {
+    allowanceId: Identifier | null; // null for unbound free Offering
+    offering: { id: Identifier; revision: Identifier };
+    exitGraceSeconds: Integer;
+    exitDeadline: Timestamp | null; // non-null when Allowance is exhausted/closing/closed
+    paused: boolean;                // true if Host paused active compute after stoppedAt
+  };
+  ```
+- `DELETE {root}/resources/{uid}` is always free and permitted regardless of
+  Allowance status, balance, or billing permission.
+
+Funding checks on bound `POST /resources`, bound `PUT /resources/{uid}` (not
+no-op `204`), and `POST /resources/{uid}/billing` (skipped for `"free"`
+Offerings when `allowanceId` is omitted or `null`):
+
+1. Allowance exists, Principal can read and charge it (`reference-not-found`
+   `422` if unreadable, `forbidden` `403` without charge permission), and
+   `Allowance.status` is `"active"` (`allowance-state-conflict` `409`).
+2. For new bindings (`POST /resources`, `POST /resources/{uid}/billing`),
+   Offering `(id, revision)` is currently published for `Resource.form`
+   (`reference-not-found` if unknown `id`, `offering-changed` `409` if retired
+   or different revision, `invalid-spec` if wrong `form`), matches
+   `Allowance.asset`, and accepts `Allowance.method` (with account entitlement
+   verified for `"included"` Offerings). In-place `PUT` uses the Resource's
+   already-bound Offering snapshot and MUST NOT fail solely because that
+   revision was later retired.
+3. Let `actionCost` be the `create` price on `POST /resources` and on
+   `PUT /resources/{uid}` while `Resource.confirmed` is `null` (no `create`
+   charge captured yet), the `update` price on `PUT /resources/{uid}` when
+   `Resource.confirmed` is non-null, and `0` if unpriced or on `/billing`. If
+   `availableAmount < actionCost`, or if the Offering has any `metered`
+   component with `unitPrice > 0` and `availableAmount <= actionCost`, respond
+   `allowance-exhausted` (`409`) without transitioning an `"active"` Allowance
+   to `"exhausted"`.
+
+### 5.2 Changing a Resource's billing binding
+
+`POST {root}/resources/{uid}/billing` atomically switches a live Resource to a
+different Allowance and/or Offering revision (for example, moving off an
+exhausted or expiring Allowance during exit grace, switching to an unbound
+`"free"` Offering, or upgrading to a new Offering revision). Works on all Forms
+(even `update: false`). Requires write permission on the Resource,
+`Idempotency-Key`, `Expected-Generation`, and:
+
+```typescript
+type ChangeResourceBilling = {
+  allowanceId?: Identifier | null; // required non-null unless target offering has pricing "free"
+  offering?: { id: Identifier; revision: Identifier };
+  extensions?: Record<ExactUrl, unknown>;
+};
+```
+
+- Fails with `resource-busy` (`409`) while an Operation is in progress on
+  `uid`, or `generation-mismatch` (`412`) on stale `Expected-Generation`.
+- If `offering` is omitted, the Host keeps `Resource.settlement.offering`
+  (requiring `offering` if the Resource has no current `Resource.settlement`).
+- When the target Offering has `pricing: "free"` and `allowanceId` is omitted
+  or `null`, the Host validates the published Offering and binds with
+  `allowanceId: null` without requiring an Allowance. Otherwise, it evaluates
+  funding checks 1–3 above (`actionCost = 0`).
+- On acceptance, the Host atomically cuts off metered accrual on the prior
+  Allowance at the switch timestamp, updates `Resource.settlement` (updating
+  `allowanceId`, `offering`, `exitGraceSeconds`, clearing `exitDeadline: null`,
+  and resuming `paused: false`), increments `Resource.generation` by `1` so
+  concurrent `PUT` requests observe the new pricing, and returns `200` with the
+  updated `Resource`. Idempotent replay returns `200` with the current
+  `Resource` (or `not-found` `404` if deleted or unreadable).
+
+### 5.3 Holds
+
+When accepting a `create` or `update` Operation with `actionCost > 0`, the Host
+atomically reserves `actionCost` in `Allowance.heldAmount` (reporting
+`Operation.settlement = { allowanceId, holdAmount, status: "held" | "captured" | "released" }`).
+
+- On Operation `succeeded` (within `reconcileLimitSeconds`), atomically
+  capture the hold, decrease `heldAmount`, increase `chargedAmount`, and append
+  an `"action"` `UsageRecord`.
+- On Operation `failed` (regardless of `effect`: `none`, `partial`, or
+  `unknown`), or if the Operation remains unresolved past
+  `reconcileLimitSeconds`, atomically release the hold at `$0` charge (and if
+  `reconcileLimitSeconds` already released the hold, never charge even if the
+  Operation later succeeds).
+
+## 6. Usage ledger
+
+`GET {root}/allowances/{id}/usage` returns `200` with `Page<UsageRecord>`,
+ordered chronologically (`recordedAt` ascending, ties by `id` ascending).
+Optional query filters: `resourceUid` (`Identifier`).
+
+```typescript
+type UsageRecord = {
+  id: Identifier;
+  allowanceId: Identifier;
+  resourceUid: Identifier;
+  operationId: Identifier | null;
+  offering: { id: Identifier; revision: Identifier };
+  kind: "action" | "metered";
+  componentId: Identifier;
+  meter: ExactUrl | null;
+  quantity: string | null; // non-negative integer ^(0|[1-9][0-9]{0,17})$ when metered; null when action
+  periodStart: Timestamp | null;
+  periodEnd: Timestamp | null;
+  asset: AssetCode;
+  amount: DecimalAmount;
+  recordedAt: Timestamp;
+};
+```
+
+- The usage ledger is append-only; recorded amounts MUST NOT be altered. Each
+  underlying metered measurement MUST contribute at most once (via durable
+  measurement identity or monotonic cumulative meter cursor), and metered usage
+  MUST be attributed to the Allowance and Offering revision active during the
+  half-open interval `[periodStart, periodEnd)` (splitting or rejecting
+  intervals that cross a `/billing` switch or fall before Resource creation; a
+  point reading with `periodStart` equal to `periodEnd` at an exact `/billing`
+  switch timestamp attributes to the new binding starting at that timestamp).
+- `Allowance.chargedAmount` MUST equal the exact sum of `UsageRecord.amount`
+  across all entries on that Allowance.
+- Metered accrual MUST NOT extend into any stopped interval of an Allowance
+  (past `Allowance.stoppedAt`, including historical stopped intervals retained
+  even if the Allowance later reactivates via `/fund`), past a `/billing` switch
+  timestamp on the prior Allowance, or past the earliest accepted
+  `DELETE {root}/resources/{uid}` cutoff while deletion remains unrecovered
+  (subsequent retried `DELETE` attempts MUST NOT advance that cutoff; only a
+  subsequent succeeded `PUT` clears the stopped cutoff, while retaining history
+  so late readings from the stopped interval remain rejected).
+- If a positive pre-cap metered charge exceeds `availableAmount`, truncate
+  `amount` to `availableAmount` (which may be `"0"` when headroom is already
+  `"0"`), absorb any excess at the Host's cost, and transition an `"active"`
+  Allowance to `"exhausted"` (`stoppedAt = now`) whenever `availableAmount` is
+  `"0"` after applying that charge (even if outstanding holds remain;
+  outstanding holds alone without an overflowing positive metered charge do not
+  exhaust the Allowance). Zero-cost metered intervals (pre-cap charge of `0`,
+  such as `quantity: "0"` or `unitPrice: "0"`) MUST NOT trigger exhaustion.
+
+## 7. Exit protection
+
+For every live Resource bound to an Allowance whose `status` is `"exhausted"`,
+`"closing"`, or `"closed"`:
+
+- If `Resource.confirmed` was non-null before `Allowance.stoppedAt`, or if a
+  `create` accepted before `Allowance.stoppedAt` subsequently confirms, the
+  Host MUST protect the Resource until at least
+  `max(Allowance.stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended
+  across `"exhausted"`, `"closing"`, and `"closed"` Allowances whenever an
+  in-flight non-delete Operation blocks `/billing` or `?refresh=true` so the
+  Principal retains a usable exit window after Host-imposed blocking ends, and
+  MUST expose the effective deadline directly in
+  `Resource.settlement.exitDeadline`. Unconfirmed Resources (`confirmed` is
+  `null` with no pending `create` accepted before `stoppedAt`) receive no exit
+  grace past `stoppedAt`.
+- Financial close at `windowExpiresAt` or on `/close` MUST NOT shorten any
+  confirmed Resource's `exitDeadline`.
+- Until `exitDeadline` passes, the Host MUST keep `GET {root}/resources/{uid}`
+  (including `?refresh=true` once idle), Form-defined data/checkpoint export
+  ([Authoring Contracts, Section 2.7](authoring.md#27-data-access-and-exit)),
+  `POST {root}/resources/{uid}/billing`, and free `DELETE {root}/resources/{uid}`
+  available, and MUST NOT unilaterally destroy the Resource or its data.
+- Where the Form explicitly allows compute pausing, a Host MAY pause active
+  compute on a confirmed Resource after `stoppedAt` while keeping stored data
+  exportable, setting `Resource.settlement.paused` to `true`. Whenever the
+  Allowance returns to `"active"` (via `/fund`) or the Resource moves to an
+  `"active"` Allowance or unbound `"free"` Offering (via `/billing`), the Host
+  MUST resume paused compute (`paused: false`).
+- After `exitDeadline` passes, the Host MAY reclaim the managed entity; unpaid
+  excess usage after `stoppedAt` MUST NOT be billed.
+
+## 8. Authoring Payment Methods
+
+### 8.1 Commercial Payment Methods
+
+Every Payment Method specification MUST declare:
+
+1. its canonical `ExactUrl` (or registered short token);
+2. its `billingModel` (`prepaid`, `postpaid`, or `authorize_capture`) and
+   whether it supports standing Allowances (`supportsStanding`) and top-ups
+   (`supportsTopUp`);
+3. how backing funds, credit, or entitlement are verified before activation or
+   binding, and any `nextAction` redirect/approval schema for interactive
+   checkout;
+4. its `refundPolicy` (`full`, `minus_rail_fee`, `credit_only`, or `none`),
+   late-payment handling after close, and dispute/chargeback handling;
+5. tax handling (`taxMode` and receipt/invoice generation), rail-level currency
+   rounding, residual treatment, and how refundable tax and processor fees
+   reconcile to receipts.
+
+### 8.2 Cryptographic and push-based Payment Methods
+
+Payment Methods that require client-signed payment proofs or push transfers
+(such as cryptographic payment protocols, payment channels, or on-chain assets)
+set `challengeRequired: true` in `PaymentMethodSupport` and define their own
+challenge, proof, and push-return mechanics in the Payment Method specification:
+
+- On `POST /allowances` or `POST /allowances/{id}/fund` without proof, the
+  Host MAY respond `402 Payment Required` (`payment-required`) with a
+  Payment Method `challenge` object binding method, amount, asset, origin,
+  payee, intended Principal, funding request, and expiry, and accept proof via
+  the `Payment-Credential` HTTP header (never logged or echoed).
+- Every such Payment Method specification MUST define unique proof or transfer
+  identity, payee and funding-intent binding, durable atomic one-time
+  allocation across distinct `Idempotency-Key` values so one proof or transfer
+  cannot fund multiple requests, and late or duplicate transfer handling.
+- Push-based Payment Methods that cannot refund to the sender automatically
+  define their own return address extension, dust threshold, and late-arrival
+  recovery rules inside the Payment Method specification rather than imposing
+  them on non-push commercial rails.
+
+## 9. Settlement registries
+
+### 9.1 Settlement problem types
+
+Each Settlement problem type URI is `https://takoform.com/v1/problems/`
+followed by the name below:
+
+| Name | Status | Default title | Defined in |
+| --- | --- | --- | --- |
+| `payment-required` | 402 | Payment required | [Section 8.2](#82-cryptographic-and-push-based-payment-methods) |
+| `payment-failed` | 402 | Payment failed | [Section 4.2](#42-opening-funding-and-closing-an-allowance) |
+| `offering-changed` | 409 | Offering revision changed | [Section 5.1](#51-binding-resources-on-create-and-update) |
+| `allowance-exhausted` | 409 | Allowance exhausted | [Section 5.1](#51-binding-resources-on-create-and-update) |
+| `allowance-state-conflict` | 409 | Allowance status does not permit this | [Sections 4.2](#42-opening-funding-and-closing-an-allowance) and [5.1](#51-binding-resources-on-create-and-update) |
+
+### 9.2 Settlement references
+
+Normative references specific to this profile:
+
+- [ISO4217] ISO, "Codes for the representation of currencies", ISO 4217.
+
+## 10. Conformance test areas
+
+This section is informative.
+
+| Area | Sections |
+| --- | --- |
+| Settlement discovery, Offerings, tax mode, and `GET /billing/summary` | 2, 3 |
+| Allowance lifecycle (standing, timed, zero-cap), `nextAction`, top-up, and close | 4 |
+| Resource binding, free Offerings, `/billing` switch, and failed-Op `$0` Holds | 5 |
+| Append-only usage ledger, `resourceUid` filtering, and exact decimal rounding | 6 |
+| Exit grace, visible `exitDeadline`, `paused` resume, and free `DELETE` | 7 |

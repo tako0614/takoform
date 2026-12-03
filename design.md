@@ -1,55 +1,36 @@
 # Takoform documentation design
 
-Approved direction: an explanatory Takoform overview with version selection in
-the header. This is a documentation interface, not a product marketing
-page. Its readers are Form authors, Host implementers and client implementers.
+Approved direction: a clear, single-version documentation site for
+`takoform.com/v1` serving Form/Interface/Meter authors, Host implementers, and
+Client implementers.
 
 ## Shared system
 
-- Genre: modern-minimal, technical and restrained.
-- Home: explain the shared resource/Form/Host/client model, illustrate a management
-  request and its lifecycle, then offer reader-specific guides. Do not add a
-  version list, catalogue-status panel or extra index layer.
-- Documentation: long-document layout with a version-scoped sidebar and outline.
-- Preserve VitePress's installed sans/mono fonts, light/dark palette, search
-  launcher, footer and keyboard conventions. Do not rotate themes.
-- Colours reference existing `--vp-c-*` tokens; fonts reference
-  `--vp-font-family-base` and `--vp-font-family-mono`. No external fonts or imagery.
+- Genre: modern-minimal, technical, and restrained.
+- Home: introduce the Form/Interface/Meter/Host/Client model and optional
+  Settlement Profile, show one concrete request/response lifecycle, then link
+  role-specific guides and the normative specification.
+- Documentation: long-document layout with a single clean sidebar and outline
+  (no multi-version switcher or legacy catalog noise).
+- Preserve VitePress's installed sans/mono fonts, light/dark palette, local
+  search, footer, and keyboard conventions (`--vp-c-*`, `--vp-font-family-base`,
+  `--vp-font-family-mono`). No external fonts, imagery, decorative motion, or
+  fabricated metrics.
 - Home spacing uses named local tokens in `website/.vitepress/theme/home.css`.
-  Controls use a minimum 44px touch target and an immediate visible focus ring.
-- No decorative motion, hero illustration, fabricated metrics, fake browser chrome,
-  new logo, or branding assets. Existing prose and code remain selectable text.
+  Controls maintain a minimum 44px touch target and visible focus ring.
 
 ## Information architecture
 
-The root is the actual Takoform overview, not a catalogue or secondary index. Primary
-navigation contains Overview and a separate API version selector. Keep publication
-status chatter out of the reading interface; the normative source and its language
-remain identified on specification pages. The whole site is English: page text,
-titles, navigation, search and other interface labels. There is no language
-selector or duplicate locale tree. Previously published `/en/` URLs redirect to
-their corresponding root pages; existing fragment IDs remain valid.
+The site is English-only and documents `takoform.com/v1`:
 
-`/v1/` and `/v2/` are the documentation entries. Existing guide and specification
-URLs remain reachable; a single route classifier assigns their version. v1 pages
-must not inherit v2 guides in the sidebar or previous/next navigation. Normative
-prose, raw sources and JSON schemas are not rewritten for presentation. The separately
-approved v2 editorial correction preserves protocol meaning and v1 bytes.
+- `/` — Overview (`HomePage`)
+- `/spec/v1/` — Mirrored normative specification (`Overview and Conventions`,
+  `Core Protocol`, `Settlement Profile`, `Authoring Contracts`, and
+  `Considerations and References`) plus informative `Examples`, with raw
+  Markdown sources served verbatim at `/_source/v1/*.md`.
+- `/start/`, `/model/`, `/client/`, `/host/`, `/authoring/`, `/conformance/`,
+  `/glossary`, `/site` — Concise implementation and reader guides.
 
-Every documentation page identifies its API version.
-Switch versions using explicit equivalent-page mappings only; when no equivalent
-exists, use the selected version's entry without carrying an unrelated fragment.
-Migration links explicitly name the other version. Shared pages remain neutral and
-do not acquire a version-specific sidebar by default.
-
-Search defaults to the page's version, or all versions on a neutral page. Readers
-can explicitly choose another scope. Filter the actual matches before truncating
-results and label each result's version. Keep focus trapping,
-Escape, arrow navigation, loading, empty and failure states accessible.
-
-## Acceptance
-
-Check source ownership, v1 frozen bytes, complete route/fragment reachability,
-version-scoped navigation, legacy redirects, search scoping and clear labels.
-Use 320/375/414/768px layouts and desktop light/dark browser checks. Build/CI,
-local browser evidence and production publication are distinct outcomes.
+Generated mirrors under `website/spec/v1/` and raw copies under
+`website/public/_source/v1/` are derived deterministically by `scripts/site.mjs`
+and never hand-edited.

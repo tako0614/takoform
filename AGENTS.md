@@ -4,24 +4,25 @@
 
 ## Repository
 
-- Scope: Independent Takoform Host API contract, public schemas and documentation, SDK/CLI verifiers, trust contracts, and generic conformance.
+- Scope: Vendor-neutral Takoform v1 (takoform.com/v1) HTTP protocol specification, optional Draft Settlement Profile, clean-room black-box conformance suite, and takoform.com documentation site.
 - Repository kind: `product`
 - Direct sibling dependencies: なし
 - Repository gate: `bun run check`
-- Canonical docs: [README.md](README.md), [spec/README.md](spec/README.md), [spec/conformance.md](spec/conformance.md), [spec/versioning.md](spec/versioning.md)
+- Canonical docs: [README.md](README.md), [spec/v1/README.md](spec/v1/README.md), [spec/v1/http.md](spec/v1/http.md), [spec/v1/settlement.md](spec/v1/settlement.md), [spec/v1/authoring.md](spec/v1/authoring.md), [spec/v1/considerations.md](spec/v1/considerations.md)
 
 ## Ownership
 
-- Owns: Normative Takoform Host API contract, exact public schemas, identity grammar, versioning rules, and public documentation / Publisher-neutral Go SDK/CLI, package verifier, Snapshot compiler, and trust and revocation contracts / Generic Form-neutral conformance, reference test harnesses, and proportionate release validation / Source, build, and owning-repository deploy entrypoint for the API and common-model-only takoform.com website
-- Does not own: Any Form family, Form definition, package release, publisher catalog, or publisher trust / Terraform or OpenTofu mappings, state, import, codecs, diagnostics, or Provider history / Host implementation, hosted Form instances, backend lifecycle, targets, credentials, pricing, billing, quota, capacity, or SLA / Backend managers or executable package code / Realized Cloudflare account/zone/route control, deployment credentials, credential brokers, or operator-private state machines
-- Hazards: The takoform-forms publisher and every other publisher use the same package, verification, trust, installation, support, and activation mechanism; never add a publisher class, badge, or bypass. / Past separately numbered document-set commits and tags are immutable evidence only; no document-version release lane, Host API /v1.1 lane, or package v2 identity exists. / Release claims require the exact immutable tag and public release readback; hosting and product activation remain outside this repository. / Remain independent of Takosumi, Takoserver, and Takosumi Hosted code.
+- Owns: Normative Takoform v1 (takoform.com/v1) Core Protocol, Authoring Contracts, Core registries, and SHA-256 freeze manifest (spec/v1.freeze.json) / Optional Draft Settlement Profile specification, Payment Method authoring rules, Settlement registries, and request-binding/ledger test vectors / Language-neutral black-box conformance probe, disposable reference Host, and requirement coverage tooling (conformance/v1/) / Source, deterministic mirror generation, and owning-repository deploy entrypoint for the takoform.com website
+- Does not own: Any concrete Form family, Form definition, Interface specification, Meter specification, or Payment Method specification / Terraform or OpenTofu mappings, state, import, codecs, diagnostics, or Provider history / Production Host implementation, hosted Form instances, backend lifecycle, targets, credentials, commercial pricing decisions, capacity, or SLA / Central Form catalogs, custodial wallets, payment rail operation, KYC/identity proofing, or tax calculation / Realized Cloudflare account/zone/route control, deployment credentials, credential brokers, or operator-private state machines
+- Hazards: Normative specification files in spec/v1/ must remain strictly vendor- and operator-neutral; never introduce privileged publishers, providers, or payment rails. / Once a normative file in spec/v1.freeze.json is marked frozen, edits are restricted to editorial corrections that preserve conforming behavior and record prior SHA-256 digests in history. / Keep clean-room separation between conformance/v1/reference-host.mjs and conformance/v1/{probe.mjs,v1-conformance.test.mjs} with zero shared code. / Remain independent of Takosumi, Takoserver, and Takosumi Hosted code.
 
 ## Required workflow
 
 - repo固有の挙動・契約・architectureは、このrepo自身のsourceとdocsを正本にします。共通工学ルールをこのrepoで再定義しません。
 - 通常変更はこのrepo内に閉じます。横断変更はtask ledgerに対象repoと順序を宣言し、unrelatedなdirty workを変更・stage・commitしません。
-- handoff前に `bun run check` を実行します。これはread-onlyで、`format-check`, `lint-or-static-analysis`, `type-or-compile`, `portable-tests`, `portable-build` を完全に検証し、未実装項目をskipしてはいけません。
-- formatの書き換えは明示的な `bun run fmt` だけで行い、checkやCIからsourceを書き換えません。
+- 最終candidateの統合・完了引継ぎ前に `bun run check` を実行します。これはread-onlyで、`format-check`, `lint-or-static-analysis`, `type-or-compile`, `portable-tests`, `portable-build` を完全に検証し、未実装項目をskipしてはいけません。
+- 作業途中の分担・報告・中断引継ぎには関連するfocused checkと未検証範囲を示します。その都度complete gateを要求せず、未検証の途中成果を完了扱いしません。
+- このrepoにformat writerはありません。`bun run fmt` は存在せず、実行するとcoreutilsのfmt(1)が動いて何もせず成功します。formatを直すときはformatterを直接呼びます。
 - task ledgerが必要な条件: The change modifies more than one repository. / The work changes production or release behavior. / The work changes a persisted schema or migrates data. / The work changes security, identity, credentials, authorization, billing, or authority. / The work destructively changes data or repository history.
 - secret、credential、production記録、private keyをrepoへcommitしません。
 

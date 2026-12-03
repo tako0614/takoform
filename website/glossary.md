@@ -1,90 +1,279 @@
 ---
 title: Glossary
-description: Key Host API v2 terms, organized around the distinction between Form and Host responsibilities.
+description: Definitions of takoform.com/v1 terms across the Core Protocol, Authoring Contracts, and the optional Settlement Profile.
 ---
 
-# Glossary {#glossary}
+# Glossary
 
-## Form {#form}
+Quick reference for terms used across `takoform.com/v1`. Authoritative
+definitions live in [Overview, Section 2.2](/spec/v1/#22-terms).
 
-A specification published by its author at an exact HTTPS URL. Each Form URL names one version of the contract and keeps that meaning, so a changed contract gets a new URL; the URL need not contain a version number. It defines Resource meaning and operation requirements; it is not itself a Host or execution environment. See [Form identity](/spec/host-api/v2/forms#publication).
+## Form
 
-## Host {#host}
+A specification at an exact HTTPS URL defining one kind of managed entity: its
+normalized `spec`, optional `privateInputs`, `observed` state, `output`,
+supported actions, and Form error codes. Hosts never fetch Form URLs at
+runtime, and `Resource.form` is immutable after creation. See
+[Authoring Forms](/spec/v1/authoring#2-authoring-forms).
 
-A service that implements Forms and exposes a Resource API to authenticated clients. Support for a particular Form varies by Host.
+## Interface
 
-## Discovery {#discovery}
+A specification at an exact HTTPS URL defining how callers or other Resources
+consume a managed entity. Forms list provided Interfaces in
+`FormSupport.interfaces`. Cross-Resource references
+(`{ "resourceUid": Identifier }`) target either an Interface exact URL or an
+allowed set of target Form URLs. See
+[Authoring Interfaces](/spec/v1/authoring#3-authoring-interfaces).
 
-The unauthenticated document at `/.well-known/takoform/v2` that a client reads first. It gives the API root (`baseUrl`), how to authenticate, optional capabilities, and limits such as the replay window. It lists no Forms, Resources, users, or secrets. See [Discovery and authorization](/spec/host-api/v2/http#discovery).
+## Meter
 
-## Form support {#support}
+A specification at an exact HTTPS URL defining one measurable unit of use, how
+non-negative integer quantities are counted, and how interval boundaries split.
+A Meter defines no currency or price. See
+[Authoring Meters](/spec/v1/authoring#4-authoring-meters).
 
-A Host's answer, from its `support` endpoint, for one exact Form URL: whether it implements every operation that Form requires, listed in `operations`, and whether it accepts private inputs for it. Support is a technical declaration, not authorization, a capacity reservation, or a promise that an Operation will succeed. See [Form support](/spec/host-api/v2/http#support).
+## Payment Method
 
-## Offering {#offering}
+A specification at an exact HTTPS URL or registered short token defining how
+funds are collected or returned through one payment mechanism, including
+postpaid billing. Every Payment Method declares its `billingModel` (`prepaid`,
+`postpaid`, or `authorize_capture`), `supportsStanding`, `supportsTopUp`,
+`refundPolicy`, optional `nextAction` checkout schema, and tax or receipt rules.
+Cryptographic `402` and push-based methods set `challengeRequired: true` and
+define their own proof and push-return mechanics. See
+[Authoring Payment Methods](/spec/v1/settlement#8-authoring-payment-methods).
 
-A Host-defined choice of terms for new Resources of a Form, such as a backend, limits, or pricing, selected by `id` and `revision`. Only a Host that advertises Offerings has them, and then every create names one. A Resource keeps the Offering it was created with; when the Host revises or withdraws that Offering, it does not silently change the Resource's price or backend. See [Offerings](/spec/host-api/v2/http#offerings).
+## Host
 
-## private inputs {#private-inputs}
+An HTTP server implementing the 10-route Core Protocol plus optional 4-route
+direct login for Operator-selected Forms, and optionally adding the 9-route
+Settlement Profile via `Discovery.settlement`.
 
-Form-defined secret string values, sent in `privateInputs` only when both Discovery and Form support declare the capability. They are not the credentials a client uses to authenticate to the Host. A Host never copies them into the Resource, Operation, ordinary logs, or errors, and never exposes a simple hash of them. See [Private inputs](/spec/host-api/v2/http#private-inputs).
+## Operator
 
-## Interface / Binding {#interface-binding}
+The party running a Host, selecting its Forms and Payment Methods, and
+publishing operational policies alongside recovery and commercial terms at
+`documentation` and `authentication.documentation`. See
+[Operator documentation](/spec/v1/#52-operator-documentation).
 
-Contracts a Form can define for using and connecting Resources. An Interface describes behavior a Resource offers to a caller, such as a runtime method or network protocol. A Binding is a connection between resources through which one Resource consumes a typed capability, such as another resource's Interface; it includes how an Interface is presented and what permissions it requires. The Form, or an exact external specification it references, defines each one's exact methods, input and result shapes, errors, limits, streaming or transaction behavior, and authority boundaries. A reference to another Resource alone does not transfer ownership, supply credentials, or authorize action on it, and a Binding must not silently reveal another Resource's credentials or private inputs. See [Interfaces and Bindings](/spec/host-api/v2/forms#interfaces-and-bindings).
+## Client
 
-## Resource {#resource}
+Software calling a Host, such as a CLI, an infrastructure tool, a background
+controller, or an automated agent.
 
-The Host's durable management record of one managed resource, not proof that a backend object currently exists. It has a UID, Form URL, Space, name, generation, `spec`, `observed`, `output`, and other fields defined by the contract.
+## Principal
 
-## UID {#uid}
+The stable account or organization identity a Host derives from authentication
+credentials and uses as the single boundary for tenant isolation, Resource
+naming, and Settlement billing (including cross-Resource references and
+Operations). Every Host exposes the active Principal, display `label`, optional `actor`, and optional
+`sessionId` at `GET {root}/me`. Rotating credentials or revoking login sessions
+preserves Resource ownership and replay history. See
+[Authorization and visibility](/spec/v1/http#31-authorization-and-visibility).
 
-The identifier a Host issues when it accepts a create. It is globally unique, never reused after deletion, and addresses the Resource in reads, updates, deletes, and Operations. The Resource's Form URL, Space, name, and any selected Offering never change for that UID. See [Resource](/spec/host-api/v2/http#resources).
+## Discovery
 
-## spec {#spec}
+The unauthenticated JSON document served at `GET /.well-known/takoform`. It
+declares `api: "takoform.com/v1"`, `baseUrl` (`{root}`), optional `name` and
+documentation URLs, `authentication`, `publicForms`, `login`, `privateInputs`,
+optional `settlement`, a single `extensions` map, and `limits` (`maxRequestBytes`,
+`maxPageSize`, `replayWindowSeconds`, optional `operationTimeoutSeconds`). See
+[Discovery](/spec/v1/http#2-discovery).
 
-The accepted desired state of a Resource. Update replaces the complete document.
+## Direct login
 
-## observed {#observed}
+The optional OAuth-free Host login flow enabled by `Discovery.login: true`,
+requiring `"Bearer"` in `authentication.schemes` and serving four routes under
+`{root}/login` (`POST {root}/login`, `POST {root}/login/{id}/poll`,
+`GET {root}/login/sessions`, and `DELETE {root}/login/sessions/{id}`) without
+`client_id` registration, redirect URIs, manual console API keys, or
+per-session permission matrices. Every session binds to a durable, recoverable
+Principal with its account permissions, verifies `userCode` on `verificationUrl`
+(served on `baseUrl`'s exact origin, which may redirect to an identity
+provider), burns `pollSecret` on one-time token pickup, stores only token
+hashes, tracks `lastUsedAt` and `current`, and lets users revoke lost devices
+without deleting Resources or locking out the account. See
+[Direct login](/spec/v1/http#32-direct-login).
 
-The latest state checked by the Host. It can lag behind the desired generation.
+## Resource
 
-## output {#output}
+The Host's durable record of one managed entity, addressed by a permanent `uid`,
+immutable `form`, live-unique `name` in the Principal's namespace, and optional
+immutable `clientReference`. It pairs accepted state (`generation`, normalized
+`spec`) with `confirmed` (`{ generation, spec } | null`), runtime state
+(`observed`, `observedAt`, `output`), `phase`, `lastOperation`, preserved
+`lastError`, and optional `settlement`. Deleted Resources return `404 not-found`.
+See [Resources](/spec/v1/http#5-resources).
 
-Values defined by the Form for using the Resource, such as a connection address. It may be empty, and it is not a second channel for desired state; an Operation's outcome is in its `status`, `effect`, and any `error`.
+## UID
 
-## generation / observedGeneration {#generation-observedgeneration}
+The Host-assigned identifier for a Resource. UIDs are never reused after
+deletion, and cross-Resource references bind to `uid`.
 
-`generation` identifies an accepted desired-state version. `observedGeneration` is the latest generation the Host has confirmed as realized, or 0 before any. It can stay behind `generation`, for example while a newer change is unfinished or after it fails; the Host advances it to a newer generation only after confirming that generation. An update or delete sends the `generation` it last read in `Takoform-Expected-Generation`. If the Resource has since moved on, a new request gets `409 generation_conflict` and is not accepted; resending an accepted request unchanged with its original Idempotency-Key still returns its original Operation. See [Update](/spec/host-api/v2/http#update).
+## spec
 
-## phase {#phase}
+The complete Form-normalized desired configuration accepted for `Resource.form`
+with defaults materialized. `PUT` replaces the whole `spec` object; sending an
+unchanged normalized `spec` on an `idle` Resource without `privateInputs` or
+`force: true` returns `204 No Content`.
 
-A Resource's management state: `pending`, `idle`, `deleting`, or `error`. `idle` means the last Operation succeeded and none is running; no phase, including `idle`, means the application is ready. See [Resource](/spec/host-api/v2/http#resources).
+## confirmed and observed
 
-## Operation {#operation}
+`confirmed` holds `{ generation, spec }` for the most recent generation
+confirmed in the execution target, or `null` before first success. `observed`
+and `observedAt` hold the latest runtime reading from the execution target,
+refreshable on demand via `GET {root}/resources/{uid}?refresh=true` without
+mutating the target, changing `confirmed`, or creating an Operation. See
+[Read and refresh](/spec/v1/http#53-read-and-refresh).
 
-A record of progress and outcome for Create, Update, or Delete. A client reads it and may fetch the Resource again.
+## output
 
-## status / effect {#status-effect}
+Form-defined non-secret values needed to consume a managed entity, such as
+service endpoints or connection identifiers.
 
-An Operation's `status` is `queued`, `running`, `waiting_input`, or `reconciling` while it is unfinished; `succeeded` and `failed` are terminal. Its `effect` says what is established about the Form-managed resource: `none`, `partial`, `complete`, or `unknown` when effects cannot yet be determined. `succeeded` always has `complete`, and `failed` has `none` or `partial`. `unknown` is never terminal: the Operation stays `reconciling` until the outcome is established, which can need an operator. A timeout alone never means `none`. See [Operations](/spec/host-api/v2/http#operations).
+## generation
 
-## Idempotency-Key {#idempotency-key}
+A positive integer concurrency version from `1` to `999999999999999` numbering
+each accepted action on a Resource plus each `/billing` switch. It starts at
+`1`, rises by `1` on every accepted `PUT`, `DELETE`, or `/billing` switch, and
+never decreases. Clients reconcile desired state against live state using
+`phase`, `confirmed.spec`, and fresh observations instead of treating
+`confirmed.generation < generation` alone as drift. `PUT`, `DELETE`, and
+`POST {root}/resources/{uid}/billing` require the plain header
+`Expected-Generation`: missing or malformed returns `400 invalid-request`,
+while mismatch returns `412 generation-mismatch`. See
+[Update](/spec/v1/http#54-update).
 
-A client-provided key that identifies retries of the same request. Reuse the exact same key (and identical request body and headers) only when retrying a lost response for that same operation within the [replay window](/glossary#replay-window); generate a fresh key for every new create, update, or delete.
+## phase
 
-## replay window {#replay-window}
+A Resource's management state: `pending`, `idle`, `deleting`, or `error`.
+`idle` reports that the last Operation succeeded without asserting runtime
+traffic readiness, which Forms report in `observed`. While `phase` is `error`,
+`Resource.lastError` preserves the failure summary (`code`, `message`, `action`,
+`effect`, `at`) past Operation retention expiry.
 
-Discovery's `replayWindowSeconds`: the minimum period from a request's first acceptance during which resending it unchanged with the same Idempotency-Key returns the original Operation. A client that got no response measures the window from its own first send and stops automatic replay before it ends; after that it reconciles from Operation and Resource evidence instead of resending. See [Retry and retention](/spec/host-api/v2/http#retry).
+## Operation
 
-## principal {#principal}
+The Host's durable record of one accepted `create`, `update`, or `delete`
+action, readable at `GET {root}/operations/{id}` and listed most recent first
+at `GET {root}/operations` (filterable by `resourceUid` and `status`). Accepted
+actions return `200` if terminal or `202` with `Retry-After` if still `pending`.
+See [Operations](/spec/v1/http#6-operations).
 
-The user or comparable identity a Host derives from credentials, not the credential bytes. An Idempotency-Key is scoped to the Host, API version, and principal; the Host's authentication documentation explains how a principal stays identifiable and authorized when credentials rotate. See [Retry and retention](/spec/host-api/v2/http#retry).
+## status and effect
 
-## Space {#space}
+An Operation tracks `status` (`pending`, `succeeded`, `failed`), a boolean
+`reconciling` flag, and `effect` (`none`, `partial`, `unknown`, `complete`).
+Whenever an execution outcome is uncertain, including after a Host crash and
+restart, `status` is `pending`, `reconciling` is `true`, and `effect` is
+`unknown`. A Host ends an Operation as `failed` with `effect` `unknown` only
+after permanently ceasing and fencing execution. On Settlement Hosts, any
+`failed` Operation releases its hold at `$0` charge. See
+[Operations](/spec/v1/http#6-operations) and
+[Holds](/spec/v1/settlement#53-holds).
 
-A Resource scope within a Host. Naming a Space does not grant permission to use it.
+## Idempotency-Key
 
-## v1-only terms {#v1-terms}
+A plain ASCII token header matching `^[A-Za-z0-9._:-]{16,128}$` (no quotes)
+required on every state-changing route except `/login*`. Keys are scoped to
+`(Host, Principal)` across all routes. Repeating an identical request replays
+the original outcome; reusing a key with a different payload, unverifiable
+private inputs, or while still in flight returns `409 idempotency-conflict`.
+See [Idempotency](/spec/v1/http#7-idempotency).
 
-FormRef, Form Package, Snapshot, InterfaceRef, BindingRef, the digest-bound Interface and Binding Definitions, a Resource's `revision` (the counter behind its v1 ETag), and `schemaDigest` belong to the frozen v1 contract. They are not synonyms for a v2 Form URL, Interface, Binding, or Resource generation; an Offering's `revision` is a separate v2 field. See the [frozen v1 specification](/spec/host-api/v1).
+## replay window
+
+`Discovery.limits.replayWindowSeconds`: the minimum time a Host keeps a
+registered `Idempotency-Key` and resulting Operation after the later of
+acceptance and completion. Clients measure this window from first send and
+reconcile through reads once it expires.
+
+## private inputs
+
+Write-only Form secret strings sent in `privateInputs` when both
+`Discovery.privateInputs` and `FormSupport.privateInputs` are `true`. Hosts
+never return or log them, store only a keyed `HMAC-SHA-256` comparison digest
+using a Host-held secret stored outside the idempotency table, and stage `PUT`
+replacements until the update succeeds so a failed update never destroys
+confirmed secrets. See [Private inputs](/spec/v1/http#8-private-inputs).
+
+## Offering
+
+A Settlement Host's published commercial terms for one Form at
+`GET {root}/offerings`, identified by immutable `(id, revision)` with `pricing`
+(`metered`, `free`, or `included`), `asset`, `taxMode` (`exclusive` or
+`inclusive`, where exclusive tax is computed per jurisdiction and reported
+separately in `taxAmount`), plain decimal `components`, `exitGraceSeconds`,
+optional `acceptedMethods`, and `termsUrl`. On `POST {root}/resources`,
+`CreateResource.settlement` is required (`allowanceId` may be omitted or `null`
+only when `pricing` is `"free"`); `delete` is never priced. See
+[Offerings and Tariffs](/spec/v1/settlement#32-offerings-and-tariffs).
+
+## DecimalAmount
+
+A non-negative base-10 decimal string matching
+`^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$` (such as `"0"`, `"10.00"`, or
+`"0.000007"`), paired with an `AssetCode` (ISO 4217 3-letter currency code or
+exact HTTPS URL). Hosts perform all monetary math in exact decimal or rational
+arithmetic, never binary floating-point. See
+[Settlement Profile Section 2](/spec/v1/settlement#2-money-tax-and-rounding).
+
+## Billing Summary
+
+The Principal-level spend overview served at `GET {root}/billing/summary`,
+reporting `periodStart`, `periodEnd`, `asOf`, per-currency `estimatedSpend`,
+`billedSpend`, `availableBalance`, `activeAllowances`, and `latestReceipts`
+(`subtotal`, `taxAmount`, `total`, `url`) in one request. See
+[Billing summary](/spec/v1/settlement#33-billing-summary).
+
+## Allowance
+
+A Principal-scoped spending cap funded or backed by one Payment Method in one
+`asset`, moving through `pending`, `active`, `exhausted`, `closing`, and
+`closed` while enforcing `chargedAmount + heldAmount <= maxAmount`,
+`availableAmount = max(0, maxAmount - chargedAmount - heldAmount)`, and
+`billedAmount <= chargedAmount` (cumulative usage billed or applied in the
+published `taxMode` basis, excluding unapplied prepaid deposits). Standing
+Allowances (`windowSeconds: null`, `windowExpiresAt: null`) top up repeatedly
+via `/fund` and support ongoing periodic billing (`billedAmount`, `receiptUrl`)
+without forced expiry or Resource moves; zero-cap Allowances (`maxAmount: "0"`)
+bind `pricing: "included"` Offerings without overage. Interactive checkout uses
+`nextAction: { kind: "redirect", url }` (safe browser URL syntax, allowing
+external HTTPS checkout origins), immediate rail declines return
+`402 payment-failed`, and closing drains holds and final metering before
+freezing `settlement` (`finalAmount`, `taxAmount`, `billedAmount`,
+`refundedAmount`, `receiptUrl`) per the disclosed `refundPolicy`. See
+[Allowance object and lifecycle](/spec/v1/settlement#41-allowance-object-and-lifecycle).
+
+## Hold
+
+Action funds reserved in `Allowance.heldAmount` while a priced `create` or
+`update` Operation runs, exposed in `Operation.settlement` (`allowanceId`,
+`holdAmount`, `status: "held" | "captured" | "released"`). Captures on success
+within `reconcileLimitSeconds` and releases at `$0` on any failure or past
+`reconcileLimitSeconds`. See [Holds](/spec/v1/settlement#53-holds).
+
+## Usage Record
+
+One immutable entry in an Allowance's append-only ledger at
+`GET {root}/allowances/{id}/usage` (chronological, filterable by `resourceUid`),
+recording `kind` (`action` or `metered`), `offering`, `componentId`, optional
+`meter`, `quantity`, `[periodStart, periodEnd]`, `asset`, and exact `amount`.
+Ledger amounts sum to `Allowance.chargedAmount`. See
+[Usage ledger](/spec/v1/settlement#6-usage-ledger).
+
+## Exit
+
+The Settlement rules protecting live Resources bound to an `exhausted`,
+`closing`, or `closed` Allowance. Confirmed Resources (and pending `create`s
+accepted before `stoppedAt` that later confirm) expose their effective deadline
+directly in `Resource.settlement.exitDeadline`: at least
+`max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
+`exhausted`, `closing`, and `closed` whenever an in-flight non-delete Operation
+blocks `/billing` or `?refresh=true`. `GET` (including `?refresh=true` once
+idle), Form data export, `POST {root}/resources/{uid}/billing` (including
+switching to an unbound `"free"` Offering), and free `DELETE` stay open until
+`exitDeadline`. Active compute may pause after `stoppedAt` (`paused: true`)
+where the Form permits and resumes (`paused: false`) when the Allowance tops up
+or the Resource switches to an active Allowance or unbound `"free"` Offering.
+See [Exit protection](/spec/v1/settlement#7-exit-protection).

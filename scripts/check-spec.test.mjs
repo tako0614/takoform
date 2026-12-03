@@ -1,0 +1,130 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  checkMarkdownLinks,
+  checkNormativeNeutrality,
+  checkRedirects,
+  NORMATIVE_FILES,
+  PROTOCOL_LANE,
+  runSpecChecks,
+  sha256Digest,
+  validateFreezeManifest,
+  validateFreezeTransition,
+} from "./check-spec.mjs";
+
+function makeTempRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "takoform-check-spec-"));
+  mkdirSync(join(dir, "spec/v1"), { recursive: true });
+  const entries = [];
+  for (const rel of NORMATIVE_FILES) {
+    const isSettlement = rel.endsWith("settlement.md");
+    const statusLine = isSettlement ? "Status: Draft, 2026-12-01." : "Status: Frozen, 2026-12-01.";
+    const content = `# Doc\n\n${statusLine}\n\n## 1. Section\n\nNeutral text.\n`;
+    writeFileSync(join(dir, rel), content, "utf8");
+    entries.push({
+      path: rel,
+      status: isSettlement ? "draft" : "frozen",
+      sha256: sha256Digest(Buffer.from(content, "utf8")),
+      history: [],
+    });
+  }
+  writeFileSync(
+    join(dir, "spec/v1.freeze.json"),
+    `${JSON.stringify({ kind: "takoform.spec.freeze", protocol: PROTOCOL_LANE, normativeFiles: entries }, null, 2)}\n`,
+    "utf8",
+  );
+  return dir;
+}
+
+describe("check-spec", () => {
+  test("passes on a valid frozen neutral spec tree", () => {
+    const dir = makeTempRepo();
+    try {
+      expect(runSpecChecks(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects modified normative bytes against spec/v1.freeze.json", () => {
+    const dir = makeTempRepo();
+    try {
+      writeFileSync(join(dir, "spec/v1/http.md"), "# Tampered\n", "utf8");
+      const problems = validateFreezeManifest(dir);
+      expect(problems.some((p) => p.includes("digest mismatch for spec/v1/http.md"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects vendor or legacy names inside normative prose", () => {
+    const dir = makeTempRepo();
+    try {
+      writeFileSync(join(dir, "spec/v1/settlement.md"), "# Settlement\n\nUse Stripe here.\n", "utf8");
+      const problems = checkNormativeNeutrality(dir);
+      expect(problems.some((p) => p.includes("Stripe"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects broken relative links and anchors", () => {
+    const dir = makeTempRepo();
+    try {
+      writeFileSync(join(dir, "spec/v1/README.md"), "# Top\n\nSee [bad](http.md#missing) and [nope](ghost.md).\n", "utf8");
+      const problems = checkMarkdownLinks(dir, ["spec/v1/README.md", "spec/v1/http.md"]);
+      expect(problems.length).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects broken _redirects targets and anchors", () => {
+    const dir = makeTempRepo();
+    try {
+      mkdirSync(join(dir, "website/public"), { recursive: true });
+      writeFileSync(
+        join(dir, "website/public/_redirects"),
+        "/v1/problems/* /spec/v1/considerations#1-section 302\n/bad /spec/v1/considerations#missing 302\n",
+        "utf8",
+      );
+      const problems = checkRedirects(dir);
+      expect(problems.length).toBe(1);
+      expect(problems[0]).toContain("#missing");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects missing website/public/_redirects when website exists", () => {
+    const dir = makeTempRepo();
+    try {
+      mkdirSync(join(dir, "website/public"), { recursive: true });
+      const problems = checkRedirects(dir);
+      expect(problems.some((p) => p.includes("missing required redirect manifest"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects frozen->draft regression or dropped history digests", () => {
+    const d1 = sha256Digest(Buffer.from("v1", "utf8"));
+    const d2 = sha256Digest(Buffer.from("v2", "utf8"));
+    const prev = {
+      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d1, history: [] }],
+    };
+    const regressed = {
+      normativeFiles: [{ path: "spec/v1/http.md", status: "draft", sha256: d2, history: [] }],
+    };
+    const probs = validateFreezeTransition(prev, regressed);
+    expect(probs.some((p) => p.includes('cannot regress from "frozen" to "draft"'))).toBe(true);
+    expect(probs.some((p) => p.includes("without recording prior digest"))).toBe(true);
+    const validErratum = {
+      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d2, history: [d1] }],
+    };
+    expect(validateFreezeTransition(prev, validErratum)).toEqual([]);
+  });
+});

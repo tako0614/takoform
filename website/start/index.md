@@ -1,205 +1,249 @@
 ---
-title: Getting started with v2
-description: Follow one fictional KeyValueEntry through Discovery, support, create, update, and delete.
-prev:
-  text: Host API v2
-  link: /v2/
-next:
-  text: Guides by role
-  link: /guides/
+title: Getting started
+description: Walk through takoform.com/v1 from discovery and direct login to optional Settlement billing, Resource mutations, live refresh, and exit.
 ---
 
-# Getting started with v2 {#start}
+# Getting started
 
-Host API v2 separates the Form that defines a Resource's meaning, the Host that implements supported Forms, and the client that manages Resources. The HTTP walkthrough below uses the fictional Host `host.example` and Form URL `https://forms.publisher.example/key-value-entry/1.0.0`. It does not identify a reachable service or published Form. See the [full request/response transcript](/spec/host-api/v2/examples) for all fields and failure branches, and the [glossary](/glossary) for key terms used below.
+This walkthrough follows one `takoform.com/v1` session from an empty terminal
+to safe exit. You start by running the local conformance suite, then walk
+through discovery, OAuth-free login, optional Settlement funding, Resource
+management, and leaving a Host.
 
-Any HTTP client can send these requests, and no running Host is needed to read this four-step walkthrough. When you are ready to check a real Host, run `curl` calls, or choose an Infrastructure as Code tool, see [Using v2](/use/); to build a client library or CLI, see [Implementing a client](/client/).
+## Run the local conformance suite
 
-## 1. Discover the Host and check Form support {#discover-support}
+The repository includes a disposable file-backed reference Host and a black-box
+HTTP test suite that run locally with Bun, requiring no network access or
+external accounts.
 
-A Form is a specification published by its author at an exact HTTPS URL that names one version of the contract; a Host is the service that implements it. The presence of a Form URL does not mean that a Host can execute it. First read the Host's [Discovery](/glossary#discovery) document for its endpoint and authentication scheme, then ask that Host about the exact Form URL.
+```bash
+git clone https://github.com/tako0614/takoform.git
+cd takoform
+bun test conformance/v1/v1-conformance.test.mjs
+bun conformance/v1/coverage.mjs
+```
+
+The coverage script maps Core and Settlement requirements across the probe and
+test suite. Tests verify direct login sessions, pre-JSON authentication
+ordering, crash recovery, idempotency races, and Settlement billing alongside
+reference safety.
+
+## 1. Discover and sign in
+
+Start with an unauthenticated `GET /.well-known/takoform` request on the Host
+origin.
 
 ```http
-GET /.well-known/takoform/v2 HTTP/1.1
-Host: host.example
+GET /.well-known/takoform HTTP/1.1
+Host: cloud.example
+```
 
-HTTP/1.1 200 OK
-Content-Type: application/json
-
+```json
 {
-  "api": "forms.takoform.com/v2",
-  "baseUrl": "https://host.example/apis/forms.takoform.com/v2",
-  "documentation": "https://host.example/docs",
+  "api": "takoform.com/v1",
+  "baseUrl": "https://cloud.example/v1",
+  "name": "Example Indie Cloud",
+  "documentation": "https://cloud.example/docs",
   "authentication": {
     "schemes": ["Bearer"],
-    "documentation": "https://host.example/docs/auth"
+    "documentation": "https://cloud.example/docs/auth"
   },
-  "capabilities": { "offerings": false, "previews": false, "privateInputs": false },
-  "limits": { "maxRequestBytes": 1048576, "maxPageSize": 100, "replayWindowSeconds": 86400 }
-}
-
-GET /apis/forms.takoform.com/v2/support?form=https%3A%2F%2Fforms.publisher.example%2Fkey-value-entry%2F1.0.0 HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
-
-HTTP/1.1 200 OK
-Content-Type: application/json
-Cache-Control: no-store
-
-{
-  "form": "https://forms.publisher.example/key-value-entry/1.0.0",
-  "supported": true,
-  "operations": ["create", "read", "update", "delete"],
-  "privateInputs": false
+  "publicForms": true,
+  "login": true,
+  "privateInputs": true,
+  "extensions": {},
+  "limits": {
+    "maxRequestBytes": 1048576,
+    "maxPageSize": 100,
+    "replayWindowSeconds": 86400,
+    "operationTimeoutSeconds": 600
+  }
 }
 ```
 
-Use Discovery's `baseUrl` and follow its authentication documentation. `support` reports this Host's technical support; it does not authorize the caller or reserve capacity.
+Throughout the guides and specification, `{root}` stands for `baseUrl` from
+discovery. Build each route URI by appending the route path to `{root}` as a
+plain string; relative URL resolution strips path prefixes in `baseUrl`.
+Production Hosts use HTTPS, while a Host bound only to loopback (`127.0.0.1`,
+`[::1]`, or `localhost`) may serve plain `http` when both Host and Client opt
+into local loopback operation. Clients never follow `3xx` redirects on
+discovery or API requests.
 
-## 2. Create, then read the Operation and Resource {#create-read}
+When `Discovery.login` is `true`, Clients can log into the Host directly
+without OAuth or manual console API keys (no `client_id` registration and no
+redirect URIs). Four routes under `{root}/login` handle the entire session
+lifecycle:
 
-The client chooses the Form URL, an authorized [Space](/glossary#space), name, a Form-conforming `spec`, and a fresh [Idempotency-Key](/glossary#idempotency-key) for each new operation. The Host issues the Resource [UID](/glossary#uid) and [Operation](/glossary#operation) ID.
+1. `POST {root}/login` with optional `{ clientName }` starts a login attempt
+   and ignores `Authorization` so lost or revoked tokens never block re-login.
+   Interactive Hosts return `202` with `Retry-After`, `verificationUrl`,
+   `userCode`, and `pollSecret`.
+2. Validate that `verificationUrl` belongs to `baseUrl`'s exact origin (the
+   Host's confirmation route there may redirect your browser to an identity
+   provider), open it, sign in or choose an organization, confirm `userCode`,
+   and approve.
+3. Poll `POST {root}/login/{id}/poll` with `{ pollSecret }` in the JSON body
+   until `200` returns the one-time `Bearer` token and burns `pollSecret`.
+4. List active device sessions with `GET {root}/login/sessions` (showing
+   `lastUsedAt` and `current`) and revoke a lost device or log out with
+   `DELETE {root}/login/sessions/{id}`. Every session binds to a durable,
+   recoverable Principal with its account permissions, so revoking sessions
+   never deletes Resources or locks you out.
+
+Call `GET {root}/me` next under any authentication scheme to confirm which
+`principal`, display `label`, `actor`, and `sessionId` you are operating on.
+Then read `GET {root}/forms` (unauthenticated when `publicForms` is `true`) to
+see each supported Form's exact URL, `update` and `privateInputs` booleans, and
+provided `interfaces`.
+
+The Principal is the single boundary for tenant isolation, Resource naming,
+references, and Settlement billing (including Operations). Group apps or
+environments using `Resource.name`, `clientReference` query filters on
+`GET {root}/resources` and `GET {root}/allowances`, and multiple Allowances or
+one shared standing Allowance per Principal.
+
+See [Discovery](/spec/v1/http#2-discovery),
+[Core Protocol Section 3](/spec/v1/http#3-authentication-identity-and-direct-login),
+and [Forms catalog](/spec/v1/http#4-forms-catalog).
+
+## 2. Compare prices and fund
+
+The [Settlement Profile](/spec/v1/settlement) is optional; free and self-hosted
+Hosts omit `Discovery.settlement`. Skip to [Section 3](#3-manage-resources) on
+those Hosts. Both Core and Settlement are Editor's Drafts being validated
+together before v1 freeze.
+
+When `Discovery.settlement` is present, it publishes `publicOfferings`,
+`taxMode` (`exclusive` or `inclusive`), `termsUrl`, `reconcileLimitSeconds`,
+`usageDelayLimitSeconds`, and `paymentMethods`. Each Payment Method entry
+declares its `asset`, `billingModel` (`prepaid`, `postpaid`, or
+`authorize_capture`), `minAmount`, `maxAmount`, `supportsStanding`,
+`maxWindowSeconds`, `supportsTopUp`, `refundPolicy` (`full`, `minus_rail_fee`,
+`credit_only`, or `none`), and `autonomous` flag.
+
+Query `GET {root}/offerings` (unauthenticated when `publicOfferings` is `true`)
+to compare plain decimal prices like `"0.01"` or `"0.000007"` across Hosts
+against exact Meter URLs. Offerings declare `pricing` as `metered`, `free`, or
+`included`. A `pricing: "free"` Offering can be created without any Allowance;
+a `pricing: "included"` Offering binds to a zero-cap (`maxAmount: "0"`) or
+active Allowance so subscription-included Resources incur no overage.
+
+Open a Principal-scoped Allowance with `POST {root}/allowances` carrying a
+plain `Idempotency-Key` and `{ method, asset, maxAmount, windowSeconds, clientReference }`.
+Omit `windowSeconds` or pass `null` when `supportsStanding` is `true` to create
+a standing Allowance that can top up repeatedly via `/fund` and supports
+ongoing periodic billing (`billedAmount`, `receiptUrl`) without forcing
+periodic close or Resource moves.
+
+- Synchronous funding via an existing credit balance, card on file, postpaid
+  credit, or verified `$0` entitlement returns `200` with an `active` Allowance.
+- Interactive checkout such as a hosted card page or 3DS2 approval returns
+  `202` with `Retry-After` and a `pending` Allowance carrying
+  `nextAction: { kind: "redirect", url, instructions }`. Both `nextAction.url`
+  and `receiptUrl` use safe browser URL syntax: `https` or loopback `http` when
+  `baseUrl` uses loopback `http`, with no userinfo, no control characters, and
+  no dot segments. They may point to external HTTPS payment or receipt origins;
+  validate the URL before opening it, never send Host API credentials to
+  external origins, and poll `GET {root}/allowances/{id}` until `active` or
+  `closed`.
+- Immediate decline returns `402 payment-failed` with a human-readable `detail`
+  and registers no `Idempotency-Key`, so you can retry with another method.
+
+Top up or extend an active or exhausted Allowance with
+`POST {root}/allowances/{id}/fund`; standing Allowances can top up repeatedly
+as long as `minAmount <= addAmount <= maxAmount` and
+`availableAmount + addAmount <= maxAmount`. Check current period spend,
+available balance, and latest receipts across all currencies in one call via
+`GET {root}/billing/summary`.
+
+See [Offerings and Tariffs](/spec/v1/settlement#32-offerings-and-tariffs),
+[Billing summary](/spec/v1/settlement#33-billing-summary), and
+[Allowance lifecycle](/spec/v1/settlement#42-opening-funding-and-closing-an-allowance).
+
+## 3. Manage Resources
+
+Create a Resource with a plain ASCII `Idempotency-Key` header (no quotes) and
+an optional `clientReference` for grouping or crash recovery. On a Settlement
+Host, `CreateResource.settlement` is always required with
+`{ offering: { id, revision }, allowanceId }`; omit `allowanceId` or set it to
+`null` only when `offering.pricing` is `"free"`.
 
 ```http
-POST /apis/forms.takoform.com/v2/resources HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
+POST /v1/resources HTTP/1.1
+Host: cloud.example
+Authorization: Bearer tok_example
 Content-Type: application/json
-Idempotency-Key: 946eec36-4a6a-41de-8f3c-e83d2c58c246
+Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000001
 
 {
   "form": "https://forms.publisher.example/key-value-entry/1.0.0",
-  "space": "default",
   "name": "greeting",
-  "spec": { "key": "greeting", "value": "hello" }
-}
-
-HTTP/1.1 202 Accepted
-Content-Type: application/json
-Cache-Control: no-store
-Location: https://host.example/apis/forms.takoform.com/v2/operations/op_create_1
-Retry-After: 1
-
-{
-  "id": "op_create_1", "resourceUid": "r_1", "action": "create", "generation": 1,
-  "status": "queued", "effect": "none",
-  "createdAt": "2026-10-04T12:00:00Z", "updatedAt": "2026-10-04T12:00:00Z",
-  "retainUntil": "2026-10-05T12:00:00Z"
+  "clientReference": "prod-web",
+  "spec": { "key": "welcome", "value": "Hello, world!" }
 }
 ```
 
-`202 Accepted` means “accepted, not finished.” After `Retry-After`, read the Operation by its ID, `op_create_1`, under the API root; its `Location` gives the same URL. Once it succeeds, fetch the Resource.
+Accepted actions return the Operation in the body: `200` if already terminal
+(`succeeded` or `failed`) or `202` with `Retry-After` if still `pending`. Poll
+`GET {root}/operations/{id}` using the validated `Operation.id`, or inspect
+recent work across devices with `GET {root}/operations?status=failed`.
 
-```http
-GET /apis/forms.takoform.com/v2/operations/op_create_1 HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
+Five rules govern day-to-day Resource operations:
 
-HTTP/1.1 200 OK
-Content-Type: application/json
-Cache-Control: no-store
+| Rule | Wire behavior |
+| --- | --- |
+| Plain headers | `Idempotency-Key` is a plain ASCII token (`16` to `128` characters, no quotes). `Expected-Generation` is a plain positive integer on `PUT`, `DELETE`, and `/billing` (a concurrency version, so reconcile desired state using `phase`, `confirmed.spec`, and fresh observations instead of `confirmed.generation < generation` alone); omitting or malforming it returns `400 invalid-request`, while a mismatch returns `412 generation-mismatch`. |
+| Safe no-op updates | Sending `PUT` on an `idle` Resource with an unchanged normalized `spec`, absent `privateInputs`, and no `force: true` returns `204 No Content` with no new generation, no Operation, and `$0` charge. Pass `force: true` for drift repair. |
+| Three-state Operations | Operations have `status` (`pending`, `succeeded`, `failed`), `reconciling: boolean`, and `effect` (`none`, `partial`, `unknown`, `complete`). Failed Operations preserve `Resource.lastError` past Operation retention and charge `$0` on Settlement Hosts. |
+| Live refresh | `GET {root}/resources/{uid}?refresh=true` reads live state from the execution target without mutating it, creating an Operation, or billing usage. It returns `409 resource-busy` while `pending` or `deleting` and `503 temporarily-unavailable` if the target is unreachable. |
+| Reference filtering | `Resource.form` is immutable after creation. List dependents holding a live reference to a Resource with `GET {root}/resources?references={uid}` before deleting it. |
 
-{
-  "id": "op_create_1", "resourceUid": "r_1", "action": "create", "generation": 1,
-  "status": "succeeded", "effect": "complete",
-  "createdAt": "2026-10-04T12:00:00Z", "updatedAt": "2026-10-04T12:00:01Z",
-  "retainUntil": "2026-10-05T12:00:01Z"
-}
+Errors return RFC 9457 `application/problem+json` using registered URIs under
+`https://takoform.com/v1/problems/{name}` (or `about:blank` for standard HTTP
+errors like `405`, `413`, `415`, or `500`). Deleted Resources return
+`404 not-found`.
 
-GET /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
+See [Resources](/spec/v1/http#5-resources),
+[Operations](/spec/v1/http#6-operations), and
+[Idempotency](/spec/v1/http#7-idempotency).
 
-HTTP/1.1 200 OK
-Content-Type: application/json
-Cache-Control: no-store
+## 4. Leave a Host
 
-{
-  "uid": "r_1", "form": "https://forms.publisher.example/key-value-entry/1.0.0",
-  "space": "default", "name": "greeting",
-  "generation": 1, "observedGeneration": 1,
-  "observedAt": "2026-10-04T12:00:01Z", "phase": "idle",
-  "spec": { "key": "greeting", "value": "hello" },
-  "observed": { "entryExists": true, "key": "greeting", "value": "hello" },
-  "output": {}, "lastOperation": "op_create_1"
-}
-```
+On a Settlement Host, an Allowance transitions to `exhausted` (setting
+`stoppedAt`) when metered charges hit `availableAmount`, or enters `closing`
+automatically when a finite `windowExpiresAt` passes. Standing Allowances have
+`windowExpiresAt: null` and run continuously until closed by the Client,
+exhaustion past exit deadlines, or Host termination.
 
-`spec` is the accepted desired value; `observed` is what the Host last checked. Matching [`generation` and `observedGeneration`](/glossary#generation-observedgeneration) means the Host has confirmed this generation as realized. Operation success or `phase: idle` alone does not establish application health.
+When an Allowance is `exhausted`, `closing`, or `closed`, every confirmed
+Resource, including a `create` accepted before `stoppedAt` that later confirms,
+exposes its effective protection deadline directly in
+`Resource.settlement.exitDeadline`: at least
+`max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
+`exhausted`, `closing`, and `closed` Allowances while an in-flight non-delete
+Operation blocks `/billing` or `?refresh=true`. Financial close at
+`windowExpiresAt` never shortens `exitDeadline`. Unconfirmed Resources with
+`confirmed: null` and no pending pre-stop `create` receive no exit grace past
+`stoppedAt`.
 
-## 3. Update the full spec with a generation condition {#update}
+Until `exitDeadline` passes, `GET {root}/resources/{uid}` (including
+`?refresh=true` once idle), Form data or checkpoint export, billing switches
+via `POST {root}/resources/{uid}/billing` (including switching to an unbound
+`"free"` Offering with `allowanceId: null`), and free `DELETE` stay open. A
+Host may pause active compute after `stoppedAt` where the Form allows, setting
+`Resource.settlement.paused: true`; topping up via `/fund` or switching to an
+active Allowance or unbound `"free"` Offering via `/billing` resumes compute
+(`paused: false`).
 
-Update replaces the complete `spec` document; it is not a patch. Send the generation you read and use a new key because this is a new operation.
+`DELETE {root}/resources/{uid}` is always free regardless of Allowance status,
+balance, or billing permission, and stops metered billing on acceptance. Call
+bodyless `POST {root}/allowances/{id}/close` to settle final charges
+(`settlement.finalAmount = chargedAmount`), calculate `taxAmount`, trigger any
+refund under the disclosed `refundPolicy`, and retrieve `settlement.receiptUrl`.
+Inspect itemized charges per Resource at
+`GET {root}/allowances/{id}/usage?resourceUid={uid}`.
 
-```http
-PUT /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
-Content-Type: application/json
-Idempotency-Key: 3908a7cc-5083-439f-9966-b3db7e405859
-Takoform-Expected-Generation: 1
-
-{ "spec": { "key": "greeting", "value": "welcome" } }
-
-HTTP/1.1 202 Accepted
-Content-Type: application/json
-Cache-Control: no-store
-Location: https://host.example/apis/forms.takoform.com/v2/operations/op_update_1
-Retry-After: 1
-
-{
-  "id": "op_update_1", "resourceUid": "r_1", "action": "update", "generation": 2,
-  "status": "queued", "effect": "none",
-  "createdAt": "2026-10-04T12:01:00Z", "updatedAt": "2026-10-04T12:01:00Z",
-  "retainUntil": "2026-10-05T12:01:00Z"
-}
-```
-
-Follow `op_update_1` to a terminal state and fetch Resource `r_1` again. In the successful example, both generations are 2 and the desired `spec.value` and observed `observed.value` are `welcome`. If the current generation is no longer 1, do not attach this stale request to the newer generation: reread the Resource and reconstruct the intended change.
-
-## 4. Delete with generation 2 {#delete}
-
-After confirming the current Resource generation, use that value for Delete. Deletion is also tracked by an Operation.
-
-```http
-DELETE /apis/forms.takoform.com/v2/resources/r_1 HTTP/1.1
-Host: host.example
-Authorization: Bearer <host-credential>
-Idempotency-Key: e1a20f10-0ac6-491d-b665-04de19f965f4
-Takoform-Expected-Generation: 2
-
-HTTP/1.1 202 Accepted
-Content-Type: application/json
-Cache-Control: no-store
-Location: https://host.example/apis/forms.takoform.com/v2/operations/op_delete_1
-Retry-After: 1
-
-{
-  "id": "op_delete_1", "resourceUid": "r_1", "action": "delete", "generation": 3,
-  "status": "queued", "effect": "none",
-  "createdAt": "2026-10-04T12:02:00Z", "updatedAt": "2026-10-04T12:02:00Z",
-  "retainUntil": "2026-10-05T12:02:00Z"
-}
-```
-
-Read `op_delete_1` and confirm success. A later Resource GET may return `410 Gone` if this Host retains a deletion marker or `404 Not Found` otherwise. Use the Operation as the evidence of the deletion result; do not infer backend effects from 404/410 alone. For the complete message shapes and recovery alternatives, see the [HTTP API](/spec/host-api/v2/http) and [full examples](/spec/host-api/v2/examples).
-
-## Where to go next {#next}
-
-The walkthrough followed the successful path. Each role has its own guide for calling a real Host or keeping that path reliable when responses are lost, generations conflict, or processes restart.
-
-### Using the API {#users}
-
-When you have a Host origin, credentials, a Space, and an exact Form URL, [Using v2](/use/) gives copyable `curl` commands for Discovery, `support`, create, and polling, and helps you choose between direct HTTP calls and a v2-compatible Infrastructure as Code tool. See the [request/response examples](/spec/host-api/v2/examples) for lost responses, conflicts, and partial failure.
-
-### Implementing a client {#client-implementers}
-
-Persist an intent record before sending, so after a lost response the identical request can be resent with its original key within the Host's replay window instead of starting a second change. The [client guide](/client/) covers replay deadlines, generation conflicts, and authorization changes.
-
-### Creating a Form {#form-authors}
-
-[Create a Form](/authoring/) designs the same fictional KeyValueEntry Form from the author's side: its `spec`, `observed` state, `output`, and recovery from an unknown result. The [Form requirements](/spec/host-api/v2/forms) are normative; finish with their [author checklist](/spec/host-api/v2/forms#author-checklist).
-
-### Implementing a Host {#host-implementers}
-
-An accepted Operation, its Idempotency-Key mapping, Resource UID and generation, and last verified observation must remain traceable across process restart. If a worker continues work after the HTTP handler returns, it must distinguish queued, running, and unknown outcomes on recovery. See the [Host implementation guide](/host-api/).
+See [Changing a Resource's billing binding](/spec/v1/settlement#52-changing-a-resources-billing-binding),
+[Usage ledger](/spec/v1/settlement#6-usage-ledger),
+[Exit protection](/spec/v1/settlement#7-exit-protection), and
+[Examples](/spec/v1/examples).

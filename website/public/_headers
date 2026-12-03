@@ -1,13 +1,8 @@
-# Preserve specification examples through CDN transformations (including email
-# obfuscation), retaining Pages' HTML revalidation and separate schema caching.
+# Preserve specification examples through CDN transformations while keeping revalidation.
 /spec/*
   cache-control: public, max-age=0, must-revalidate, no-transform
-/en/spec/*
-  cache-control: public, max-age=0, must-revalidate, no-transform
 
-# Published schema bytes are resolved by machines from other origins. Without
-# an explicit allow, a browser-based validator resolving a $id gets an opaque
-# failure that looks like the schema being absent.
-/schemas/*
+# Raw normative Markdown sources are fetched by tools and verifiers across origins.
+/_source/*
   access-control-allow-origin: *
-  cache-control: public, max-age=3600
+  cache-control: public, max-age=0, must-revalidate, no-transform

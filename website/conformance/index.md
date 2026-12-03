@@ -1,118 +1,161 @@
 ---
-title: V1 conformance checks
+title: Conformance probe
+description: Run the black-box takoform.com/v1 conformance probe, crash-recovery test suite, and requirement coverage check against the reference Host or your own server.
 ---
 
-# <span id="conformance-と参照実装"></span>V1 conformance checks {#conformance-checks}
+# Conformance probe
 
-This non-normative guide explains the retained v1 verification tools and reports. For v2 requirements,
-read the [v2 HTTP API](/spec/host-api/v2/http#conformance).
-The package, Snapshot, and signature checks below are not mandatory v2 requirements.
+The repository includes a black-box HTTP conformance probe and a disposable
+file-backed reference Host under `conformance/v1/`. The reference Host and the
+probe share no code; the probe validates public HTTP behavior directly against
+the specification.
 
-A report describes whether the named data or implementation satisfies the
-requirements under test. A valid package, for example, does not establish that
-its Form is usable on a particular Host.
+| File | Role |
+| --- | --- |
+| `conformance/v1/probe.mjs` | Black-box HTTP checks (`runCoreConformance` and `runSettlementConformance`) that run against any conforming Host. |
+| `conformance/v1/reference-host.mjs` | Disposable file-backed Host implementing Core and optional Settlement for test Forms and simulated payment rails. |
+| `conformance/v1/harness.mjs` | Process launcher and admin driver for simulated clocks, fault injection, and fake payment rail control. |
+| `conformance/v1/requirements.json` | Machine-readable map of Core and Settlement requirements pointing into `spec/v1/`. |
+| `conformance/v1/v1-conformance.test.mjs` | End-to-end test suite exercising probe checks, crashes, races, and settlement faults. |
+| `conformance/v1/coverage.mjs` | Reports requirement coverage across `requirements.json`, `probe.mjs`, and `v1-conformance.test.mjs`. |
 
-The [v1 conformance specification](/spec/conformance) defines the retained requirements. The [Takoform repository](https://github.com/tako0614/takoform) also provides a [v2 HTTP probe](/host-api/#check) that you run against your own Host with a disposable Resource of a Form it supports for create, read, update and delete.
+## Run the bundled suite
 
-## <span id="claim-を分けて読む"></span>What each result covers {#result-coverage}
+Run the test suite and requirement coverage report locally with Bun; no
+external services or credentials are required.
 
-| Evidence source | What it checks | What it does not establish |
-| --- | --- | --- |
-| `form-package verify` | One v1 Form Package's index, declared files, FormRef and digests | Host support, publication, or lifecycle behavior |
-| `generic-conformance verify` | Caller-supplied package, Interface, Binding and Snapshot artifacts; reference closure, order-independent compilation, and failure behavior | Host lifecycle requests, fencing, support, activation, runtime code, or publisher family semantics |
-| `takoform-trust verify-bundle` | One subject's Sigstore bundle against the trusted root and publisher policy you supply, including transparency-log inclusion | That you chose the right trusted root or publisher, or that the subject is safe to install |
-| `takoform-trust check-not-revoked` | That a package digest and FormRef are not revoked by a verified revocation checkpoint that extends your previous pin or starts the chain | Installation, support or activation, or that no newer checkpoint revokes them |
-| v2 HTTP baseline probe | A disposable Resource of a caller-selected Form, through an injected transport, for the probe's implemented checks | Complete Host or Form conformance, production operation, or a reusable SDK |
-| Host, client, or publisher report | Only the exact implementation or workflow named in its evidence | Claims about a different Host, client, Form, publisher, or release |
-
-Conformance claims belong to their stated subjects. One result does not transfer to another subject or establish production readiness.
-
-## <span id="repository-から実行できる-harness"></span>Run local verification {#run-local-verification}
-
-First fetch dependencies at the root of a Takoform repository clone. This step may access the network.
-
-```console
-go mod download
+```bash
+bun test conformance/v1/v1-conformance.test.mjs
+bun conformance/v1/coverage.mjs
 ```
 
-After dependencies are available, the following checks do not access the network or modify resources.
+### Core Protocol
 
-```console
-go run ./cmd/form-package verify conformance/takoform-v1/generic-host/external-family/counter-reservation
+Discovery and identity tests verify `GET /.well-known/takoform` flat fields
+(`login`, `privateInputs`, optional `settlement`, `extensions` map, and
+`limits`), `GET {root}/me` (`principal`, `label`, `actor`, `sessionId`),
+`GET {root}/forms`, and multi-tenant Principal isolation. Transport checks
+cover opt-in loopback HTTP `Host` validation plus `Origin` and `Sec-Fetch-Site`
+rejection. Direct-login checks cover all four OAuth-free routes under
+`{root}/login`: `POST /login` ignoring `Authorization`, `userCode` verification
+on `verificationUrl`, one-time `pollSecret` burn with uniform `404 not-found`,
+hash-only token storage, `GET /login/sessions` with `lastUsedAt` and `current`,
+per-session revocation via `DELETE /login/sessions/{id}`, and anti-lockout
+binding to durable, recoverable Principals.
+
+Request and lifecycle tests verify plain `Idempotency-Key` and
+`Expected-Generation` headers, `URLSearchParams` query parsing, single-parse
+UTF-8 JSON handling, the four security and idempotency evaluation-order
+invariants, and the 13 Core RFC 9457 problem types. Resource checks exercise
+immutable `Resource.form`, `clientReference` lookup, `phase` and `references`
+filters on `GET {root}/resources`, `GET {root}/resources/{uid}?refresh=true`
+(returning `409 resource-busy` while active and `503` when unreachable without
+creating an Operation), safe no-op `204` `PUT` alongside `force: true`, staged
+`privateInputs`, `Resource.lastError` persistence, 3-state Operations
+(`pending`, `succeeded`, `failed` with `reconciling: boolean`),
+`GET {root}/operations` reverse-chronological listing, and serialized acyclic
+cross-Resource reference checks.
+
+### Crashes and concurrency
+
+Fault-injection tests kill `reference-host.mjs` with `SIGKILL` after durable
+acceptance, during execution-target mutation, and around external payment
+calls. When the Host restarts against the same state directory, the suite
+checks that interrupted Operations reload as `status: "pending"`,
+`reconciling: true`, and `effect: "unknown"`, terminal Operations remain
+unchanged, and write-ahead payment intents reconcile without double-charging or
+double-refunding. Concurrency tests send parallel copies of a state-changing
+request and confirm that the Host accepts at most one.
+
+### Settlement Profile
+
+Settlement tests verify `Discovery.settlement` (`publicOfferings`, `taxMode`,
+`termsUrl`, `reconcileLimitSeconds`, `usageDelayLimitSeconds`, and
+`paymentMethods` with `billingModel`, `supportsStanding`, `supportsTopUp`,
+`refundPolicy`, and `autonomous`), decimal-string `GET {root}/offerings`
+(`metered`, `free`, and `included`), and `GET {root}/billing/summary`
+(`estimatedSpend`, `billedSpend`, `availableBalance`, `activeAllowances`, and
+`latestReceipts`).
+
+Allowance and resource tests cover standing (`windowSeconds: null`), timed, and
+zero-cap (`maxAmount: "0"`) Principal-scoped Allowances, synchronous `200`,
+interactive `202` `nextAction: { kind: "redirect", url }`, and immediate
+`402 payment-failed` decline handling, ongoing periodic billing (`billedAmount`,
+`receiptUrl`), `POST {root}/allowances/{id}/fund` top-ups and reactivation, and
+`POST {root}/allowances/{id}/close`. Further checks cover `pricing: "free"`
+Offerings without an Allowance, `UpdateResource.settlement.expectedOffering`
+compare-and-swap (`409 offering-changed`), atomic
+`POST {root}/resources/{uid}/billing` switching on all Forms, `heldAmount`
+reservations releasing at `$0` on failed Operations or past
+`reconcileLimitSeconds`, append-only `GET {root}/allowances/{id}/usage`
+filtering by `resourceUid`, visible `Resource.settlement.exitDeadline`,
+`paused` compute resume, and always-free `DELETE`.
+
+## Probe your own Host
+
+Import `runCoreConformance` and `runSettlementConformance` from
+`conformance/v1/probe.mjs`, or run its CLI, to test an independent Host over
+its public HTTP API. The probe initializes requirement reporting from the full
+applicable catalog, reporting `executed`, `failed`, `partial`, `untested`, and
+`complete` separately from `ok`. Before issuing any non-`GET` request, the
+probe requires boolean `disposable: true` (`--disposable` on the CLI); with
+`disposable` set to `false` by default, it sends only safe read-only `GET`
+requests covering discovery, catalogs, billing summaries, and request framing,
+marking mutating requirements and disabled optional features as `untested`.
+Pass `--disposable` or `disposable: true` only against a sandbox or disposable
+Host to run mutating checks, including direct login alongside Resource CRUD and
+Settlement funding.
+
+```js
+import {
+  runCoreConformance,
+  runSettlementConformance,
+} from "./conformance/v1/probe.mjs";
+
+const core = await runCoreConformance({
+  origin: "https://your-host.example",
+  token: "<primary-token>",
+  secondaryToken: "<secondary-principal-token>",
+  readOnlyToken: "<read-only-principal-token>",
+  disposable: false,
+  allowLocalHttp: false,
+});
+if (!core.ok) {
+  throw new Error(`Core probe failed (${core.failed} failures)`);
+}
+
+const settlement = await runSettlementConformance({
+  origin: "https://your-host.example",
+  token: "<primary-token>",
+  secondaryToken: "<secondary-principal-token>",
+  readOnlyToken: "<read-only-principal-token>",
+  disposable: true,
+  allowLocalHttp: false,
+});
+if (!settlement.ok) {
+  throw new Error(`Settlement probe failed (${settlement.failed} failures)`);
+}
 ```
 
-This checks one local v1 package's index, declared files, FormRef and digests.
+Each option controls one piece of the black-box run:
 
-```console
-go run ./cmd/generic-conformance verify --manifest conformance/takoform-v1/generic.json
-```
+| Option | Purpose |
+| --- | --- |
+| `origin` | Target Host origin serving `GET /.well-known/takoform`. |
+| `token` | Bearer token for a Principal with Resource and funding write permissions. |
+| `secondaryToken` | Bearer token for a second Principal isolated from the primary Principal's Resources and Allowances, used to verify `404 not-found`, `422 reference-not-found`, and cursor isolation. |
+| `readOnlyToken` | Bearer token for a Principal with read permission on the primary Principal's targets but no write or funding permission, used to verify `403 forbidden`. |
+| `disposable` | Defaults to `false` (requires boolean `true`, or `--disposable` on CLI, before issuing any non-`GET` request). When `false`, only safe read-only `GET` checks run and mutating or disabled-feature requirements report as `untested` alongside `executed`, `failed`, `partial`, and `complete` separately from `ok`. |
+| `allowLocalHttp` | Set `true` only to opt into local loopback HTTP (`127.0.0.1`, `[::1]`, or `localhost`). Leave `false` for HTTPS deployments. |
 
-This checks local package, Interface, Binding and Snapshot artifacts, reference
-closure, input-order independence and no usable partial Snapshot on failure.
-`external-family` and `zero-family` are fixtures, not real Forms or running
-Hosts. The generic corpus is an artifact compiler check; it does not execute
-Host operations or verify Host or client implementations.
+## What conformance tests cover
 
-Neither command performs Host resource operations, activates a Form or starts executable code.
-
-## <span id="report-を読むときの確認点"></span>Reading a report {#reading-a-report}
-
-1. Check the subject of the report, not just `status`.
-2. Identify the verified definition using all four FormRef fields.
-3. Distinguish the package index's `packageDigest` from the definition's `schemaDigest`.
-4. Check publication and Host operation outcomes separately in the publisher's or Host's records.
-
-## Verify signatures and revocation {#verify-trust}
-
-`takoform-trust` runs the [trust contract](/spec/trust/) offline on files you
-supply. It has no built-in trusted root, default publisher, or bypass: you
-choose every input and keep the results. Install it with
-`go install github.com/tako0614/takoform/cmd/takoform-trust@latest` (then
-`takoform-trust version` prints the release to record with your results), or
-run it from a clone with `go run ./cmd/takoform-trust`.
-
-| Command | Inputs | Prints on success |
-| --- | --- | --- |
-| `verify-bundle` | `--subject`, the exact signed file; `--bundle`, its Sigstore v0.3 keyless message-signature bundle; `--trusted-root`, the Sigstore trusted root you select; `--policy`, the exact publisher-policy file | A bundle verification report with `status`, the subject, bundle and trusted-root digests, the issuer, repository, workflow and ref that signed it, and the source, workflow and build-config commits from its certificate |
-| `verify-checkpoint` | `--checkpoint`, the publisher's canonical revocation checkpoint, with its `--bundle`, `--trusted-root` and `--policy`; `--previous-pin`, the pin from the checkpoint before it (omit only for the first checkpoint of a chain) | A checkpoint verification report, including the `pin` to keep for the next one |
-| `check-not-revoked` | The `verify-checkpoint` inputs, plus `--package-digest` and `--form-ref`, a FormRef file | `{"status": "not-revoked", ...}` with the digest, the FormRef and the checkpoint report |
-
-```console
-takoform-trust check-not-revoked \
-  --checkpoint checkpoint.json --bundle checkpoint.sigstore.json \
-  --trusted-root trusted-root.json --policy publisher-policy.json \
-  --previous-pin previous-pin.json \
-  --package-digest sha256:<package digest> --form-ref form-ref.json
-```
-
-Each command prints JSON to standard output and exits 0 only when the whole
-verification passes. On failure it prints
-`{"status": "error", "code": ..., "message": ...}` to standard error and exits
-1, or 2 for a usage error. The codes are `usage`, `input-error`,
-`invalid-policy`, `malformed-bundle`, `malformed-trusted-root`,
-`missing-transparency`, `invalid-checkpoint`, `verification-failed` and
-`revoked`.
-
-Without `--previous-pin`, only the first checkpoint of a publisher's chain
-verifies; for the current format that is the signed sequence-0 genesis, which
-revokes nothing. After a checkpoint verifies, save the `pin` object from its
-report (`checkpoint.pin` in `check-not-revoked` output) as the
-`--previous-pin` file for the next checkpoint, and keep it with the publisher
-policy that verified it. Each checkpoint must be the next sequence after your
-pin and extend it, so verify a publisher's checkpoints in order; rollback,
-omission and forks fail. To check another package against the same
-checkpoint, pass the same previous pin again. A pin is not authority for
-another publisher. A passing result is an input to your own decisions: it does
-not install, support or activate a Form.
-
-## Source code {#source}
-
-Verification tools and fixtures are on [GitHub](https://github.com/tako0614/takoform).
-For checks of the OpenTofu implementation, see
-[terraform-provider-takoform](https://github.com/tako0614/terraform-provider-takoform).
-
-## <span id="次に読む"></span>Read next {#read-next}
-
-- [Retained Host API v1](/spec/host-api/v1) — v1 discovery and operations.
-- [Migration to v2](/spec/host-api/v2/migration) — differences when moving to the separate API.
-- [Host API v1](/v1/) — the specification covered by these checks.
+Passing `probe.mjs` verifies observable HTTP behavior against
+[Core Protocol, Section 11](/spec/v1/http#11-conformance-test-areas) and
+[Settlement Profile, Section 10](/spec/v1/settlement#10-conformance-test-areas).
+A black-box run does not cover every requirement on its own: you still need to
+satisfy every normative rule of your claimed class in
+[Conformance classes](/spec/v1/#51-conformance-classes), publish helpful
+[Operator documentation](/spec/v1/#52-operator-documentation), satisfy each
+listed Form's own specification, and test durability against your real
+execution target.

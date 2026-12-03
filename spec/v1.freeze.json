@@ -1,0 +1,36 @@
+{
+  "kind": "takoform.spec.freeze",
+  "protocol": "takoform.com/v1",
+  "normativeFiles": [
+    {
+      "path": "spec/v1/README.md",
+      "status": "draft",
+      "sha256": "sha256:619b6b53b7ea24519518a626bfd49a9014c6278ebe273ba3333baed941a8c752",
+      "history": []
+    },
+    {
+      "path": "spec/v1/http.md",
+      "status": "draft",
+      "sha256": "sha256:22e6e1c1cc92317444c765e7896016bbd5478af0eda80a99ee8f035c6d516eff",
+      "history": []
+    },
+    {
+      "path": "spec/v1/settlement.md",
+      "status": "draft",
+      "sha256": "sha256:67d6b6979658977d7f462e7be034955a5bffb9eba6dd51169d5a5949536f44ca",
+      "history": []
+    },
+    {
+      "path": "spec/v1/authoring.md",
+      "status": "draft",
+      "sha256": "sha256:5511ae434ce34a60b4b707e6aa92bf4ceecc32759bcbe4de9ca8b15b697370a6",
+      "history": []
+    },
+    {
+      "path": "spec/v1/considerations.md",
+      "status": "draft",
+      "sha256": "sha256:9d2e2215f95c2e3729c8c8f4fc7fe1e2d638aa90bd378cd382307f261c98650c",
+      "history": []
+    }
+  ]
+}

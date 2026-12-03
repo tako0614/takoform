@@ -1,0 +1,287 @@
+{
+  "protocol": "takoform.com/v1",
+  "requirements": [
+    {
+      "id": "CORE-DISC-01",
+      "class": "core",
+      "section": "http.md#2-discovery",
+      "text": "GET /.well-known/takoform requires no authentication, ignores Authorization, discloses no Principal or Resource data, and returns Discovery with api \"takoform.com/v1\", valid baseUrl, authentication, publicForms, login, privateInputs, optional settlement, extensions map, and positive limits."
+    },
+    {
+      "id": "CORE-DISC-02",
+      "class": "core",
+      "section": "http.md#2-discovery",
+      "text": "Discovery baseUrl, optional documentation and authentication.documentation URLs, and ExactUrls (allowing @ in path segments while rejecting empty // segments, dot segments, authority userinfo, uppercase host, IP literal, and :443) satisfy URL safety rules; authentication.schemes includes \"Bearer\" whenever login is true."
+    },
+    {
+      "id": "CORE-DISC-03",
+      "class": "core",
+      "section": "http.md#12-routes",
+      "text": "Disabled optional profiles and /login* routes when Discovery.login is false respond with 404 not-found."
+    },
+    {
+      "id": "CORE-HTTP-01",
+      "class": "core",
+      "section": "http.md#11-http",
+      "text": "Loopback HTTP or unauthenticated Hosts validate Host authority (400 invalid-request) and reject cross-origin Origin, repeated or combined Origin headers, Sec-Fetch-Site: cross-site, or repeated Sec-Fetch-Site headers (403 forbidden); path parameters reject %2F, invalid percent-encoding/UTF-8, and dot segments with 400 or 404 problem responses; query parameters follow standard URL query parsing (+ as space)."
+    },
+    {
+      "id": "CORE-HTTP-02",
+      "class": "core",
+      "section": "http.md#13-json-and-framing",
+      "text": "JSON and HTTP framing enforce 413 over limits.maxRequestBytes, 415 on unsupported media type, 405 with Allow on unsupported methods, and 400 invalid-request on malformed JSON, non-object roots, unknown top-level request members, unexpected bodies on bodyless routes, and unknown or repeated query parameters."
+    },
+    {
+      "id": "CORE-HTTP-03",
+      "class": "core",
+      "section": "http.md#14-header-fields",
+      "text": "Cache-Control: no-store is sent on all non-public responses; Idempotency-Key and Expected-Generation use plain unquoted header syntax; Retry-After (delay-seconds) is sent on 202 and 429 responses."
+    },
+    {
+      "id": "CORE-AUTH-01",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "text": "Protected routes authenticate and authorize before revealing target existence: 401 unauthenticated with WWW-Authenticate on missing/invalid credentials, 404 not-found on unknown/deleted/unreadable targets, 403 forbidden on readable targets lacking action permission, and 422 reference-not-found on unreadable body references."
+    },
+    {
+      "id": "CORE-AUTH-02",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "text": "GET {root}/me returns 200 PrincipalInfo (principal, label, optional actor, optional sessionId) across static credentials, team-member actors sharing a Principal, direct-login sessions, and unauthenticated loopback mode."
+    },
+    {
+      "id": "CORE-AUTH-03",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "text": "Multi-tenant Hosts isolate Principal namespaces so one Principal cannot read, reference, collide with by Resource name, or mutate another Principal's Resources, Operations, or sessions."
+    },
+    {
+      "id": "CORE-LOGIN-01",
+      "class": "core",
+      "section": "http.md#32-direct-login",
+      "text": "POST {root}/login ignores Authorization and Idempotency-Key, validates clientName, and returns 202 LoginPending (128-bit+ opaque id, 256-bit pollSecret absent from verificationUrl, verificationUrl on baseUrl's exact origin, pollIntervalSeconds >= 1) or 200 LoginApproved; interactive confirmation requires explicit CSRF-protected approval (never auto-approving on GET or issuing tokens before approval); POST {root}/login/{id}/poll enforces constant-time pollSecret verification, 404 on unknown/wrong/collected attempts, 429 rate limits, expiresAt on uncollected approvals, and strict one-time token delivery."
+    },
+    {
+      "id": "CORE-LOGIN-02",
+      "class": "core",
+      "section": "http.md#32-direct-login",
+      "text": "GET {root}/login/sessions lists active sessions ordered by (createdAt, id) ascending with current, lastUsedAt, actor isolation, and no token/hash disclosure; DELETE {root}/login/sessions/{id} revokes managed sessions cleanly (404 on unknown/revoked/unmanaged); anti-lockout re-login via POST {root}/login succeeds even with a revoked Authorization header and restores access to existing Resources and Settlement records."
+    },
+    {
+      "id": "CORE-FORM-01",
+      "class": "core",
+      "section": "http.md#4-forms-catalog",
+      "text": "GET {root}/forms returns Page<FormSupport> ordered by form ascending, respects publicForms (ignoring Authorization when true), supports form and interface ExactUrl filters, rejects invalid URLs with 400, and aligns privateInputs with Discovery.privateInputs."
+    },
+    {
+      "id": "CORE-RES-01",
+      "class": "core",
+      "section": "http.md#51-create",
+      "text": "POST {root}/resources validates form, name, clientReference (at most 128 Unicode scalar values), and spec, rejects duplicate live names in the Principal's namespace with 409 name-conflict, and atomically persists the Resource (generation 1, confirmed null, phase pending, lastError null) and create Operation."
+    },
+    {
+      "id": "CORE-RES-02",
+      "class": "core",
+      "section": "http.md#52-list",
+      "text": "GET {root}/resources returns readable live Resources ordered by uid ascending, supports name, clientReference, form, interface, phase, and references AND filters, rejects invalid filter values with 400, and returns an empty page for unreadable references."
+    },
+    {
+      "id": "CORE-RES-03",
+      "class": "core",
+      "section": "http.md#53-read-and-refresh",
+      "text": "GET {root}/resources/{uid} returns 200 (404 on unknown/deleted/unreadable); ?refresh=true reads live execution-target state without creating an Operation or changing generation/confirmed/phase, fails with 503 temporarily-unavailable when the target is unreachable and 409 resource-busy while pending/deleting, and rejects invalid refresh values with 400."
+    },
+    {
+      "id": "CORE-RES-04",
+      "class": "core",
+      "section": "http.md#54-update",
+      "text": "PUT {root}/resources/{uid} requires plain Expected-Generation (400 malformed, 412 generation-mismatch), keeps form immutable, enforces FormSupport.update and immutable spec fields (422 invalid-spec), and increments generation while leaving confirmed unchanged until success."
+    },
+    {
+      "id": "CORE-RES-05",
+      "class": "core",
+      "section": "http.md#54-update",
+      "text": "Safe no-op PUT on an idle confirmed Resource with unchanged normalized spec, absent privateInputs, force not true, and satisfied profile preconditions returns 204 No Content with no new generation, no Operation, no charge, and idempotent 204 replay; force: true triggers re-execution."
+    },
+    {
+      "id": "CORE-RES-06",
+      "class": "core",
+      "section": "http.md#55-delete",
+      "text": "DELETE {root}/resources/{uid} requires Expected-Generation and no body, rejects when live references exist (409 dependency-conflict), keeps name reserved until deletion succeeds, clears outgoing references and releases name on success, and returns 404 for already-deleted UIDs with a new key."
+    },
+    {
+      "id": "CORE-RES-07",
+      "class": "core",
+      "section": "http.md#5-resources",
+      "text": "Resource.lastError preserves the error summary while phase is error (surviving Operation retention expiry) and is null while phase is idle."
+    },
+    {
+      "id": "CORE-REF-01",
+      "class": "core",
+      "section": "http.md#56-references",
+      "text": "Resource references { resourceUid } validate live existence and authorization (422 reference-not-found or 403), Interface/Form compatibility and acyclicity (422 invalid-spec), confirmed non-deleting state (409 dependency-conflict), and keep confirmed, current, and unresolved partial/unknown failed references locked until cleared."
+    },
+    {
+      "id": "CORE-OP-01",
+      "class": "core",
+      "section": "http.md#6-operations",
+      "text": "Operations use the 3-state model (pending/succeeded/failed, reconciling boolean, effect, error), enforce at most one non-terminal Operation per UID (409 resource-busy with operationId), never report effect none on uncertain outcomes, and commit terminal state atomically."
+    },
+    {
+      "id": "CORE-OP-02",
+      "class": "core",
+      "section": "http.md#62-listing-and-reading-operations",
+      "text": "GET {root}/operations returns readable Operations (including delete Operations after Resource deletion) ordered most recent first (createdAt descending, id descending) with resourceUid and status filters; GET {root}/operations/{id} reads without triggering execution."
+    },
+    {
+      "id": "CORE-OP-03",
+      "class": "core",
+      "section": "http.md#6-operations",
+      "text": "SIGKILL after durable acceptance, during execution, or after external execution-target effect recovers durably across restart (reconciling true, effect unknown when interrupted in flight), and limits.operationTimeoutSeconds fences and fails stuck reconciling Operations as failed with effect unknown."
+    },
+    {
+      "id": "CORE-IDEM-01",
+      "class": "core",
+      "section": "http.md#7-idempotency",
+      "text": "Idempotency-Key is a plain ASCII token matching ^[A-Za-z0-9._:-]{16,128}$ scoped to (Host, Principal), required on state-changing routes except /login*, ignored on reads and /login*, and never registered by rejected requests."
+    },
+    {
+      "id": "CORE-IDEM-02",
+      "class": "core",
+      "section": "http.md#7-idempotency",
+      "text": "Replaying an identical request within replayWindowSeconds returns the current outcome with no duplicate effect; differing method, path, query, Expected-Generation, body, or privateInputs produces 409 idempotency-conflict; unreadable stored results return 404 not-found before checking body equality."
+    },
+    {
+      "id": "CORE-PRIV-01",
+      "class": "core",
+      "section": "http.md#8-private-inputs",
+      "text": "privateInputs require Discovery.privateInputs and FormSupport.privateInputs to be true (422 invalid-spec), reject non-string values (400) and unknown/missing secret names (422), never appear in Resources, Operations, errors, or logs, and use keyed HMAC-SHA-256 comparison distinguishing omitted vs {}."
+    },
+    {
+      "id": "CORE-PRIV-02",
+      "class": "core",
+      "section": "http.md#8-private-inputs",
+      "text": "PUT with privateInputs stages a full replacement committed only when the Operation succeeds (preserving confirmed secrets on failure); absent privateInputs reuses existing secrets; expired temporary copies fail with private_inputs_expired."
+    },
+    {
+      "id": "CORE-PAGE-01",
+      "class": "core",
+      "section": "http.md#9-lists",
+      "text": "List routes return { items, nextCursor }, enforce limit in 1..limits.maxPageSize and valid cursors (400 invalid-request on malformed, mismatched, or expired cursors), filter unreadable items before paginating, never repeat items, and end with nextCursor null."
+    },
+    {
+      "id": "CORE-ERR-01",
+      "class": "core",
+      "section": "http.md#101-problem-responses",
+      "text": "All error responses use application/problem+json with status matching the HTTP status code, valid type (ExactUrl or about:blank), and detail free of secrets, tokens, pollSecret, or privateInputs."
+    },
+    {
+      "id": "CORE-ERR-02",
+      "class": "core",
+      "section": "http.md#102-order-of-evaluation",
+      "text": "Evaluation order preserves all four invariants: Host/Origin and maxRequestBytes before body parsing; auth 401 before JSON/idempotency/target lookup; syntactic header checks and registered Idempotency-Key handling before mutable target state; target visibility/auth before target state errors (412/409)."
+    },
+    {
+      "id": "CORE-EXT-01",
+      "class": "core",
+      "section": "README.md#6-extensibility",
+      "text": "Discovery.extensions maps ExactUrl keys to objects, and requests naming an unadvertised extension in extensions are rejected with 422 invalid-spec."
+    },
+    {
+      "id": "SETT-MON-01",
+      "class": "settlement",
+      "section": "settlement.md#2-money-tax-and-rounding",
+      "text": "AssetCodes are uppercase ISO 4217 codes or ExactUrls, DecimalAmounts are non-negative base-10 decimal strings with at most 8 fractional digits computed in exact decimal arithmetic, taxMode is exclusive or inclusive with ReceiptSummary subtotal + taxAmount === total, and prepaid exclusive tax adjusts on refund."
+    },
+    {
+      "id": "SETT-DISC-01",
+      "class": "settlement",
+      "section": "settlement.md#31-settlement-discovery",
+      "text": "Discovery.settlement publishes publicOfferings, taxMode, valid termsUrl, positive reconcileLimitSeconds and usageDelayLimitSeconds, and paymentMethods with billingModel, minAmount..maxAmount, supportsStanding, maxWindowSeconds (non-null and supportsStanding false for authorize_capture), supportsTopUp, refundPolicy, and autonomous."
+    },
+    {
+      "id": "SETT-OFF-01",
+      "class": "settlement",
+      "section": "settlement.md#32-offerings-and-tariffs",
+      "text": "GET {root}/offerings returns Page<Offering> ordered by id ascending, respects publicOfferings, supports form/interface/asset/pricing filters, publishes immutable (id, revision) tariffs matching Discovery.settlement.taxMode with exitGraceSeconds >= 1, never prices delete, and enforces account eligibility on pricing: included Offerings."
+    },
+    {
+      "id": "SETT-SUM-01",
+      "class": "settlement",
+      "section": "settlement.md#33-billing-summary",
+      "text": "GET {root}/billing/summary returns Principal-scoped BillingSummary matching GET /me's principal with periodStart < periodEnd, current-period-only estimatedSpend and billedSpend (resetting on period rollover), availableBalance, activeAllowances, and latestReceipts with validated URLs."
+    },
+    {
+      "id": "SETT-ALW-01",
+      "class": "settlement",
+      "section": "settlement.md#41-allowance-object-and-lifecycle",
+      "text": "Allowance enforces chargedAmount + heldAmount <= maxAmount, availableAmount = max(0, maxAmount - chargedAmount - heldAmount), billedAmount <= chargedAmount, valid lifecycle transitions, GET /allowances filters (status, clientReference), Principal isolation, and nextAction: null for read-only Principals."
+    },
+    {
+      "id": "SETT-ALW-02",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "text": "POST {root}/allowances enforces funding authority (403), backing funds/wallet/entitlement verification, method/asset/amount/window bounds (422), supports standing, timed, and zero-cap Allowances, returns 200 active or 202 pending with Retry-After and validated redirect nextAction, and returns 402 payment-failed without registering Idempotency-Key on decline."
+    },
+    {
+      "id": "SETT-ALW-03",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "text": "POST {root}/allowances/{id}/fund enforces active/exhausted status and single in-flight top-up (409), supportsTopUp, M.minAmount <= addAmount <= M.maxAmount, availableAmount + addAmount <= M.maxAmount (allowing standing Allowances to top up indefinitely across cycles), attempt-bound async checkout isolation, exhaustion reactivation, and 402 payment-failed without key registration on decline."
+    },
+    {
+      "id": "SETT-ALW-04",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "text": "POST {root}/allowances/{id}/close requires funding authority and no body (409 if closed), waits for open holds and final metering drain (drain confirmation or usageDelayLimitSeconds), handles late checkout confirmation without resurrecting closed Allowances, avoids $0 receipts on cancelled pending Allowances, freezes settlement, and honors disclosed refundPolicy (including credit_only reusable balance)."
+    },
+    {
+      "id": "SETT-ALW-05",
+      "class": "settlement",
+      "section": "settlement.md#43-payment-redirects-ongoing-billing-and-crash-safety",
+      "text": "Standing postpaid Allowances support ongoing periodic billing cycles updating billedAmount, receiptUrl, and GET /billing/summary without closing the Allowance or interrupting running Resources, and write-ahead payment durability prevents duplicate charges or refunds across post-rail-effect SIGKILL crashes."
+    },
+    {
+      "id": "SETT-BIND-01",
+      "class": "settlement",
+      "section": "settlement.md#51-binding-resources-on-create-and-update",
+      "text": "CreateResource.settlement binds active Allowances and published Offerings (pricing free may omit allowanceId; pricing included verifies eligibility), recovery PUT while confirmed is null charges the create price, GET /resources?allowanceId= filters bound Resources, insufficient balance returns 409 allowance-exhausted without exhausting an active Allowance, and DELETE is always free."
+    },
+    {
+      "id": "SETT-BIND-02",
+      "class": "settlement",
+      "section": "settlement.md#51-binding-resources-on-create-and-update",
+      "text": "UpdateResource.settlement.expectedOffering CAS rejects mismatches with 409 offering-changed before no-op 204 checks, while in-place PUT uses the Resource's already-bound Offering snapshot even after that revision is retired."
+    },
+    {
+      "id": "SETT-BIND-03",
+      "class": "settlement",
+      "section": "settlement.md#52-changing-a-resources-billing-binding",
+      "text": "POST {root}/resources/{uid}/billing works across all Forms (including update: false), supports downgrading to pricing: free with allowanceId: null, enforces Expected-Generation (412) and non-busy state (409), atomically cuts off prior metered accrual and updates Resource.settlement (clearing exitDeadline and resuming paused: false), and increments Resource.generation by 1."
+    },
+    {
+      "id": "SETT-HOLD-01",
+      "class": "settlement",
+      "section": "settlement.md#53-holds",
+      "text": "Priced create/update reserves actionCost in Allowance.heldAmount and Operation.settlement, captures on success (appending an action UsageRecord), and releases at $0 on any Operation failure or past reconcileLimitSeconds (remaining $0 even if the Operation later succeeds)."
+    },
+    {
+      "id": "SETT-LEDGER-01",
+      "class": "settlement",
+      "section": "settlement.md#6-usage-ledger",
+      "text": "GET {root}/allowances/{id}/usage returns append-only Page<UsageRecord> ordered by (recordedAt, id) ascending with optional resourceUid filter, deduplicates retried measurements via measurementId, attributes intervals to the active Allowance/Offering snapshot without double-billing across /billing switches, and matches Allowance.chargedAmount exactly."
+    },
+    {
+      "id": "SETT-LEDGER-02",
+      "class": "settlement",
+      "section": "settlement.md#6-usage-ledger",
+      "text": "Metered accrual uses exact decimal ceil rounding, halts at stoppedAt and at the earliest unrecovered DELETE cutoff across retried deletes (resuming only after recovery PUT while rejecting stopped-interval readings), truncates excess positive charges to availableAmount transitioning active to exhausted, and never exhausts on zero-cost metered intervals (such as quantity: \"0\")."
+    },
+    {
+      "id": "SETT-EXIT-01",
+      "class": "settlement",
+      "section": "settlement.md#7-exit-protection",
+      "text": "Confirmed Resources (and creates accepted before stoppedAt that subsequently confirm) on exhausted/closing/closed Allowances expose Resource.settlement.exitDeadline >= max(stoppedAt, firstConfirmedAt) + exitGraceSeconds extended across blocking Operations, remain readable (?refresh=true), movable (/billing), and freely deletable until exitDeadline, resume paused compute automatically on /fund or /billing, and unconfirmed Resources receive zero exit grace past stoppedAt."
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 layout: page
 title: Takoform
 titleTemplate: false
-description: Takoform is an HTTP API specification for resource management. Learn how Forms, Hosts and clients work together, from a create request to its observed result.
+description: Takoform (takoform.com/v1) is an open HTTP protocol for cloud resource management and rail-agnostic settlement across independent Hosts.
 sidebar: false
 ---
 

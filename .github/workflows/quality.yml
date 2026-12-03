@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: takoform-core-quality-${{ github.ref }}
+  group: takoform-quality-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -32,18 +32,8 @@ jobs:
         with:
           bun-version: 1.3.14
 
-      - name: Setup Go
-        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # pinned: v6.0.0
-        with:
-          go-version: "1.26.7"
-          cache: true
-          cache-dependency-path: go.sum
-
       - name: Install pinned workspace tools
         run: bun install --frozen-lockfile
 
-      - name: Run the complete portable Core gate
+      - name: Run the complete portable gate
         run: bun run check
-
-      - name: Re-run concurrent public packages under the race detector
-        run: bun run test:race

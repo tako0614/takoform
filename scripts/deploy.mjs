@@ -1,159 +1,188 @@
 #!/usr/bin/env bun
 
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { parseCoreReleaseArgs, runCoreRelease } from "./core-release.mjs";
-import {
-  API_CUTOVER_SURFACE,
-  SITE_ENVIRONMENTS,
-  SITE_PROJECT,
-  SITE_SURFACE,
-  parseSiteDeployArgs,
-  runSiteDeploy,
-} from "./site-deploy.mjs";
-
-const SURFACE = "core";
-const USAGE = [
-  "usage: bun run deploy -- --contract",
-  "       bun run deploy -- core v1.MINOR.PATCH [--dry-run|--verify]",
-  `       bun run deploy -- ${SITE_SURFACE} --status`,
-  `       bun run deploy -- ${SITE_SURFACE} --apply --environment <${SITE_ENVIRONMENTS.join("|")}> [--branch <name>] [--execute]`,
-  `       bun run deploy -- ${API_CUTOVER_SURFACE} --status`,
-  `       bun run deploy -- ${API_CUTOVER_SURFACE} --verify-cutover --deployment-url <exact-immutable-url>`,
-].join("\n");
+export const SITE_SURFACE = "takoform-site";
+export const SITE_PROJECT = "takoform-site";
+const VALID_ENVS = new Set(["integration", "rehearsal", "production"]);
 
 export const DEPLOY_CONTRACT = Object.freeze({
   kind: "takos.deploy-contract@v2",
   surfaces: Object.freeze([
     Object.freeze({
-      surface: SURFACE,
-      target:
-        "go-module+git-tag+github-release:github.com/tako0614/takoform@v1.MINOR.PATCH",
-      covers: Object.freeze(["."]),
-      requiresScripts: Object.freeze(["check"]),
-      requiresTools: Object.freeze(["git", "bun", "node", "go", "gofmt", "gh"]),
-      requiresEnv: Object.freeze([]),
-      triggers: Object.freeze(["published-identity"]),
-      obligations: Object.freeze({
-        provenance:
-          "publishes one Core software/module artifact while the Host API remains forms.takoform.com/v1 (there is no Host API v1.1); refuses a dirty worktree or wrong module/origin; requires new tag creation HEAD to equal credential-free public refs/heads/main before and after the owner gate; and permits Release-only reconciliation solely from clean HEAD equal to the existing exact public tag",
-        "post-conditions":
-          "binds publication verification and public readback to the expected candidate commit; reads the public Git tag and version-specific exact-title, non-draft, non-prerelease GitHub Release back; then writes an exact require in a fresh temporary Go module, runs go mod tidy with GOPROXY=https://proxy.golang.org,direct and fresh sibling caches, confirms the exact resolved module, and tests representative public Core packages before removing all temporary state",
-        reversal:
-          "the tag and GitHub Release are immutable consumer identities and are not rolled back in place; a bad publication is repaired only with a later compatible version",
-        "failure-handling":
-          "preserves command diagnostics, refuses failed or indeterminate readback, never overwrites or blindly retries, and can reconcile an exact tag whose matching Release is proven absent before and after the owner gate even after public main advances",
-        "no-overwrite":
-          "reads the exact public tag before evaluating main, re-reads the action-specific tag/main state and Release absence after the owner gate, rejects any changed or conflicting tag and any existing Release, and uses only ordinary create operations without force, edit, delete, or retag paths",
-      }),
-    }),
-    // Routine site publication is separate from the historical one-time
-    // topology/identity cutover below.
-    Object.freeze({
       surface: SITE_SURFACE,
-      target:
-        `cloudflare-pages:${SITE_PROJECT}; operator-routed aliases takoform.com,www.takoform.com,forms.takoform.com`,
-      covers: Object.freeze(["website"]),
-      requiresScripts: Object.freeze(["check:host-api-freeze", "check:site", "build:site"]),
+      target: `cloudflare-pages:${SITE_PROJECT}; aliases takoform.com,www.takoform.com`,
+      covers: Object.freeze(["spec/v1", "website"]),
+      requiresScripts: Object.freeze(["check:spec", "check:conformance", "check:site", "build:site"]),
       requiresTools: Object.freeze(["git", "bun", "node", "wrangler"]),
-      requiresEnv: Object.freeze(["TAKOFORM_BROWSER"]),
+      requiresEnv: Object.freeze([]),
       triggers: Object.freeze([]),
       obligations: Object.freeze({
         provenance:
-          "uses the operator's standard Wrangler login/profile (run `wrangler login`): a read-only `wrangler pages project list --json` preflight confirms the exact Pages project before any gate or upload, then runs `check:host-api-freeze`, `check:site`, and `build:site` over the bytes it publishes; the site gate drives a locally installed Chrome/Chromium browser selected by TAKOFORM_BROWSER when no executable is autodetected. Production additionally refuses a dirty worktree or a HEAD that is not a credential-free read of the public refs/heads/main and records the source/digest and immutable deployment URL; integration and rehearsal may publish a dirty preview branch. Both Host API v1 and current English v2 normative source bytes are fixed by the same freeze check; ledgered schema bytes remain fixed",
+          "runs check:spec (verifying spec/v1.freeze.json digests and neutrality), check:conformance, check:site, and deterministic build:site over the clean candidate commit before upload",
         "post-conditions":
-          "reads back exact bytes rather than status alone: every environment verifies all canonical English pages, sitemap, retained v1, three rendered v2 normative pages, three raw current v2 sources, exact same-origin 301s from legacy English URLs, and all 33 current plus 15 retired ledgered schema routes at the immutable per-deployment URL, with retired routes absent. Production additionally verifies apex and www pages, redirects and raw sources at https://takoform.com and https://www.takoform.com, plus all 48 schema bytes at https://forms.takoform.com against production deployment history. This surface cannot request --initial-cutover or --verify-cutover",
+          "verifies exact HTTP 200 readback of canonical pages and raw English normative sources under /_source/v1/*.md against spec/v1.freeze.json SHA-256 digests",
         reversal:
-          `an earlier ${SITE_PROJECT} Pages deployment is a rollback candidate only after its own exact prior v2 raw-source and rendered-page bytes match the public aliases, its three raw v2 normative sources equal the fixed current edition or the exact original editorial predecessor as a complete set, and it still serves every ledgered schema byte and retained v1 entry page. A prior revision-open notice is acceptable only with those qualified source bytes. The freeze gate permits one editorial change in complete Git history, not arbitrary new editions. Cloudflare does not enforce this qualification. The predecessor Worker cannot serve all 48 schema identities; otherwise forward repair is required`,
+          "rolls back to an earlier verified Pages deployment or repairs forward from a clean verified commit",
         "failure-handling":
-          "refuses before touching the target on a missing or unknown environment, an unauthenticated or unreadable Wrangler profile, a missing Pages project, an unreadable public ref, a dirty or non-main production source, an empty production history in normal production mode, or a failed scoped gate. An upload that fails prints the provider output verbatim, states that the target may or may not have changed, and never retries. A finished upload that prints no single immutable deployment URL, and any status, redirect, or digest mismatch, halt and require authoritative provider readback and forward repair instead of guessing",
-        "no-overwrite":
-          "a served schema path only ever carries the bytes its ledger entry digests; Host API v1 and v2 normative prose are byte-exact under check:host-api-freeze; bun run check:site rejects an unlisted /schemas/ identity or raw v2 source path",
-      }),
-    }),
-    Object.freeze({
-      surface: API_CUTOVER_SURFACE,
-      target:
-        `cloudflare-pages:${SITE_PROJECT}; operator-routed aliases takoform.com,www.takoform.com,forms.takoform.com`,
-      covers: Object.freeze(["host-api-v1-cutover"]),
-      requiresScripts: Object.freeze(["check:host-api-freeze", "check:site", "build:site"]),
-      requiresTools: Object.freeze(["git", "bun", "node", "wrangler"]),
-      requiresEnv: Object.freeze(["TAKOFORM_BROWSER"]),
-      triggers: Object.freeze(["published-identity", "irreversible"]),
-      obligations: Object.freeze({
-        provenance:
-          "historical-only Host API v1 identity/domain cutover through the same Pages project: the current published v2 projection refuses this apply path before provider mutation; the preserved historical procedure automatically invokes the internal initial-cutover implementation, runs check:host-api-freeze before check:site and build:site, with the site gate's browser selected by TAKOFORM_BROWSER when no Chrome/Chromium executable is autodetected, and records the exact source, schema ledger partition, immutable deployment, and provider production readback without changing the frozen API bytes",
-        "post-conditions":
-          "the reviewed production-only initial flow reads the predecessor forms origin as 31 exact HTTP 200 schema bytes plus 17 exact HTTP 404 routes, uploads once with no custom domains attached, proves the returned deployment belongs to production history, and verifies the immutable Pages URL; after the operator moves domains in order www→apex→forms (forms last), upload-free --verify-cutover reads the immutable URL, apex pages/negative routes at https://takoform.com, www pages/negative routes at https://www.takoform.com, and all 48 forms schema bytes at https://forms.takoform.com with exact bodies and no redirects",
-        reversal:
-          "once forms.takoform.com moves and the 17 previously absent schema identities become public, the predecessor Worker is not a rollback target; any schema or topology failure is repaired forward from a Pages deployment serving all 48 exact bytes",
-        "failure-handling":
-          "refuses before upload on missing/changed 31/17 predecessor partition, existing production deployment, custom domains already attached, wrong reported production branch, unreadable project/profile, unavailable Pages domain ownership, failed Host API freeze/site gate, or failed exact readback; upload failure preserves provider diagnostics and never retries; post-domain verification is read-only and halts on any status, redirect, domain-ownership, or digest mismatch",
-        "no-overwrite":
-          "frozen Host API v1 prose, machine roots, and schema closure are checked by check:host-api-freeze; the append-only schema ledger and byte digests prevent an existing consumer-pinned identity from being overwritten",
-        "pre-mutation-proof":
-          "requires clean production source, empty production deployment history, an exact 31/17 predecessor partition, no custom domains beyond the Pages default hostname, and a second topology/history read immediately before the single upload; Wrangler does not expose the production branch setting, so that unsupported fact remains an explicit residual while the upload is forced to main and the returned deployment is proven in production history",
-        "independent-review":
-          "execute requires --review <non-secret-reference> naming evidence from a reviewer or deliberate review that did not author the change; the reference is recorded in the pending receipt but is not deployment permission",
+          "refuses dirty production sources or failed scoped gates before upload; prints provider diagnostics verbatim and never blindly retries an uncertain upload",
       }),
     }),
   ]),
 });
 
-export function parseDeployArgs(args) {
-  if (args.length === 1 && args[0] === "--contract") {
-    return Object.freeze({ mode: "contract" });
+function runCmd(cmd, args) {
+  const res = spawnSync(cmd, args, { stdio: "inherit" });
+  if (res.status !== 0) {
+    throw new Error(`command failed before or during step (${cmd} ${args.join(" ")}, exit ${res.status ?? 1})`);
   }
-  if (args[0] === SITE_SURFACE) {
-    return Object.freeze({
-      mode: "site",
-      surface: SITE_SURFACE,
-      site: parseSiteDeployArgs(args.slice(1), { allowCutover: false }),
-    });
-  }
-  if (args[0] === API_CUTOVER_SURFACE) {
-    return Object.freeze({
-      mode: "site",
-      surface: API_CUTOVER_SURFACE,
-      site: parseSiteDeployArgs(args.slice(1), {
-        allowCutover: true,
-        forceInitialCutover: true,
-      }),
-    });
-  }
-  if (args[0] !== SURFACE) throw new Error(USAGE);
-  return Object.freeze({
-    mode: "release",
-    surface: SURFACE,
-    release: parseCoreReleaseArgs(args.slice(1)),
-  });
 }
 
-export async function runDeploy(parsed, options = {}) {
-  if (parsed.mode === "contract") return DEPLOY_CONTRACT;
-  if (parsed.mode === "site") {
-    const site = options.runSiteDeploy ?? runSiteDeploy;
-    return site(parsed.site, {
-      ...(options.siteDeployOptions ?? {}),
-      surface: parsed.surface,
-    });
+const PRODUCTION_ORIGIN = "https://takoform.com";
+
+function validateVerifyOrigin(rawOrigin, env) {
+  if (typeof rawOrigin !== "string" || rawOrigin.trim().length === 0) {
+    throw new Error("--verify-origin must be a non-empty origin URL");
   }
-  const release = options.runCoreRelease ?? runCoreRelease;
-  return release(parsed.release, options.coreReleaseOptions);
-}
-
-function isMainModule() {
-  return process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-}
-
-if (isMainModule()) {
+  let parsed;
   try {
-    const parsed = parseDeployArgs(process.argv.slice(2));
-    const result = await runDeploy(parsed);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } catch (error) {
-    process.stderr.write(`deploy refused: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new Error(`invalid --verify-origin URL '${rawOrigin}'`);
   }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/") {
+    throw new Error(`--verify-origin must be a bare origin without userinfo, path, query, or fragment: '${rawOrigin}'`);
+  }
+  const isLoopbackHttp =
+    env !== "production" &&
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "localhost");
+  if (parsed.protocol !== "https:" && !isLoopbackHttp) {
+    throw new Error(`--verify-origin must use https: '${rawOrigin}'`);
+  }
+  if (env === "production" && parsed.origin !== PRODUCTION_ORIGIN) {
+    throw new Error(`production --verify-origin must be ${PRODUCTION_ORIGIN}, got '${parsed.origin}'`);
+  }
+  return parsed.origin;
+}
+
+async function verifyReadback(baseOrigin, rootDir) {
+  const freeze = JSON.parse(readFileSync(join(rootDir, "spec/v1.freeze.json"), "utf8"));
+  for (const route of ["/", "/site", "/spec/v1/http"]) {
+    const res = await fetch(`${baseOrigin}${route}`, { redirect: "manual" });
+    if (res.status !== 200) throw new Error(`post-condition failed: GET ${baseOrigin}${route} returned ${res.status}`);
+    if (route === "/site") {
+      const html = await res.text();
+      if (!html.includes('href="/_source/v1/README.md"')) {
+        throw new Error(`post-condition failed: GET ${baseOrigin}/site missing raw /_source/v1/README.md link`);
+      }
+    }
+  }
+  const probRes = await fetch(`${baseOrigin}/v1/problems/payment-required`, { redirect: "manual" });
+  if (probRes.status !== 302 || probRes.headers.get("location") !== "/spec/v1/settlement#112-settlement-problem-types") {
+    throw new Error(
+      `post-condition failed: GET ${baseOrigin}/v1/problems/payment-required returned ${probRes.status} (${probRes.headers.get("location") ?? "no location"})`,
+    );
+  }
+  for (const entry of freeze.normativeFiles) {
+    const fileName = entry.path.slice("spec/v1/".length);
+    const url = `${baseOrigin}/_source/v1/${fileName}`;
+    const res = await fetch(url, { redirect: "manual" });
+    if (res.status !== 200) throw new Error(`post-condition failed: GET ${url} returned ${res.status}`);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const actual = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    if (actual !== entry.sha256) {
+      throw new Error(`post-condition failed: ${url} digest ${actual} != ${entry.sha256}`);
+    }
+  }
+}
+
+export async function deploySite({ env, origin }) {
+  if (!VALID_ENVS.has(env)) {
+    console.error(`invalid --env '${env}' (expected integration, rehearsal, or production)`);
+    return 1;
+  }
+  let verifyOrigin = null;
+  if (origin !== undefined) {
+    try {
+      verifyOrigin = validateVerifyOrigin(origin, env);
+    } catch (err) {
+      console.error(`pre-mutation gate failed (target untouched): ${err.message}`);
+      return 1;
+    }
+  } else if (env === "production") {
+    verifyOrigin = "https://takoform.com";
+  }
+  const rootDir = process.cwd();
+  if (env === "production") {
+    const status = spawnSync("git", ["status", "--porcelain"], { cwd: rootDir, encoding: "utf8" });
+    if (status.status !== 0 || status.stdout.trim().length > 0) {
+      console.error("production deploy refused before target mutation: worktree is not clean");
+      return 1;
+    }
+  }
+  try {
+    for (const script of DEPLOY_CONTRACT.surfaces[0].requiresScripts) {
+      runCmd("bun", ["run", script]);
+    }
+  } catch (err) {
+    console.error(`pre-mutation gate failed (target untouched): ${err.message}`);
+    return 1;
+  }
+  const rev = spawnSync("git", ["rev-parse", "HEAD"], { cwd: rootDir, encoding: "utf8" });
+  const commitSha = rev.status === 0 ? rev.stdout.trim() : "unknown";
+  console.log(`deploy: target=${SITE_PROJECT} env=${env} commit=${commitSha}`);
+  const branchArgs = env === "production" ? ["--branch", "main"] : ["--branch", env];
+  const upload = spawnSync(
+    "wrangler",
+    ["pages", "deploy", "website/.vitepress/dist", "--project-name", SITE_PROJECT, ...branchArgs],
+    { cwd: rootDir, stdio: "inherit" },
+  );
+  if (upload.status !== 0) {
+    console.error(`upload failed or uncertain (exit ${upload.status ?? 1}); refusing blind retry`);
+    return upload.status ?? 1;
+  }
+  if (verifyOrigin) {
+    try {
+      await verifyReadback(verifyOrigin, rootDir);
+      console.log(`deploy: readback verified on ${verifyOrigin}`);
+    } catch (err) {
+      console.error(`post-mutation verification failed (target WAS modified): ${err.message}`);
+      return 1;
+    }
+  } else {
+    console.warn(`deploy: preview uploaded without --verify-origin; pass --verify-origin <url> to verify live readback`);
+  }
+  return 0;
+}
+
+export function main(argv = process.argv.slice(2)) {
+  if (argv.length === 1 && argv[0] === "--contract") {
+    console.log(JSON.stringify(DEPLOY_CONTRACT, null, 2));
+    return 0;
+  }
+  if (argv[0] === SITE_SURFACE && argv.includes("--status")) {
+    const check = spawnSync("bun", ["run", "check:site"], { stdio: "inherit" });
+    return check.status ?? 1;
+  }
+  if (argv[0] === SITE_SURFACE && argv.includes("--env")) {
+    const envIdx = argv.indexOf("--env");
+    const env = argv[envIdx + 1] ?? "";
+    const originIdx = argv.indexOf("--verify-origin");
+    const origin = originIdx !== -1 ? argv[originIdx + 1] : undefined;
+    return deploySite({ env, origin });
+  }
+  console.error(
+    "usage: bun run deploy -- --contract\n" +
+      "       bun run deploy -- takoform-site --status\n" +
+      "       bun run deploy -- takoform-site --env <integration|rehearsal|production> [--verify-origin <url>]",
+  );
+  return 1;
+}
+
+if (import.meta.main) {
+  Promise.resolve(main()).then((code) => process.exit(code));
 }

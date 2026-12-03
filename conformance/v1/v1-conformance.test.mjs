@@ -1,0 +1,4249 @@
+/**
+ * Takoform v1 Conformance Test Suite (takoform.com/v1).
+ *
+ * Clean-room test suite built solely against spec/v1/ and HARNESS.md:
+ *   1. Probe Self-Verification (unit tests + mock HTTP servers; zero reference-host)
+ *   2. Black-Box Conformance Probe (Core-only, loopback, flags, full Core + Settlement)
+ *   3. Core White-Box & Fault-Injection Harness Tests
+ *   4. Settlement White-Box & Fault-Injection Harness Tests
+ *   5. Mutation Self-Tests (transparent mutating proxy in front of real Host)
+ */
+
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { ReferenceHostHarness, startReferenceHost, stopAllHosts } from "./harness.mjs";
+import {
+  CORE_REQUIREMENT_IDS,
+  FORM_GREETING,
+  FORM_KV,
+  FORM_LINK_NODE,
+  FORM_NOTE,
+  PROBLEM_PREFIX,
+  SETTLEMENT_REQUIREMENT_IDS,
+  assertAllowanceInvariants,
+  assertBillingSummaryInvariants,
+  assertOperationInvariants,
+  assertPrincipalInfoInvariants,
+  assertResourceInvariants,
+  assertSessionInvariants,
+  assertUsageRecordInvariants,
+  formatDecimal,
+  freshKey,
+  freshName,
+  isAssetCode,
+  isBaseUrl,
+  isDecimalAmount,
+  isExactUrl,
+  isInteger,
+  isReceiptUrl,
+  isRedirectUrl,
+  isTimestamp,
+  isVerificationUrl,
+  parseDecimal,
+  pickMethodAmount,
+  pickWindowSeconds,
+  rawHttpRequest,
+  redactSecrets,
+  runCoreConformance,
+  runSettlementConformance,
+} from "./probe.mjs";
+
+const TOK_A = "tok-a";
+const TOK_B = "tok-b";
+const TOK_RO = "tok-ro";
+
+const METHOD_CARD_CHECKOUT = "https://payment-methods.example/card-checkout/1.0.0";
+const METHOD_SHARED_CREDIT = "https://payment-methods.example/shared-credit/1.0.0";
+const METHOD_CORP_INVOICE = "https://payment-methods.example/corporate-invoice/1.0.0";
+const METHOD_CARD_HOLD = "https://payment-methods.example/card-hold/1.0.0";
+
+afterEach(async () => {
+  await stopAllHosts();
+});
+
+// ---------------------------------------------------------------------------
+// Shared HTTP & Polling Helpers
+// ---------------------------------------------------------------------------
+
+async function apiReq(
+  host,
+  routePath,
+  { method = "GET", token = TOK_A, headers = {}, body, rawBody, noAuth = false } = {}
+) {
+  const h = { ...headers };
+  if (!noAuth && token && !Object.keys(h).some((k) => k.toLowerCase() === "authorization")) {
+    h.Authorization = `Bearer ${token}`;
+  }
+  const basePath = new URL(host.baseUrl).pathname;
+  return rawHttpRequest(host.origin, `${basePath}${routePath}`, { method, headers: h, body, rawBody });
+}
+
+async function waitOp(host, opId, { token = TOK_A, timeoutMs = 15000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const r = await apiReq(host, `/operations/${opId}`, { token });
+    expect(r.status).toBe(200);
+    assertOperationInvariants(r.json);
+    if (r.json.status !== "pending") return r.json;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  throw new Error(`Timed out waiting for terminal Operation ${opId}`);
+}
+
+async function waitOpReconciling(host, opId, { token = TOK_A, timeoutMs = 15000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const r = await apiReq(host, `/operations/${opId}`, { token });
+    expect(r.status).toBe(200);
+    assertOperationInvariants(r.json);
+    if (r.json.status === "pending" && r.json.reconciling === true) return r.json;
+    if (r.json.status !== "pending") {
+      throw new Error(`Operation ${opId} ended as ${r.json.status} before reaching reconciling:true`);
+    }
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  throw new Error(`Timed out waiting for Operation ${opId} to enter reconciling:true`);
+}
+
+async function openAllowance(
+  host,
+  {
+    method = METHOD_SHARED_CREDIT,
+    asset = "USD",
+    maxAmount = "5.00",
+    windowSeconds = null,
+    clientReference,
+    token = TOK_A,
+    key = freshKey("alw"),
+  } = {}
+) {
+  const body = { method, asset, maxAmount };
+  if (windowSeconds !== undefined) body.windowSeconds = windowSeconds;
+  if (clientReference !== undefined) body.clientReference = clientReference;
+  const res = await apiReq(host, "/allowances", {
+    method: "POST",
+    token,
+    headers: { "Idempotency-Key": key },
+    body,
+  });
+  return { res, allowance: res.json, key, body };
+}
+
+async function fetchAllUsage(host, allowanceId, { resourceUid, token = TOK_A } = {}) {
+  const items = [];
+  let cursor = null;
+  for (let i = 0; i < 100; i++) {
+    const qs = new URLSearchParams();
+    if (resourceUid) qs.set("resourceUid", resourceUid);
+    if (cursor) qs.set("cursor", cursor);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const r = await apiReq(host, `/allowances/${allowanceId}/usage${suffix}`, { token });
+    expect(r.status).toBe(200);
+    for (const u of r.json.items) {
+      assertUsageRecordInvariants(u);
+      items.push(u);
+    }
+    if (r.json.nextCursor === null) return items;
+    cursor = r.json.nextCursor;
+  }
+  throw new Error("Too many usage pages");
+}
+
+function extractAttemptId(allowance) {
+  const urlStr = allowance?.nextAction?.url;
+  if (!urlStr) return null;
+  return new URL(urlStr).pathname.split("/").filter(Boolean).pop();
+}
+
+async function startMockServer(handler) {
+  let origin = null;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      let json = null;
+      if (text.length > 0) {
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = null;
+        }
+      }
+      handler({ req, res, origin, text, json });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  origin = `http://127.0.0.1:${addr.port}`;
+  return {
+    origin,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+// ===========================================================================
+// 1. Probe Self-Verification (zero reference-host dependency)
+// ===========================================================================
+
+describe("Probe Self-Verification", () => {
+  test("[CORE-DISC-02][CORE-ERR-01][SETT-MON-01][SETT-SUM-01][SETT-ALW-01][SETT-LEDGER-01] Primitive validators: ExactUrl (@ in path, no //), fail-closed isVerificationUrl, isRedirectUrl/isReceiptUrl, exact DecimalAmount, and Settlement invariants", () => {
+    // ExactUrl: allows '@' in path segments & valid percent-encoded UTF-8, forbids '@' in authority, empty '//', invalid UTF-8
+    expect(isExactUrl("https://forms.publisher.example/key-value-entry/1.0.0")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example/@scope/form/1.0.0")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example/v1/%E3%81%82/1.0.0")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example/v1/%40scope/1.0.0")).toBe(true);
+    expect(isExactUrl("https://example.com/")).toBe(true);
+    expect(isExactUrl("https://user@forms.publisher.example/form/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example//form/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/v1/%FF/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/v1/%C0%AF/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/v1/%ED%A0%80/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/v1/%E3%81/1.0.0")).toBe(false);
+    expect(isExactUrl("http://forms.publisher.example/key-value-entry/1.0.0")).toBe(false);
+    expect(isExactUrl("https://FORMS.publisher.example/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example:443/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://127.0.0.1/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/kv/")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/kv/%2e%2e/x")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/kv?a=1")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/kv#frag")).toBe(false);
+
+    // pickMethodAmount strictly respects [minAmount, maxAmount] even when maxAmount < 1.00
+    expect(pickMethodAmount({ minAmount: "0.05", maxAmount: "0.25" }, "1.00")).toBe("0.25");
+    expect(pickMethodAmount({ minAmount: "2.00", maxAmount: "10.00" }, "1.00")).toBe("2");
+    expect(pickMethodAmount({ minAmount: "0.10", maxAmount: "0.25" }, "0.50", { headroomAvailable: "0.20", requirePositive: true })).toBeNull();
+
+    // pickWindowSeconds handles finite-only methods with null maxWindowSeconds without Math.min(3600, null) -> 0 bug
+    expect(pickWindowSeconds({ supportsStanding: true, maxWindowSeconds: null })).toBeNull();
+    expect(pickWindowSeconds({ supportsStanding: false, maxWindowSeconds: null })).toBe(3600);
+    expect(pickWindowSeconds({ supportsStanding: false, maxWindowSeconds: 600 })).toBe(600);
+
+    // Unpaired UTF-16 surrogates rejected in scalar string checks (clientName / clientReference / name)
+    expect(() =>
+      assertSessionInvariants({
+        id: "sess-1",
+        principal: "principal-a",
+        label: "A",
+        clientName: "\uD800",
+        createdAt: "2026-12-03T08:00:00Z",
+        lastUsedAt: null,
+        expiresAt: null,
+        current: true,
+      })
+    ).toThrow(/clientName/);
+
+    // baseUrl
+    expect(isBaseUrl("https://api.host.example/takoform/v1")).toBe(true);
+    expect(isBaseUrl("https://api.host.example/takoform/v1/")).toBe(false);
+    expect(isBaseUrl("https://api.host.example/takoform//v1")).toBe(false);
+    expect(isBaseUrl("https://api.host.example:443/takoform/v1")).toBe(false);
+    expect(isBaseUrl("http://127.0.0.1:8701/takoform/v1", { allowLocalHttp: false })).toBe(false);
+    expect(isBaseUrl("http://127.0.0.1:8701/takoform/v1", { allowLocalHttp: true })).toBe(true);
+    expect(isBaseUrl("http://api.host.example/takoform/v1", { allowLocalHttp: true })).toBe(false);
+    expect(isBaseUrl("http://127.0.0.1:8701/takoform/%2e/v1", { allowLocalHttp: true })).toBe(false);
+
+    // Fail-closed isVerificationUrl: ONLY baseUrl's exact origin is trusted!
+    const httpsBase = "https://api.host.example/takoform/v1";
+    const localBase = "http://127.0.0.1:8701/takoform/v1";
+    expect(isVerificationUrl("https://api.host.example/login-confirm?id=abc", { baseUrl: httpsBase })).toBe(true);
+    expect(isVerificationUrl("https://api.host.example/login-confirm?id=abc", {})).toBe(false);
+    expect(isVerificationUrl("https://auth.host.example/confirm", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("https://evil.example/phish", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("http://127.0.0.1:8701/login", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("http://127.0.0.1:8701/login-confirm?id=abc", { baseUrl: localBase })).toBe(true);
+    expect(isVerificationUrl("https://user:pass@api.host.example/login", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("https://api.host.example/%2e%2e/login", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("https://api.host.example/login\r\nX: y", { baseUrl: httpsBase })).toBe(false);
+    expect(isVerificationUrl("javascript:alert(1)", { baseUrl: httpsBase })).toBe(false);
+
+    // isRedirectUrl & isReceiptUrl: allow external HTTPS checkout/receipt origins, reject unsafe URLs
+    expect(isRedirectUrl("https://checkout.payments.example/session/cs_123", { baseUrl: httpsBase })).toBe(true);
+    expect(isRedirectUrl("http://127.0.0.1:8701/checkout/att-1", { baseUrl: localBase })).toBe(true);
+    expect(isRedirectUrl("http://checkout.payments.example/cs_123", { baseUrl: httpsBase })).toBe(false);
+    expect(isReceiptUrl("https://receipts.billing.example/inv/rcpt_123", { baseUrl: httpsBase })).toBe(true);
+    expect(isReceiptUrl("https://user@receipts.billing.example/rcpt_123", { baseUrl: httpsBase })).toBe(false);
+
+    // Integer, Timestamp, AssetCode, DecimalAmount
+    expect(isInteger(0)).toBe(true);
+    expect(isInteger(-0)).toBe(false);
+    expect(isTimestamp("2026-12-03T08:00:00Z")).toBe(true);
+    expect(isTimestamp("2026-12-03T23:59:60Z")).toBe(false);
+    expect(isAssetCode("USD")).toBe(true);
+    expect(isAssetCode("https://assets.example/@org/credits/1.0.0")).toBe(true);
+    expect(isDecimalAmount("0")).toBe(true);
+    expect(isDecimalAmount("0.00000001")).toBe(true);
+    expect(isDecimalAmount("-1")).toBe(false);
+    expect(isDecimalAmount("01")).toBe(false);
+    expect(formatDecimal(parseDecimal("0.01") + parseDecimal("0.02"))).toBe("0.03");
+
+    // Allowance invariant rejects billedAmount > chargedAmount
+    expect(() =>
+      assertAllowanceInvariants(
+        {
+          id: "alw-1",
+          asset: "USD",
+          method: METHOD_SHARED_CREDIT,
+          billingModel: "prepaid",
+          clientReference: null,
+          status: "active",
+          maxAmount: "10.00",
+          chargedAmount: "1.00",
+          heldAmount: "0",
+          availableAmount: "9.00",
+          billedAmount: "2.00", // violates billedAmount <= chargedAmount!
+          windowSeconds: null,
+          windowStartedAt: "2026-12-03T08:00:00Z",
+          windowExpiresAt: null,
+          stoppedAt: null,
+          nextAction: null,
+          receiptUrl: null,
+          failureMessage: null,
+          settlement: null,
+          createdAt: "2026-12-03T08:00:00Z",
+        },
+        { baseUrl: httpsBase }
+      )
+    ).toThrow(/billedAmount/);
+
+    // BillingSummary invariant rejects periodStart >= periodEnd and subtotal + tax !== total
+    expect(() =>
+      assertBillingSummaryInvariants(
+        {
+          principal: "principal-a",
+          periodStart: "2026-12-31T00:00:00Z",
+          periodEnd: "2026-12-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [],
+        },
+        { baseUrl: httpsBase }
+      )
+    ).toThrow(/periodStart/);
+
+    expect(() =>
+      assertBillingSummaryInvariants(
+        {
+          principal: "principal-a",
+          periodStart: "2026-12-01T00:00:00Z",
+          periodEnd: "2027-01-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [
+            {
+              id: "rcpt-1",
+              issuedAt: "2026-12-03T08:00:00Z",
+              asset: "USD",
+              subtotal: "1.00",
+              taxAmount: "0.10",
+              total: "1.20", // mismatch!
+              url: "https://receipts.example/rcpt-1",
+            },
+          ],
+        },
+        { baseUrl: httpsBase }
+      )
+    ).toThrow(/subtotal/);
+
+    // UsageRecord invariant accepts metered quantity: "0"
+    expect(() =>
+      assertUsageRecordInvariants({
+        id: "usg-0",
+        allowanceId: "alw-1",
+        resourceUid: "res-1",
+        operationId: null,
+        offering: { id: "kv-metered-only", revision: "r1" },
+        kind: "metered",
+        componentId: "storage",
+        meter: "https://meters.publisher.example/storage/byte-seconds/1.0.0",
+        quantity: "0",
+        periodStart: "2026-12-03T08:00:00Z",
+        periodEnd: "2026-12-03T08:01:00Z",
+        asset: "USD",
+        amount: "0",
+        recordedAt: "2026-12-03T08:01:00Z",
+      })
+    ).not.toThrow();
+  });
+
+  test("[CORE-DISC-01][CORE-AUTH-02][SETT-DISC-01][SETT-SUM-01] Default read-only mode (disposable: false) issues ZERO non-GET requests and transparently reports untested requirements", async () => {
+    const recordedRequests = [];
+    const mock = await startMockServer(({ req, res, origin }) => {
+      const u = new URL(req.url, origin);
+      recordedRequests.push({ method: req.method, path: u.pathname + u.search });
+      const send = (status, obj, headers = {}) => {
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+
+      // Enforce loopback Host / Origin (including repeated/combined) / Sec-Fetch-Site rules
+      const expectedHost = new URL(origin).host;
+      if (req.headers.host !== expectedHost) {
+        return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad host", status: 400 });
+      }
+      const originValues = [];
+      const sfsValues = [];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const lk = req.rawHeaders[i].toLowerCase();
+        if (lk === "origin") originValues.push(req.rawHeaders[i + 1]);
+        if (lk === "sec-fetch-site") sfsValues.push(req.rawHeaders[i + 1]);
+      }
+      if (
+        originValues.length > 1 ||
+        (originValues.length === 1 && (originValues[0].includes(",") || originValues[0].includes(" ") || originValues[0] !== origin))
+      ) {
+        return send(403, { type: `${PROBLEM_PREFIX}forbidden`, title: "Bad origin", status: 403 });
+      }
+      if (sfsValues.length > 1 || (sfsValues.length === 1 && sfsValues[0] === "cross-site")) {
+        return send(403, { type: `${PROBLEM_PREFIX}forbidden`, title: "Cross-site", status: 403 });
+      }
+
+      if (u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: ["Bearer"] },
+          publicForms: true,
+          login: true,
+          privateInputs: true,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+          settlement: {
+            publicOfferings: true,
+            taxMode: "exclusive",
+            termsUrl: "https://terms.host.example/v1",
+            reconcileLimitSeconds: 600,
+            usageDelayLimitSeconds: 300,
+            paymentMethods: [
+              {
+                method: METHOD_CARD_CHECKOUT,
+                asset: "USD",
+                billingModel: "prepaid",
+                minAmount: "1.00",
+                maxAmount: "1000.00",
+                supportsStanding: true,
+                maxWindowSeconds: null,
+                supportsTopUp: true,
+                refundPolicy: "minus_rail_fee",
+                autonomous: false,
+              },
+            ],
+          },
+        });
+      }
+
+      // Raw path safety checks
+      if (req.url.includes("%2F") || req.url.includes("/..") || req.url.includes("%ZZ")) {
+        return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad path", status: 400 });
+      }
+
+      if (u.pathname === "/takoform/v1/forms") {
+        if (u.searchParams.has("form") || u.searchParams.has("limit") || u.searchParams.has("cursor")) {
+          const lim = u.searchParams.get("limit");
+          if (u.searchParams.get("form") === "not-an-exact-url" || lim === "0" || lim === "51" || u.searchParams.has("cursor")) {
+            return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
+          }
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+
+      if (u.pathname === "/takoform/v1/offerings") {
+        if (u.searchParams.get("pricing") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad pricing", status: 400 });
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+
+      const auth = req.headers.authorization;
+      if (auth !== "Bearer tok-a" && auth !== "Bearer tok-ro") {
+        return send(
+          401,
+          { type: `${PROBLEM_PREFIX}unauthenticated`, title: "Auth required", status: 401 },
+          { "WWW-Authenticate": "Bearer" }
+        );
+      }
+
+      if (u.pathname === "/takoform/v1/me") {
+        return send(200, {
+          principal: "principal-a",
+          label: "Principal A",
+          actor: auth === "Bearer tok-ro" ? "member-ro" : null,
+          sessionId: null,
+        });
+      }
+      if (u.pathname === "/takoform/v1/billing/summary") {
+        return send(200, {
+          principal: "principal-a",
+          periodStart: "2026-12-01T00:00:00Z",
+          periodEnd: "2027-01-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [],
+        });
+      }
+      if (u.pathname === "/takoform/v1/allowances") {
+        return send(200, { items: [], nextCursor: null });
+      }
+      if (u.pathname === "/takoform/v1/resources") {
+        if (u.searchParams.has("unknownFilter") || u.searchParams.getAll("limit").length > 1) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const coreReport = await runCoreConformance({
+        origin: mock.origin,
+        token: TOK_A,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        // disposable intentionally omitted -> defaults to false!
+      });
+      const settReport = await runSettlementConformance({
+        origin: mock.origin,
+        token: TOK_A,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        // disposable intentionally omitted -> defaults to false!
+      });
+      // Truthy non-boolean string "false" MUST ALSO stay strictly read-only (disposable === true only!)
+      const coreStringFalse = await runCoreConformance({
+        origin: mock.origin,
+        token: TOK_A,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        disposable: "false",
+      });
+      const settStringFalse = await runSettlementConformance({
+        origin: mock.origin,
+        token: TOK_A,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        disposable: "false",
+      });
+
+      expect(coreReport.ok).toBe(true);
+      expect(coreReport.complete).toBe(false);
+      expect(settReport.ok).toBe(true);
+      expect(settReport.complete).toBe(false);
+      expect(coreStringFalse.ok).toBe(true);
+      expect(settStringFalse.ok).toBe(true);
+      expect(coreReport.cleanupFailures).toEqual([]);
+      expect(settReport.cleanupFailures).toEqual([]);
+      // Full catalog initialized: executed + untested covers every ID in requirements.json!
+      expect(new Set([...coreReport.requirements.executed, ...coreReport.requirements.untested]).size).toBe(
+        CORE_REQUIREMENT_IDS.length
+      );
+      expect(new Set([...settReport.requirements.executed, ...settReport.requirements.untested]).size).toBe(
+        SETTLEMENT_REQUIREMENT_IDS.length
+      );
+      expect(Array.isArray(coreReport.requirements.partial)).toBe(true);
+      expect(Array.isArray(settReport.requirements.partial)).toBe(true);
+
+      // CRITICAL SAFETY INVARIANT: ZERO non-GET requests sent in default OR disposable: "false" mode!
+      const nonGet = recordedRequests.filter((r) => r.method !== "GET");
+      expect(nonGet).toEqual([]);
+      expect(recordedRequests.length).toBeGreaterThan(20);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  test("[CORE-LOGIN-01][CORE-LOGIN-02][CORE-ERR-01] Probe redacts login secrets (pollSecret, credential.token), FAILS on unapproved 200 /poll, and revokes unexpected tokens in finally", async () => {
+    const SECRET_POLL = "poll-secret-super-sensitive-0123456789abcdef0123456789abcdef";
+    const SECRET_TOK = "bearer-token-super-sensitive-fedcba9876543210fedcba9876543210";
+
+    const redacted = redactSecrets(
+      {
+        pollSecret: SECRET_POLL,
+        detail: `Buggy host echoed ${SECRET_POLL} and ${SECRET_TOK} in Problem.detail`,
+        nested: { token: SECRET_TOK },
+      },
+      [SECRET_POLL, SECRET_TOK]
+    );
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain(SECRET_POLL);
+    expect(serialized).not.toContain(SECRET_TOK);
+    expect(redacted.detail).toContain("[REDACTED]");
+
+    // Mock server: /poll unexpectedly returns 200 LoginApproved WITHOUT user approval!
+    // Probe MUST FAIL direct-login-blackbox, STILL revoke SECRET_TOK in finally, and NEVER leak SECRET_TOK!
+    let revokedSessionId = null;
+    let revokedAuthHeader = null;
+    const mock = await startMockServer(({ req, res, origin, json }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj, headers = {}) => {
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === "GET" && u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: ["Bearer"] },
+          publicForms: true,
+          login: true,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+        });
+      }
+      if (req.method === "POST" && u.pathname === "/takoform/v1/login") {
+        const hasLoneSurrogate =
+          typeof json?.clientName === "string" &&
+          /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(json.clientName);
+        if (
+          json?.clientName === "" ||
+          (json?.clientName && json.clientName.length > 128) ||
+          hasLoneSurrogate ||
+          json?.access
+        ) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Invalid", status: 400 });
+        }
+        return send(
+          202,
+          {
+            id: "lgn-opaque-128bit-id-0123456789cd",
+            status: "pending",
+            verificationUrl: `${origin}/login-confirm?id=lgn-opaque-128bit-id-0123456789cd`,
+            userCode: "EFGH-5678",
+            pollSecret: SECRET_POLL,
+            expiresAt: "2099-01-01T00:05:00Z",
+            pollIntervalSeconds: 1,
+          },
+          { "Retry-After": "1" }
+        );
+      }
+      if (req.method === "POST" && u.pathname.endsWith("/poll")) {
+        if (u.pathname.includes("does-not-exist") || json?.pollSecret !== SECRET_POLL) {
+          return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+        }
+        // Buggy Host issuing unapproved 200 LoginApproved on /poll!
+        return send(200, {
+          id: "lgn-opaque-128bit-id-0123456789cd",
+          status: "approved",
+          session: {
+            id: "sess-unapproved-001",
+            principal: "principal-mock",
+            label: "Mock",
+            clientName: "takoform-conformance-probe",
+            createdAt: "2026-12-03T08:00:00Z",
+            lastUsedAt: null,
+            expiresAt: null,
+            current: true,
+          },
+          credential: { scheme: "Bearer", token: SECRET_TOK },
+        });
+      }
+      if (req.method === "DELETE" && u.pathname.startsWith("/takoform/v1/login/sessions/")) {
+        revokedSessionId = u.pathname.split("/").pop();
+        revokedAuthHeader = req.headers.authorization;
+        return send(200, { revoked: true });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/forms") {
+        return send(200, { items: [], nextCursor: null });
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const report = await runCoreConformance({
+        origin: mock.origin,
+        token: "tok-mock",
+        allowLocalHttp: true,
+        disposable: true,
+      });
+      const reportJson = JSON.stringify(report);
+      expect(reportJson).not.toContain(SECRET_POLL);
+      expect(reportJson).not.toContain(SECRET_TOK);
+
+      const loginCheck = report.results.find((r) => r.id === "direct-login-blackbox");
+      expect(loginCheck?.status).toBe("fail");
+      expect(loginCheck?.error).toContain("without user approval");
+      expect(revokedSessionId).toBe("sess-unapproved-001");
+      expect(revokedAuthHeader).toBe(`Bearer ${SECRET_TOK}`);
+    } finally {
+      await mock.close();
+    }
+
+    // Part B (Codex H7): Buggy Host unexpectedly returns 200 LoginApproved with a credential on a NEGATIVE login check!
+    // Probe MUST suppress raw body in diagnostics, NEVER leak SECRET_NEG_TOK, AND revoke the session in finally!
+    const SECRET_NEG_TOK = "negative-path-leaked-token-99887766554433221100aabbccddeeff00";
+    let negRevokedId = null;
+    const negMock = await startMockServer(({ req, res, origin }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj) => {
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === "GET" && u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: ["Bearer"] },
+          publicForms: true,
+          login: true,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+        });
+      }
+      if (req.method === "POST" && u.pathname === "/takoform/v1/login") {
+        return send(200, {
+          id: "lgn-neg-buggy",
+          status: "approved",
+          session: {
+            id: "sess-neg-leaked-001",
+            principal: "p",
+            label: "P",
+            clientName: null,
+            createdAt: "2026-12-03T08:00:00Z",
+            lastUsedAt: null,
+            expiresAt: null,
+            current: true,
+          },
+          credential: { scheme: "Bearer", token: SECRET_NEG_TOK },
+        });
+      }
+      if (req.method === "DELETE" && u.pathname.startsWith("/takoform/v1/login/sessions/")) {
+        negRevokedId = u.pathname.split("/").pop();
+        return send(200, { revoked: true });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/forms") {
+        return send(200, { items: [], nextCursor: null });
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const negReport = await runCoreConformance({
+        origin: negMock.origin,
+        token: "tok-mock",
+        allowLocalHttp: true,
+        disposable: true,
+      });
+      expect(JSON.stringify(negReport)).not.toContain(SECRET_NEG_TOK);
+      expect(negReport.results.find((r) => r.id === "direct-login-blackbox")?.status).toBe("fail");
+      expect(negRevokedId).toBe("sess-neg-leaked-001");
+    } finally {
+      await negMock.close();
+    }
+  });
+
+  test("[CORE-DISC-01][SETT-DISC-01][SETT-OFF-01] Probe fails closed on invalid authorize_capture standing method and gracefully marks hosted-checkout-only Host checks untested", async () => {
+    // Part A: malformed authorize_capture fails closed
+    const badMock = await startMockServer(({ req, res, origin }) => {
+      const u = new URL(req.url, origin);
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      if (u.pathname === "/.well-known/takoform") {
+        res.end(
+          JSON.stringify({
+            api: "takoform.com/v1",
+            baseUrl: `${origin}/takoform/v1`,
+            authentication: { schemes: ["Bearer"] },
+            publicForms: true,
+            login: false,
+            privateInputs: false,
+            extensions: {},
+            limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+            settlement: {
+              publicOfferings: true,
+              taxMode: "exclusive",
+              termsUrl: "https://terms.host.example/v1",
+              reconcileLimitSeconds: 600,
+              usageDelayLimitSeconds: 300,
+              paymentMethods: [
+                {
+                  method: "https://payment-methods.example/bad-hold/1.0.0",
+                  asset: "USD",
+                  billingModel: "authorize_capture",
+                  minAmount: "1.00",
+                  maxAmount: "100.00",
+                  supportsStanding: true, // INVALID!
+                  maxWindowSeconds: null, // INVALID!
+                  supportsTopUp: false,
+                  refundPolicy: "full",
+                  autonomous: true,
+                },
+              ],
+            },
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ items: [], nextCursor: null }));
+    });
+
+    try {
+      const rCore = await runCoreConformance({ origin: badMock.origin, allowLocalHttp: true, disposable: false });
+      expect(rCore.ok).toBe(false);
+      expect(rCore.results.find((r) => r.id === "discovery-valid")?.status).toBe("fail");
+
+      const rSett = await runSettlementConformance({ origin: badMock.origin, allowLocalHttp: true, disposable: false });
+      expect(rSett.ok).toBe(false);
+      expect(rSett.results.find((r) => r.id === "settlement-discovery")?.status).toBe("fail");
+    } finally {
+      await badMock.close();
+    }
+
+    // Part B: valid hosted-checkout-only Settlement Host does NOT fail just for lacking an autonomous method
+    const hostedMock = await startMockServer(({ req, res, origin }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj, headers = {}) => {
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: ["Bearer"] },
+          publicForms: true,
+          login: false,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+          settlement: {
+            publicOfferings: true,
+            taxMode: "exclusive",
+            termsUrl: "https://terms.host.example/v1",
+            reconcileLimitSeconds: 600,
+            usageDelayLimitSeconds: 300,
+            paymentMethods: [
+              {
+                method: METHOD_CARD_CHECKOUT,
+                asset: "USD",
+                billingModel: "prepaid",
+                minAmount: "1.00",
+                maxAmount: "1000.00",
+                supportsStanding: true,
+                maxWindowSeconds: null,
+                supportsTopUp: true,
+                refundPolicy: "minus_rail_fee",
+                autonomous: false,
+              },
+            ],
+          },
+        });
+      }
+      if (u.pathname === "/takoform/v1/offerings") {
+        if (u.searchParams.get("pricing") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+      if (u.pathname === "/takoform/v1/me") {
+        return send(200, { principal: "principal-a", label: "Principal A", actor: null, sessionId: null });
+      }
+      if (u.pathname === "/takoform/v1/billing/summary") {
+        return send(200, {
+          principal: "principal-a",
+          periodStart: "2026-12-01T00:00:00Z",
+          periodEnd: "2027-01-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [],
+        });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/allowances") {
+        return send(200, { items: [], nextCursor: null });
+      }
+      if (req.method === "POST" && u.pathname === "/takoform/v1/allowances") {
+        return send(
+          202,
+          {
+            id: "alw-hosted-1",
+            asset: "USD",
+            method: METHOD_CARD_CHECKOUT,
+            billingModel: "prepaid",
+            clientReference: null,
+            status: "pending",
+            maxAmount: "0",
+            chargedAmount: "0",
+            heldAmount: "0",
+            availableAmount: "0",
+            billedAmount: "0",
+            windowSeconds: null,
+            windowStartedAt: null,
+            windowExpiresAt: null,
+            stoppedAt: null,
+            nextAction: { kind: "redirect", url: "https://checkout.payments.example/att-1" },
+            receiptUrl: null,
+            failureMessage: null,
+            settlement: null,
+            createdAt: "2026-12-03T08:00:00Z",
+          },
+          { "Retry-After": "2" }
+        );
+      }
+      if (req.method === "POST" && u.pathname.endsWith("/close")) {
+        return send(200, {
+          id: "alw-hosted-1",
+          asset: "USD",
+          method: METHOD_CARD_CHECKOUT,
+          billingModel: "prepaid",
+          clientReference: null,
+          status: "closed",
+          maxAmount: "0",
+          chargedAmount: "0",
+          heldAmount: "0",
+          availableAmount: "0",
+          billedAmount: "0",
+          windowSeconds: null,
+          windowStartedAt: null,
+          windowExpiresAt: null,
+          stoppedAt: "2026-12-03T08:00:00Z",
+          nextAction: null,
+          receiptUrl: null,
+          failureMessage: null,
+          settlement: {
+            settledAt: "2026-12-03T08:00:00Z",
+            closeReason: "client_requested",
+            finalAmount: "0",
+            taxAmount: "0",
+            billedAmount: "0",
+            refundedAmount: "0",
+            receiptUrl: null,
+          },
+          createdAt: "2026-12-03T08:00:00Z",
+        });
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const rHosted = await runSettlementConformance({
+        origin: hostedMock.origin,
+        token: TOK_A,
+        allowLocalHttp: true,
+        disposable: true,
+      });
+      expect(rHosted.ok).toBe(true);
+      expect(rHosted.results.find((r) => r.id === "settlement-async-next-action")?.status).toBe("pass");
+      expect(rHosted.results.find((r) => r.id === "settlement-allowance-validation-and-lifecycle")?.status).toBe("skip");
+      expect(rHosted.requirements.untested).toContain("SETT-BIND-01");
+    } finally {
+      await hostedMock.close();
+    }
+
+    // Part C: custom options.fixtures works on a third-party catalog with '@' in Form ExactUrl
+    const customFormUrl = "https://forms.custom.example/@org/widget/1.0.0";
+    const resources = new Map();
+    const operations = new Map();
+    const idemMap = new Map();
+    let seq = 0;
+    const customMock = await startMockServer(({ req, res, origin, text, json }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj, headers = {}) => {
+        if (status === 204) {
+          res.writeHead(204, { "Cache-Control": "no-store", ...headers });
+          res.end();
+          return;
+        }
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === "GET" && u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: [] },
+          publicForms: true,
+          login: false,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+        });
+      }
+      if (u.pathname === "/.well-known/takoform") {
+        return send(405, { type: "about:blank", title: "Method Not Allowed", status: 405 }, { Allow: "GET" });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/forms") {
+        if (u.searchParams.get("form") === "not-an-exact-url" || u.searchParams.get("limit") === "0" || u.searchParams.get("limit") === "51" || u.searchParams.has("cursor")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        return send(200, {
+          items: [{ form: customFormUrl, update: true, privateInputs: false, interfaces: [] }],
+          nextCursor: null,
+        });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/me") {
+        return send(200, { principal: "local", label: "Local", actor: null, sessionId: null });
+      }
+      if (req.method === "POST" && u.pathname === "/takoform/v1/resources") {
+        const key = req.headers["idempotency-key"];
+        if (!key || key.length < 16 || key.includes('"')) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad key", status: 400 });
+        }
+        if (json?.form !== customFormUrl) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Unknown form", status: 422 });
+        }
+        if (json?.clientReference && json.clientReference.length > 128) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Long ref", status: 400 });
+        }
+        if (json?.extensions || json?.privateInputs) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Unsupported", status: 422 });
+        }
+        if (idemMap.has(key)) {
+          const prev = idemMap.get(key);
+          if (prev.body !== text) {
+            return send(409, { type: `${PROBLEM_PREFIX}idempotency-conflict`, title: "Conflict", status: 409, operationId: prev.op.id });
+          }
+          return send(200, prev.op);
+        }
+        if ([...resources.values()].some((r) => r.name === json.name)) {
+          return send(409, { type: `${PROBLEM_PREFIX}name-conflict`, title: "Dup name", status: 409 });
+        }
+        seq++;
+        const now = `2026-12-03T08:00:${String(seq).padStart(2, "0")}Z`;
+        const uid = `w-${seq}`;
+        const op = {
+          id: `op-${String(seq).padStart(4, "0")}`,
+          resourceUid: uid,
+          action: "create",
+          generation: 1,
+          status: "succeeded",
+          reconciling: false,
+          effect: "complete",
+          createdAt: now,
+          updatedAt: now,
+        };
+        const r = {
+          uid,
+          form: customFormUrl,
+          name: json.name,
+          clientReference: json.clientReference ?? null,
+          generation: 1,
+          confirmed: { generation: 1, spec: json.spec },
+          observedAt: now,
+          phase: "idle",
+          spec: json.spec,
+          observed: json.spec,
+          output: {},
+          lastOperation: op.id,
+          lastError: null,
+          createdAt: now,
+        };
+        resources.set(uid, r);
+        operations.set(op.id, op);
+        idemMap.set(key, { body: text, op });
+        return send(200, op);
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/resources") {
+        if (text.length > 0 || u.searchParams.has("unknownFilter") || u.searchParams.getAll("limit").length > 1 || u.searchParams.get("phase") === "bogus" || (u.searchParams.get("references") || "").includes("/")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        let items = [...resources.values()];
+        if (u.searchParams.has("name")) items = items.filter((r) => r.name === u.searchParams.get("name"));
+        if (u.searchParams.has("clientReference")) items = items.filter((r) => r.clientReference === u.searchParams.get("clientReference"));
+        return send(200, { items, nextCursor: null });
+      }
+      if (u.pathname.startsWith("/takoform/v1/resources/")) {
+        const uid = u.pathname.slice("/takoform/v1/resources/".length);
+        if (req.url.includes("%2F") || req.url.includes("/..") || req.url.includes("%ZZ")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad path", status: 400 });
+        }
+        const r = resources.get(uid);
+        if (!r) return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing", status: 404 });
+        if (req.method === "GET") {
+          if (u.searchParams.has("refresh") && !["true", "false"].includes(u.searchParams.get("refresh"))) {
+            return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad refresh", status: 400 });
+          }
+          return send(200, r);
+        }
+        const genH = req.headers["expected-generation"];
+        if (!genH || !/^[1-9][0-9]*$/.test(genH)) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad gen", status: 400 });
+        }
+        if (Number(genH) !== r.generation) {
+          return send(412, { type: `${PROBLEM_PREFIX}generation-mismatch`, title: "Mismatch", status: 412 });
+        }
+        if (req.method === "PUT") {
+          if (!json.force && JSON.stringify(json.spec) === JSON.stringify(r.spec)) {
+            return send(204);
+          }
+          seq++;
+          const now = `2026-12-03T08:00:${String(seq).padStart(2, "0")}Z`;
+          r.generation++;
+          r.spec = json.spec;
+          r.confirmed = { generation: r.generation, spec: json.spec };
+          r.observed = json.spec;
+          const op = {
+            id: `op-${String(seq).padStart(4, "0")}`,
+            resourceUid: uid,
+            action: "update",
+            generation: r.generation,
+            status: "succeeded",
+            reconciling: false,
+            effect: "complete",
+            createdAt: now,
+            updatedAt: now,
+          };
+          r.lastOperation = op.id;
+          operations.set(op.id, op);
+          return send(200, op);
+        }
+        if (req.method === "DELETE") {
+          if (text.length > 0) return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Body", status: 400 });
+          seq++;
+          const now = `2026-12-03T08:00:${String(seq).padStart(2, "0")}Z`;
+          const op = {
+            id: `op-${String(seq).padStart(4, "0")}`,
+            resourceUid: uid,
+            action: "delete",
+            generation: r.generation + 1,
+            status: "succeeded",
+            reconciling: false,
+            effect: "complete",
+            createdAt: now,
+            updatedAt: now,
+          };
+          resources.delete(uid);
+          operations.set(op.id, op);
+          return send(200, op);
+        }
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/operations") {
+        let items = [...operations.values()].sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? 1 : -1) : a.createdAt < b.createdAt ? 1 : -1));
+        if (u.searchParams.has("resourceUid")) items = items.filter((o) => o.resourceUid === u.searchParams.get("resourceUid"));
+        return send(200, { items, nextCursor: null });
+      }
+      if (req.method === "GET" && u.pathname.startsWith("/takoform/v1/operations/")) {
+        const op = operations.get(u.pathname.slice("/takoform/v1/operations/".length));
+        return op ? send(200, op) : send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing", status: 404 });
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const rCustom = await runCoreConformance({
+        origin: customMock.origin,
+        allowLocalHttp: true,
+        disposable: true,
+        fixtures: {
+          form: customFormUrl,
+          createSpec: { title: "v1" },
+          updateSpec: { title: "v2" },
+        },
+      });
+      expect(rCustom.results.find((r) => r.id === "resource-create-read-refresh-list")?.status).toBe("pass");
+      expect(rCustom.results.find((r) => r.id === "resource-update-noop-and-force")?.status).toBe("pass");
+      expect(rCustom.results.find((r) => r.id === "resource-delete-and-operation-discovery")?.status).toBe("pass");
+      expect(rCustom.requirements.executed).toContain("CORE-RES-01");
+      expect(rCustom.requirements.executed).toContain("CORE-RES-05");
+      expect(rCustom.requirements.untested).toContain("CORE-REF-01");
+    } finally {
+      await customMock.close();
+    }
+
+    // Part D (Codex M7): 402 payment-required challengeRequired method with small maxAmount ("0.25"):
+    // skipped cleanly without solveChallenge, and succeeds within bounds ("0.25") WITH solveChallenge!
+    const CHALLENGE_METHOD = "https://payment-methods.example/micro-proof/1.0.0";
+    let openedWithAmount = null;
+    const chAlws = new Map();
+    const chIdem = new Map();
+    const challengeMock = await startMockServer(({ req, res, origin, json }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj, headers = {}) => {
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (u.pathname === "/.well-known/takoform") {
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: ["Bearer"] },
+          publicForms: true,
+          login: false,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+          settlement: {
+            publicOfferings: true,
+            taxMode: "exclusive",
+            termsUrl: "https://terms.host.example/v1",
+            reconcileLimitSeconds: 600,
+            usageDelayLimitSeconds: 300,
+            paymentMethods: [
+              {
+                method: CHALLENGE_METHOD,
+                asset: "USD",
+                billingModel: "prepaid",
+                minAmount: "0.05",
+                maxAmount: "0.25", // strictly < 1.00!
+                supportsStanding: true,
+                maxWindowSeconds: null,
+                supportsTopUp: false,
+                refundPolicy: "none",
+                autonomous: true,
+                challengeRequired: true,
+              },
+            ],
+          },
+        });
+      }
+      if (u.pathname === "/takoform/v1/offerings") {
+        if (u.searchParams.get("pricing") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+      if (u.pathname === "/takoform/v1/me") {
+        return send(200, { principal: "principal-a", label: "Principal A", actor: null, sessionId: null });
+      }
+      if (u.pathname === "/takoform/v1/billing/summary") {
+        return send(200, {
+          principal: "principal-a",
+          periodStart: "2026-12-01T00:00:00Z",
+          periodEnd: "2027-01-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [],
+        });
+      }
+      if (req.method === "GET" && u.pathname === "/takoform/v1/allowances") {
+        let items = [...chAlws.values()];
+        if (u.searchParams.has("status")) items = items.filter((a) => a.status === u.searchParams.get("status"));
+        if (u.searchParams.has("clientReference")) {
+          items = items.filter((a) => a.clientReference === u.searchParams.get("clientReference"));
+        }
+        return send(200, { items, nextCursor: null });
+      }
+      if (req.method === "POST" && u.pathname === "/takoform/v1/allowances") {
+        if (json?.method !== CHALLENGE_METHOD) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Bad method", status: 422 });
+        }
+        if (!isDecimalAmount(json?.maxAmount) || parseDecimal(json.maxAmount) < parseDecimal("0.05") || parseDecimal(json.maxAmount) > parseDecimal("0.25")) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Out of bounds", status: 422 });
+        }
+        const key = req.headers["idempotency-key"];
+        if (chIdem.has(key)) return send(200, chAlws.get(chIdem.get(key)));
+        if (req.headers["payment-credential"] !== "signed-proof-valid") {
+          return send(402, {
+            type: `${PROBLEM_PREFIX}payment-required`,
+            title: "Payment required",
+            status: 402,
+            challenge: { method: CHALLENGE_METHOD, amount: json.maxAmount, asset: "USD" },
+          });
+        }
+        openedWithAmount = json.maxAmount;
+        const alw = {
+          id: `alw-ch-${chAlws.size + 1}`,
+          asset: "USD",
+          method: CHALLENGE_METHOD,
+          billingModel: "prepaid",
+          clientReference: json.clientReference ?? null,
+          status: "active",
+          maxAmount: json.maxAmount,
+          chargedAmount: "0",
+          heldAmount: "0",
+          availableAmount: json.maxAmount,
+          billedAmount: "0",
+          windowSeconds: null,
+          windowStartedAt: "2026-12-03T08:00:00Z",
+          windowExpiresAt: null,
+          stoppedAt: null,
+          nextAction: null,
+          receiptUrl: null,
+          failureMessage: null,
+          settlement: null,
+          createdAt: "2026-12-03T08:00:00Z",
+        };
+        chAlws.set(alw.id, alw);
+        chIdem.set(key, alw.id);
+        return send(200, alw);
+      }
+      if (u.pathname.startsWith("/takoform/v1/allowances/") && u.pathname.endsWith("/fund")) {
+        return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Bad fund", status: 422 });
+      }
+      if (u.pathname.startsWith("/takoform/v1/allowances/") && u.pathname.endsWith("/close")) {
+        if (json) return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "No body", status: 400 });
+        const id = u.pathname.split("/")[4];
+        const a = chAlws.get(id);
+        if (!a) return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing", status: 404 });
+        if (a.status === "closed") {
+          return send(409, { type: `${PROBLEM_PREFIX}allowance-state-conflict`, title: "Already closed", status: 409 });
+        }
+        a.status = "closed";
+        a.stoppedAt = "2026-12-03T08:00:00Z";
+        a.settlement = {
+          settledAt: "2026-12-03T08:00:00Z",
+          closeReason: "client_requested",
+          finalAmount: "0",
+          taxAmount: "0",
+          billedAmount: "0",
+          refundedAmount: "0",
+          receiptUrl: null,
+        };
+        return send(200, a);
+      }
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      // Without solveChallenge -> gracefully skipped, ok: true, complete: false!
+      const rNoDriver = await runSettlementConformance({
+        origin: challengeMock.origin,
+        token: TOK_A,
+        allowLocalHttp: true,
+        disposable: true,
+      });
+      expect(rNoDriver.ok).toBe(true);
+      expect(rNoDriver.complete).toBe(false);
+      expect(rNoDriver.results.find((r) => r.id === "settlement-allowance-validation-and-lifecycle")?.status).toBe("skip");
+      expect(rNoDriver.requirements.untested).toContain("SETT-ALW-02");
+
+      // With solveChallenge -> solves 402 payment-required using clamped maxAmount "0.25" and passes!
+      const rWithDriver = await runSettlementConformance({
+        origin: challengeMock.origin,
+        token: TOK_A,
+        allowLocalHttp: true,
+        disposable: true,
+        solveChallenge: async () => "signed-proof-valid",
+      });
+      expect(rWithDriver.ok).toBe(true);
+      expect(rWithDriver.results.find((r) => r.id === "settlement-allowance-validation-and-lifecycle")?.status).toBe("pass");
+      expect(openedWithAmount).toBe("0.25");
+      expect(rWithDriver.cleanupFailures).toEqual([]);
+    } finally {
+      await challengeMock.close();
+    }
+  });
+});
+
+// ===========================================================================
+// 2. Black-Box Conformance Probe Runs
+// ===========================================================================
+
+describe("Black-Box Conformance Probe", () => {
+  test("[CORE-DISC-01][CORE-DISC-02][CORE-DISC-03][CORE-HTTP-01][CORE-HTTP-02][CORE-HTTP-03][CORE-AUTH-01][CORE-AUTH-02][CORE-AUTH-03][CORE-LOGIN-01][CORE-LOGIN-02][CORE-FORM-01][CORE-RES-01][CORE-RES-02][CORE-RES-03][CORE-RES-04][CORE-RES-05][CORE-RES-06][CORE-REF-01][CORE-OP-01][CORE-OP-02][CORE-IDEM-01][CORE-IDEM-02][CORE-PRIV-01][CORE-PAGE-01][CORE-ERR-01][CORE-ERR-02][CORE-EXT-01] Core black-box probe passes 100% against Core-only Host (--settlement false)", async () => {
+    const host = await startReferenceHost({
+      settlement: false,
+      login: true,
+      privateInputs: true,
+      execDelayMs: 10,
+    });
+    const report = await runCoreConformance({
+      origin: host.origin,
+      token: TOK_A,
+      secondaryToken: TOK_B,
+      readOnlyToken: TOK_RO,
+      allowLocalHttp: true,
+      disposable: true,
+    });
+    if (!report.ok) {
+      console.error("Core-only probe failures:", report.results.filter((r) => r.status === "fail"));
+    }
+    expect(report.ok).toBe(true);
+    expect(report.failed).toBe(0);
+    expect(report.skipped).toBe(0);
+    expect(report.requirements.failed).toEqual([]);
+  }, 30000);
+
+  test("[CORE-DISC-01][CORE-AUTH-02][CORE-HTTP-01] Core black-box probe passes against unauthenticated loopback Host (--tokens '')", async () => {
+    const host = await startReferenceHost({
+      settlement: false,
+      tokens: "",
+      execDelayMs: 5,
+    });
+    const report = await runCoreConformance({
+      origin: host.origin,
+      token: null,
+      allowLocalHttp: true,
+      disposable: true,
+    });
+    if (!report.ok) {
+      console.error("Unauthenticated loopback failures:", report.results.filter((r) => r.status === "fail"));
+    }
+    expect(report.ok).toBe(true);
+    expect(report.failed).toBe(0);
+  }, 30000);
+
+  test("[CORE-DISC-03][CORE-LOGIN-01][CORE-LOGIN-02][CORE-PRIV-01] Core black-box probe passes with --login false and --private-inputs false", async () => {
+    const host = await startReferenceHost({
+      settlement: false,
+      login: false,
+      privateInputs: false,
+      publicForms: false,
+      execDelayMs: 5,
+    });
+    const report = await runCoreConformance({
+      origin: host.origin,
+      token: TOK_A,
+      secondaryToken: TOK_B,
+      readOnlyToken: TOK_RO,
+      allowLocalHttp: true,
+      disposable: true,
+    });
+    if (!report.ok) {
+      console.error("Disabled-features probe failures:", report.results.filter((r) => r.status === "fail"));
+    }
+    expect(report.ok).toBe(true);
+    expect(report.failed).toBe(0);
+    expect(report.results.find((r) => r.id === "login-disabled")?.status).toBe("pass");
+  }, 30000);
+
+  test("[SETT-MON-01][SETT-DISC-01][SETT-OFF-01][SETT-SUM-01][SETT-ALW-01][SETT-ALW-02][SETT-ALW-03][SETT-ALW-04][SETT-BIND-01][SETT-BIND-02][SETT-BIND-03][SETT-HOLD-01][SETT-LEDGER-01] Full Core + Settlement black-box probes pass 100% against Settlement-enabled Host", async () => {
+    const host = await startReferenceHost({
+      settlement: true,
+      login: true,
+      privateInputs: true,
+      execDelayMs: 10,
+    });
+    const coreReport = await runCoreConformance({
+      origin: host.origin,
+      token: TOK_A,
+      secondaryToken: TOK_B,
+      readOnlyToken: TOK_RO,
+      allowLocalHttp: true,
+      disposable: true,
+    });
+    if (!coreReport.ok) {
+      console.error("Settlement-host Core failures:", coreReport.results.filter((r) => r.status === "fail"));
+    }
+    expect(coreReport.ok).toBe(true);
+    expect(coreReport.failed).toBe(0);
+
+    const settReport = await runSettlementConformance({
+      origin: host.origin,
+      token: TOK_A,
+      secondaryToken: TOK_B,
+      readOnlyToken: TOK_RO,
+      allowLocalHttp: true,
+      disposable: true,
+    });
+    if (!settReport.ok) {
+      console.error("Settlement probe failures:", settReport.results.filter((r) => r.status === "fail"));
+    }
+    expect(settReport.ok).toBe(true);
+    expect(settReport.failed).toBe(0);
+    expect(settReport.skipped).toBe(0);
+    expect(settReport.requirements.failed).toEqual([]);
+  }, 45000);
+});
+
+// ===========================================================================
+// 3. Core White-Box & Fault-Injection Harness Tests
+// ===========================================================================
+
+describe("Core White-Box & Fault-Injection Harness Tests", () => {
+  test("[CORE-AUTH-02][CORE-HTTP-01] GET /me reports tok-ro as principal-a:member-ro matching billing/summary, supports direct-login actor+label and loopback, and rejects repeated Sec-Fetch-Site headers", async () => {
+    const host = await startReferenceHost({ settlement: true, login: true, execDelayMs: 0 });
+
+    // Repeated Sec-Fetch-Site header -> 403 forbidden
+    const rDupSfs = await rawHttpRequest(host.origin, "/.well-known/takoform", {
+      headers: { "Sec-Fetch-Site": ["same-origin", "cross-site"] },
+    });
+    expect(rDupSfs.status).toBe(403);
+    expect(rDupSfs.json.type).toBe(`${PROBLEM_PREFIX}forbidden`);
+
+    const rA = await apiReq(host, "/me", { token: TOK_A });
+    expect(rA.status).toBe(200);
+    assertPrincipalInfoInvariants(rA.json);
+    expect(rA.json.principal).toBe("principal-a");
+    expect(rA.json.label).toBe("Principal A");
+    expect(rA.json.actor ?? null).toBeNull();
+    expect(rA.json.sessionId ?? null).toBeNull();
+
+    // tok-ro is read-only team member inside principal-a (principal: "principal-a", actor: "member-ro")
+    const rRo = await apiReq(host, "/me", { token: TOK_RO });
+    expect(rRo.status).toBe(200);
+    assertPrincipalInfoInvariants(rRo.json);
+    expect(rRo.json.principal).toBe("principal-a");
+    expect(rRo.json.actor).toBe("member-ro");
+    expect(rRo.json.label).toBe("Principal A");
+
+    const rRoSum = await apiReq(host, "/billing/summary", { token: TOK_RO });
+    expect(rRoSum.status).toBe(200);
+    assertBillingSummaryInvariants(rRoSum.json, {
+      baseUrl: host.baseUrl,
+      expectedPrincipal: "principal-a",
+    });
+
+    // Direct login with explicit actor + label
+    const rStart = await apiReq(host, "/login", { method: "POST", noAuth: true, body: { clientName: "cli-me" } });
+    expect(rStart.status).toBe(202);
+    await host.approveLogin({
+      loginId: rStart.json.id,
+      principal: "org-acme",
+      actor: "alice@acme.example",
+      label: "Acme Org",
+    });
+    const rPoll = await apiReq(host, `/login/${rStart.json.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: rStart.json.pollSecret },
+    });
+    expect(rPoll.status).toBe(200);
+    const sessTok = rPoll.json.credential.token;
+    const sessId = rPoll.json.session.id;
+
+    const rSessMe = await apiReq(host, "/me", { token: sessTok });
+    expect(rSessMe.status).toBe(200);
+    assertPrincipalInfoInvariants(rSessMe.json);
+    expect(rSessMe.json.principal).toBe("org-acme");
+    expect(rSessMe.json.label).toBe("Acme Org");
+    expect(rSessMe.json.actor).toBe("alice@acme.example");
+    expect(rSessMe.json.sessionId).toBe(sessId);
+
+    // Unauthenticated loopback mode
+    const loopHost = await startReferenceHost({ settlement: false, tokens: "", execDelayMs: 0 });
+    const rLoopMe = await apiReq(loopHost, "/me", { noAuth: true });
+    expect(rLoopMe.status).toBe(200);
+    assertPrincipalInfoInvariants(rLoopMe.json);
+    expect(rLoopMe.json.sessionId ?? null).toBeNull();
+  });
+
+  test("[CORE-LOGIN-01][CORE-LOGIN-02] Browser direct-login confirmation ceremony: cookie session via POST /login-session, rejects Bearer outside {root}, GET /login-confirm HTML form never auto-approves, form-urlencoded POST /login-confirm enforces CSRF + userCode, approves/denies cleanly, and rejects unpaired surrogate clientName", async () => {
+    const host = await startReferenceHost({ settlement: false, login: true, execDelayMs: 0 });
+
+    // Unpaired UTF-16 surrogate in clientName -> 400 invalid-request (not valid Unicode scalar values)
+    const rSurrogate = await apiReq(host, "/login", {
+      method: "POST",
+      noAuth: true,
+      headers: { "Content-Type": "application/json" },
+      rawBody: '{"clientName":"\\uD800"}',
+    });
+    expect(rSurrogate.status).toBe(400);
+    expect(rSurrogate.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    // Start interactive login
+    const rStart = await apiReq(host, "/login", {
+      method: "POST",
+      noAuth: true,
+      body: { clientName: "browser-ceremony-cli" },
+    });
+    expect(rStart.status).toBe(202);
+    const lp = rStart.json;
+    expect(isVerificationUrl(lp.verificationUrl, { baseUrl: host.baseUrl })).toBe(true);
+    const verifyPath = new URL(lp.verificationUrl).pathname + new URL(lp.verificationUrl).search;
+
+    // 0. Unauthenticated GET /login-confirm AND API Bearer token outside {root} MUST fail (401)!
+    const rNoCookie = await rawHttpRequest(host.origin, verifyPath, { headers: { Accept: "text/html" } });
+    expect(rNoCookie.status).toBe(401);
+
+    const rBearerOutsideRoot = await rawHttpRequest(host.origin, verifyPath, {
+      headers: { Authorization: `Bearer ${TOK_A}`, Accept: "application/json" },
+    });
+    expect(rBearerOutsideRoot.status).toBe(401);
+
+    // Bad password on POST /login-session MUST fail with 401!
+    let badPassStatus = null;
+    try {
+      await host.startBrowserSession({ username: "alice", password: "wrong-password" });
+    } catch (e) {
+      badPassStatus = e.status;
+    }
+    expect(badPassStatus).toBe(401);
+
+    // Authenticate browser UI session via POST /login-session (alice / alice-pass -> principal-a)
+    const browserSess = await host.startBrowserSession({ username: "alice", password: "alice-pass" });
+    expect(browserSess.cookie).toMatch(/^takoform_browser_session=.+/);
+    expect(String(browserSess.setCookie || "")).toMatch(/HttpOnly/i);
+    expect(String(browserSess.setCookie || "")).toMatch(/SameSite=Lax/i);
+
+    // 1. GET /login-confirm with browser session cookie (HTML form + JSON Accept) NEVER auto-approves!
+    const rHtml = await rawHttpRequest(host.origin, verifyPath, {
+      headers: { Cookie: browserSess.cookie, Accept: "text/html" },
+    });
+    expect(rHtml.status).toBe(200);
+    expect(String(rHtml.headers["content-type"] || "")).toContain("text/html");
+    const csrfMatch = /name=["']csrfToken["'][^>]*value=["']([^"']+)["']|value=["']([^"']+)["'][^>]*name=["']csrfToken["']/i.exec(
+      rHtml.text
+    );
+    const csrfFromHtml = csrfMatch ? (csrfMatch[1] || csrfMatch[2]) : null;
+    expect(typeof csrfFromHtml).toBe("string");
+    expect(csrfFromHtml.length).toBeGreaterThanOrEqual(16);
+
+    const rJson = await rawHttpRequest(host.origin, verifyPath, {
+      headers: { Cookie: browserSess.cookie, Accept: "application/json" },
+    });
+    expect(rJson.status).toBe(200);
+    expect(typeof rJson.json?.csrfToken).toBe("string");
+    const csrf1 = rJson.json.csrfToken;
+
+    // Still pending after GET!
+    const rStillPend = await apiReq(host, `/login/${lp.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: lp.pollSecret },
+    });
+    expect(rStillPend.status).toBe(202);
+    expect(rStillPend.json.status).toBe("pending");
+
+    // 2. POST /login-confirm with missing/wrong CSRF or missing cookie / Bearer-only MUST fail and keep pending!
+    const formEncode = (obj) => new URLSearchParams(obj).toString();
+
+    const rNoCsrf = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ userCode: lp.userCode, decision: "approve" }),
+    });
+    expect([400, 403]).toContain(rNoCsrf.status);
+
+    const rBadCsrf = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ csrfToken: "wrong-csrf-token", userCode: lp.userCode, decision: "approve" }),
+    });
+    expect([400, 403]).toContain(rBadCsrf.status);
+
+    // Bearer-only POST /login-confirm without browser cookie MUST fail 401!
+    const rBearerPost = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOK_A}`, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ csrfToken: csrf1, userCode: lp.userCode, decision: "approve" }),
+    });
+    expect(rBearerPost.status).toBe(401);
+
+    // 3. Valid browser cookie + HTML form csrfToken + application/x-www-form-urlencoded approves for principal-a!
+    const rApprove = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ csrfToken: csrfFromHtml, userCode: lp.userCode, decision: "approve" }),
+    });
+    expect(rApprove.status).toBe(200);
+
+    // Reusing single-use csrfFromHtml fails!
+    const rReplayCsrf = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ csrfToken: csrfFromHtml, userCode: lp.userCode, decision: "approve" }),
+    });
+    expect([400, 403, 404]).toContain(rReplayCsrf.status);
+
+    // Collect token once via /poll -> works for principal-a; second /poll returns 404!
+    const rCollect = await apiReq(host, `/login/${lp.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: lp.pollSecret },
+    });
+    expect(rCollect.status).toBe(200);
+    expect(rCollect.json.status).toBe("approved");
+    const issuedTok = rCollect.json.credential.token;
+    const rMe = await apiReq(host, "/me", { token: issuedTok });
+    expect(rMe.status).toBe(200);
+    expect(rMe.json.principal).toBe("principal-a");
+
+    const rCollect2 = await apiReq(host, `/login/${lp.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: lp.pollSecret },
+    });
+    expect(rCollect2.status).toBe(404);
+
+    // 4. Deny decision via HTML form-urlencoded + browser session cookie
+    const rStartDeny = await apiReq(host, "/login", { method: "POST", noAuth: true, body: { clientName: "deny-cli" } });
+    const lpDeny = rStartDeny.json;
+    const rCsrfDeny = await rawHttpRequest(
+      host.origin,
+      new URL(lpDeny.verificationUrl).pathname + new URL(lpDeny.verificationUrl).search,
+      { headers: { Cookie: browserSess.cookie, Accept: "application/json" } }
+    );
+    expect(rCsrfDeny.status).toBe(200);
+    const rDenyPost = await rawHttpRequest(host.origin, "/login-confirm", {
+      method: "POST",
+      headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
+      rawBody: formEncode({ csrfToken: rCsrfDeny.json.csrfToken, userCode: lpDeny.userCode, decision: "deny" }),
+    });
+    expect(rDenyPost.status).toBe(200);
+
+    const rPollDenied = await apiReq(host, `/login/${lpDeny.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: lpDeny.pollSecret },
+    });
+    expect(rPollDenied.status).toBe(200);
+    expect(rPollDenied.json).toEqual({ id: lpDeny.id, status: "denied" });
+  });
+
+  test("[CORE-LOGIN-01][CORE-LOGIN-02][CORE-DISC-03] 4-route Direct Login lifecycle, GET /login/sessions (current, lastUsedAt, pagination, actor isolation), DELETE /login/sessions/{id}, anti-lockout re-login recovery, approved-uncollected expiry, session expiry, and poll 429", async () => {
+    const host = await startReferenceHost({ settlement: true, login: true, execDelayMs: 5 });
+
+    const doLogin = async ({ clientName, principal, actor, label, expiresInSeconds }) => {
+      const rStart = await apiReq(host, "/login", {
+        method: "POST",
+        noAuth: true,
+        body: { clientName },
+      });
+      expect(rStart.status).toBe(202);
+      const lp = rStart.json;
+      expect(lp.id.length).toBeGreaterThanOrEqual(22);
+      expect(lp.pollSecret.length).toBeGreaterThanOrEqual(32);
+      expect(isVerificationUrl(lp.verificationUrl, { baseUrl: host.baseUrl })).toBe(true);
+      expect(lp.verificationUrl.includes(lp.pollSecret)).toBe(false);
+
+      await host.approveLogin({ loginId: lp.id, principal, actor, label, expiresInSeconds });
+      const rPoll = await apiReq(host, `/login/${lp.id}/poll`, {
+        method: "POST",
+        noAuth: true,
+        body: { pollSecret: lp.pollSecret },
+      });
+      expect(rPoll.status).toBe(200);
+      expect(rPoll.json.status).toBe("approved");
+      assertSessionInvariants(rPoll.json.session, { requireCurrent: true });
+
+      const rPoll2 = await apiReq(host, `/login/${lp.id}/poll`, {
+        method: "POST",
+        noAuth: true,
+        body: { pollSecret: lp.pollSecret },
+      });
+      expect(rPoll2.status).toBe(404);
+      expect(rPoll2.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+      return { session: rPoll.json.session, token: rPoll.json.credential.token };
+    };
+
+    const alice1 = await doLogin({ clientName: "alice-laptop", principal: "org-shared", actor: "alice", label: "Shared Org" });
+    await host.advanceClock(5);
+    const alice2 = await doLogin({ clientName: "alice-ci", principal: "org-shared", actor: "alice", label: "Shared Org" });
+    await host.advanceClock(5);
+    const bob1 = await doLogin({ clientName: "bob-laptop", principal: "org-shared", actor: "bob", label: "Shared Org" });
+
+    await host.advanceClock(10);
+    expect((await apiReq(host, "/me", { token: alice1.token })).status).toBe(200);
+
+    const rPage1 = await apiReq(host, "/login/sessions?limit=1", { token: alice1.token });
+    expect(rPage1.status).toBe(200);
+    expect(rPage1.json.items.length).toBe(1);
+    expect(rPage1.json.nextCursor).not.toBeNull();
+    const rPage2 = await apiReq(
+      host,
+      `/login/sessions?limit=1&cursor=${encodeURIComponent(rPage1.json.nextCursor)}`,
+      { token: alice1.token }
+    );
+    expect(rPage2.status).toBe(200);
+    expect(rPage2.json.items.length).toBe(1);
+    expect(rPage2.json.nextCursor).toBeNull();
+
+    const aliceSessions = [...rPage1.json.items, ...rPage2.json.items];
+    expect(aliceSessions.map((s) => s.id)).toEqual([alice1.session.id, alice2.session.id]);
+    assertSessionInvariants(aliceSessions[0], { requireCurrent: true });
+    assertSessionInvariants(aliceSessions[1], { requireCurrent: false });
+    expect(aliceSessions[0].lastUsedAt).not.toBeNull();
+    expect(JSON.stringify(aliceSessions)).not.toContain(alice1.token);
+    expect(JSON.stringify(aliceSessions)).not.toContain(alice2.token);
+
+    // Alice cannot revoke Bob's session -> 404
+    expect((await apiReq(host, `/login/sessions/${bob1.session.id}`, { method: "DELETE", token: alice1.token })).status).toBe(404);
+    expect((await apiReq(host, "/me", { token: bob1.token })).status).toBe(200);
+
+    // Alice revokes alice2 remotely -> 200 { revoked: true }
+    const rRevA2 = await apiReq(host, `/login/sessions/${alice2.session.id}`, { method: "DELETE", token: alice1.token });
+    expect(rRevA2.status).toBe(200);
+    expect(rRevA2.json).toEqual({ revoked: true });
+    expect((await apiReq(host, "/me", { token: alice2.token })).status).toBe(401);
+    expect((await apiReq(host, "/me", { token: alice1.token })).status).toBe(200);
+    expect((await apiReq(host, `/login/sessions/${alice2.session.id}`, { method: "DELETE", token: alice1.token })).status).toBe(404);
+
+    // Anti-lockout: create Resource & Allowance, revoke session, recover sending revoked Authorization header!
+    const sessA1 = await doLogin({ clientName: "a-device-1", principal: "principal-a", label: "Principal A" });
+    const alwA = (await openAllowance(host, { token: sessA1.token, maxAmount: "2.00" })).allowance;
+    const rResA = await apiReq(host, "/resources", {
+      method: "POST",
+      token: sessA1.token,
+      headers: { "Idempotency-Key": freshKey("anti-lock-c") },
+      body: {
+        form: FORM_KV,
+        name: "lockout-proof-kv",
+        spec: { key: "lp-k", value: "safe" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alwA.id },
+      },
+    });
+    const uidA = (await waitOp(host, rResA.json.id, { token: sessA1.token })).resourceUid;
+
+    expect((await apiReq(host, `/login/sessions/${sessA1.session.id}`, { method: "DELETE", token: sessA1.token })).status).toBe(200);
+    expect((await apiReq(host, `/resources/${uidA}`, { token: sessA1.token })).status).toBe(401);
+
+    const rReLogin = await apiReq(host, "/login", {
+      method: "POST",
+      token: sessA1.token,
+      body: { clientName: "a-device-recovered" },
+    });
+    expect(rReLogin.status).toBe(202);
+    await host.approveLogin({ loginId: rReLogin.json.id, principal: "principal-a", label: "Principal A" });
+    const rRePoll = await apiReq(host, `/login/${rReLogin.json.id}/poll`, {
+      method: "POST",
+      token: sessA1.token,
+      body: { pollSecret: rReLogin.json.pollSecret },
+    });
+    expect(rRePoll.status).toBe(200);
+    const recoveredTok = rRePoll.json.credential.token;
+
+    expect((await apiReq(host, `/resources/${uidA}`, { token: recoveredTok })).status).toBe(200);
+    expect((await apiReq(host, `/allowances/${alwA.id}`, { token: recoveredTok })).status).toBe(200);
+
+    // Denied, approved-uncollected expiry, session expiry, and poll 429 rate limit
+    const rDenyStart = await apiReq(host, "/login", { method: "POST", noAuth: true, body: {} });
+    await host.denyLogin(rDenyStart.json.id);
+    const rDenyPoll = await apiReq(host, `/login/${rDenyStart.json.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: rDenyStart.json.pollSecret },
+    });
+    expect(rDenyPoll.status).toBe(200);
+    expect(rDenyPoll.json).toEqual({ id: rDenyStart.json.id, status: "denied" });
+
+    const rExpStart = await apiReq(host, "/login", { method: "POST", noAuth: true, body: {} });
+    await host.approveLogin({ loginId: rExpStart.json.id, principal: "principal-a" });
+    await host.advanceClock(305);
+    const rExpPoll = await apiReq(host, `/login/${rExpStart.json.id}/poll`, {
+      method: "POST",
+      noAuth: true,
+      body: { pollSecret: rExpStart.json.pollSecret },
+    });
+    expect(rExpPoll.json?.credential).toBeUndefined();
+    expect(
+      (rExpPoll.status === 200 && rExpPoll.json.status === "expired") ||
+        (rExpPoll.status === 404 && rExpPoll.json.type === `${PROBLEM_PREFIX}not-found`)
+    ).toBe(true);
+
+    const shortSess = await doLogin({ clientName: "short-lived", principal: "principal-a", expiresInSeconds: 60 });
+    expect(shortSess.session.expiresAt).not.toBeNull();
+    await host.advanceClock(65);
+    expect((await apiReq(host, "/me", { token: shortSess.token })).status).toBe(401);
+
+    const rBrute = await apiReq(host, "/login", { method: "POST", noAuth: true, body: {} });
+    let saw429 = false;
+    for (let i = 0; i < 30; i++) {
+      const rTry = await apiReq(host, `/login/${rBrute.json.id}/poll`, {
+        method: "POST",
+        noAuth: true,
+        body: { pollSecret: `wrong-guess-${String(i).padStart(32, "0")}` },
+      });
+      if (rTry.status === 429) {
+        expect(rTry.json.type).toBe(`${PROBLEM_PREFIX}rate-limited`);
+        expect(rTry.headers["retry-after"]).toMatch(/^(0|[1-9][0-9]*)$/);
+        saw429 = true;
+        break;
+      }
+      expect(rTry.status).toBe(404);
+    }
+    expect(saw429).toBe(true);
+  });
+
+  test("[CORE-RES-05] Safe no-op PUT returns 204 No Content with zero generation bump and idempotent 204 replay, while force: true executes and increments generation", async () => {
+    const host = await startReferenceHost({ settlement: false, execDelayMs: 5 });
+
+    const rC = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("noop-c") },
+      body: { form: FORM_KV, name: "noop-res", spec: { key: "nk", value: "v1" } },
+    });
+    const uid = (await waitOp(host, rC.json.id)).resourceUid;
+
+    const noopKey = freshKey("noop-u");
+    const rNoop = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": noopKey, "Expected-Generation": "1" },
+      body: { spec: { key: "nk", value: "v1" } },
+    });
+    expect(rNoop.status).toBe(204);
+    expect(rNoop.text).toBe("");
+    expect((await apiReq(host, `/resources/${uid}`)).json.generation).toBe(1);
+
+    const rNoopReplay = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": noopKey, "Expected-Generation": "1" },
+      body: { spec: { key: "nk", value: "v1" } },
+    });
+    expect(rNoopReplay.status).toBe(204);
+
+    const rNoopConf = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": noopKey, "Expected-Generation": "1" },
+      body: { spec: { key: "nk", value: "v2" } },
+    });
+    expect(rNoopConf.status).toBe(409);
+    expect(rNoopConf.json.type).toBe(`${PROBLEM_PREFIX}idempotency-conflict`);
+
+    const rForce = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("force-u"), "Expected-Generation": "1" },
+      body: { spec: { key: "nk", value: "v1" }, force: true },
+    });
+    expect([200, 202]).toContain(rForce.status);
+    const opForce = await waitOp(host, rForce.json.id);
+    expect(opForce.status).toBe("succeeded");
+    expect(opForce.generation).toBe(2);
+    expect((await apiReq(host, `/resources/${uid}`)).json.generation).toBe(2);
+  });
+
+  test("[CORE-RES-03] GET /resources/{uid}?refresh=true refreshes live target state, returns 409 resource-busy while pending/deleting, and returns 503 temporarily-unavailable when target-unreachable", async () => {
+    const host = await startReferenceHost({ settlement: false, execDelayMs: 10 });
+
+    await host.setFaults("execution-uncertain", 1);
+    const rC = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ref-c") },
+      body: { form: FORM_KV, name: "refresh-kv", spec: { key: "rfk", value: "live-val" } },
+    });
+    const opPending = await waitOpReconciling(host, rC.json.id);
+    const uid = opPending.resourceUid;
+
+    const rBusy = await apiReq(host, `/resources/${uid}?refresh=true`);
+    expect(rBusy.status).toBe(409);
+    expect(rBusy.json.type).toBe(`${PROBLEM_PREFIX}resource-busy`);
+    expect(rBusy.json.operationId).toBe(opPending.id);
+
+    await host.resolveTarget(opPending.id, "complete");
+    await waitOp(host, opPending.id);
+
+    await host.setFaults("target-unreachable", 1);
+    const r503 = await apiReq(host, `/resources/${uid}?refresh=true`);
+    expect(r503.status).toBe(503);
+    expect(r503.json.type).toBe(`${PROBLEM_PREFIX}temporarily-unavailable`);
+
+    const rOk = await apiReq(host, `/resources/${uid}?refresh=true`);
+    expect(rOk.status).toBe(200);
+    assertResourceInvariants(rOk.json);
+    expect(rOk.json.generation).toBe(1);
+    expect(rOk.json.observed.value).toBe("live-val");
+
+    await host.setFaults("execution-uncertain", 1);
+    const rDel = await apiReq(host, `/resources/${uid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("ref-d"), "Expected-Generation": "1" },
+    });
+    const opDel = await waitOpReconciling(host, rDel.json.id);
+    const rBusyDel = await apiReq(host, `/resources/${uid}?refresh=true`);
+    expect(rBusyDel.status).toBe(409);
+    expect(rBusyDel.json.type).toBe(`${PROBLEM_PREFIX}resource-busy`);
+    expect(rBusyDel.json.operationId).toBe(opDel.id);
+
+    await host.resolveTarget(opDel.id, "complete");
+    await waitOp(host, opDel.id);
+  });
+
+  test("[CORE-OP-02][CORE-RES-07][CORE-OP-03] GET /operations most-recent-first ordering, filters, post-delete Op discovery, Resource.lastError preserved across Op GC, and operationTimeoutSeconds fencing", async () => {
+    const host = await startReferenceHost({
+      settlement: false,
+      replayWindow: 120,
+      operationTimeout: 60,
+      execDelayMs: 5,
+    });
+
+    await host.setFaults("execution-fail-none", 1);
+    const rFail = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("le-fail") },
+      body: { form: FORM_KV, name: "err-res", spec: { key: "erk", value: "v" } },
+    });
+    const opFail = await waitOp(host, rFail.json.id);
+    expect(opFail.status).toBe("failed");
+    expect(opFail.effect).toBe("none");
+
+    const resErr1 = (await apiReq(host, `/resources/${opFail.resourceUid}`)).json;
+    assertResourceInvariants(resErr1);
+    expect(resErr1.phase).toBe("error");
+    expect(resErr1.lastError).not.toBeNull();
+    expect(resErr1.lastError.code).toBe(opFail.error.code);
+
+    await host.advanceClock(300);
+    const resErrAfterGc = (await apiReq(host, `/resources/${opFail.resourceUid}`)).json;
+    assertResourceInvariants(resErrAfterGc);
+    expect(resErrAfterGc.phase).toBe("error");
+    expect(resErrAfterGc.lastError).not.toBeNull();
+    expect(resErrAfterGc.lastError.code).toBe(opFail.error.code);
+
+    const rRec = await apiReq(host, `/resources/${opFail.resourceUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("le-rec"), "Expected-Generation": "1" },
+      body: { spec: { key: "erk", value: "recovered" } },
+    });
+    expect((await waitOp(host, rRec.json.id)).status).toBe("succeeded");
+    const resIdle = (await apiReq(host, `/resources/${opFail.resourceUid}`)).json;
+    expect(resIdle.phase).toBe("idle");
+    expect(resIdle.lastError).toBeNull();
+
+    await host.setFaults("execution-uncertain", 1);
+    const rUnc = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("to-c") },
+      body: { form: FORM_KV, name: "timeout-res", spec: { key: "tok", value: "v" } },
+    });
+    const opUnc = await waitOpReconciling(host, rUnc.json.id);
+
+    await host.advanceClock(65);
+    const opTimedOut = (await apiReq(host, `/operations/${opUnc.id}`)).json;
+    assertOperationInvariants(opTimedOut);
+    expect(opTimedOut.status).toBe("failed");
+    expect(opTimedOut.reconciling).toBe(false);
+    expect(opTimedOut.effect).toBe("unknown");
+
+    await host.advanceClock(2);
+    const rDel = await apiReq(host, `/resources/${opFail.resourceUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("le-del"), "Expected-Generation": "2" },
+    });
+    const opDel = await waitOp(host, rDel.json.id);
+    expect(opDel.status).toBe("succeeded");
+
+    const rListAll = await apiReq(host, "/operations");
+    expect(rListAll.status).toBe(200);
+    expect(rListAll.json.items[0].id).toBe(opDel.id);
+
+    const rFailedOnly = await apiReq(host, "/operations?status=failed");
+    expect(rFailedOnly.status).toBe(200);
+    expect(rFailedOnly.json.items.every((o) => o.status === "failed")).toBe(true);
+    expect(rFailedOnly.json.items.some((o) => o.id === opTimedOut.id)).toBe(true);
+
+    const rByDeletedUid = await apiReq(host, `/operations?resourceUid=${opFail.resourceUid}`);
+    expect(rByDeletedUid.status).toBe(200);
+    expect(rByDeletedUid.json.items[0].id).toBe(opDel.id);
+  });
+
+  test("[CORE-REF-01][CORE-RES-02][CORE-RES-06] Live references: GET /resources?references=, multi-hop cycle rejection, live union, and partial-update reference lock (A -> B fails partial -> C keeps B locked until C succeeds)", async () => {
+    const host = await startReferenceHost({ settlement: false, execDelayMs: 5 });
+
+    const mkNode = async (name, nextUid = null) => {
+      const spec = { label: name };
+      if (nextUid) spec.next = { resourceUid: nextUid };
+      const r = await apiReq(host, "/resources", {
+        method: "POST",
+        headers: { "Idempotency-Key": freshKey(`ln-${name}`) },
+        body: { form: FORM_LINK_NODE, name, spec },
+      });
+      return (await waitOp(host, r.json.id)).resourceUid;
+    };
+
+    const aUid = await mkNode("node-a");
+    const bUid = await mkNode("node-b");
+    const cUid = await mkNode("node-c");
+    const xUid = await mkNode("node-x", aUid); // X -> A (confirmed)
+
+    // GET /resources?references=aUid finds X
+    const rRefsA = await apiReq(host, `/resources?references=${aUid}`);
+    expect(rRefsA.status).toBe(200);
+    expect(rRefsA.json.items.map((x) => x.uid)).toEqual([xUid]);
+
+    // Multi-hop cycle: A -> X creates A -> X -> A -> 422 invalid-spec
+    const rCycle = await apiReq(host, `/resources/${aUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ln-cyc"), "Expected-Generation": "1" },
+      body: { spec: { label: "node-a", next: { resourceUid: xUid } } },
+    });
+    expect(rCycle.status).toBe(422);
+    expect(rCycle.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    // Partial update reference lock (http.md §5.6):
+    // 1. Update X from A -> B fails with effect: "partial" (B may be referenced on execution target!)
+    await host.setFaults("execution-fail-partial", 1);
+    const rXtoB = await apiReq(host, `/resources/${xUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ln-xb"), "Expected-Generation": "1" },
+      body: { spec: { label: "node-x", next: { resourceUid: bUid } } },
+    });
+    const opXtoB = await waitOp(host, rXtoB.json.id);
+    expect(opXtoB.status).toBe("failed");
+    expect(opXtoB.effect).toBe("partial");
+
+    // 2. Accept next update X -> C held in execution-uncertain (gen 3):
+    // Resource.spec now points to C and confirmed.spec points to A, YET B MUST STILL STAY LOCKED (409 dependency-conflict)!
+    await host.setFaults("execution-uncertain", 1);
+    const rXtoC = await apiReq(host, `/resources/${xUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ln-xc"), "Expected-Generation": "2" },
+      body: { spec: { label: "node-x", next: { resourceUid: cUid } } },
+    });
+    const opXtoC = await waitOpReconciling(host, rXtoC.json.id);
+
+    const rDelBLocked = await apiReq(host, `/resources/${bUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("ln-delb-blk"), "Expected-Generation": "1" },
+    });
+    expect(rDelBLocked.status).toBe(409);
+    expect(rDelBLocked.json.type).toBe(`${PROBLEM_PREFIX}dependency-conflict`);
+
+    // 3. Resolve X -> C as "complete": now target definitively uses only C -> DELETE B succeeds!
+    await host.resolveTarget(opXtoC.id, "complete");
+    expect((await waitOp(host, opXtoC.id)).status).toBe("succeeded");
+
+    const rDelBOk = await apiReq(host, `/resources/${bUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("ln-delb-ok"), "Expected-Generation": "1" },
+    });
+    expect((await waitOp(host, rDelBOk.json.id)).status).toBe("succeeded");
+  });
+
+  test("[CORE-OP-01][CORE-OP-03] Real OS SIGKILL crash recovery (crash-after-accept, crash-during-execution, and crash-after-target-effect with independent target-state.json) + 409 resource-busy", async () => {
+    // Part 1: crash-after-accept
+    const host1 = await startReferenceHost({ settlement: false, execDelayMs: 10 });
+    const k1 = freshKey("crash-acc");
+    const b1 = { form: FORM_KV, name: "survives-acc", spec: { key: "cak", value: "v1" } };
+
+    await host1.setFaults("crash-after-accept", 1);
+    try {
+      await apiReq(host1, "/resources", { method: "POST", headers: { "Idempotency-Key": k1 }, body: b1 });
+    } catch {
+      // expected connection reset on SIGKILL
+    }
+    expect((await host1.waitForExit()).signal).toBe("SIGKILL");
+    await host1.restart();
+
+    const rReplay1 = await apiReq(host1, "/resources", { method: "POST", headers: { "Idempotency-Key": k1 }, body: b1 });
+    expect([200, 202]).toContain(rReplay1.status);
+    expect((await waitOp(host1, rReplay1.json.id)).status).toBe("succeeded");
+    expect((await apiReq(host1, "/resources")).json.items.length).toBe(1);
+
+    // Part 2: crash-during-execution -> reconciling:true / effect:unknown -> 409 resource-busy -> resolveTarget
+    const host2 = await startReferenceHost({ settlement: false, execDelayMs: 10 });
+    const k2 = freshKey("crash-exec");
+    const b2 = { form: FORM_KV, name: "survives-exec", spec: { key: "cek", value: "v2" } };
+
+    await host2.setFaults("crash-during-execution", 1);
+    try {
+      await apiReq(host2, "/resources", { method: "POST", headers: { "Idempotency-Key": k2 }, body: b2 });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await host2.waitForExit()).signal).toBe("SIGKILL");
+    await host2.restart();
+
+    const rReplay2 = await apiReq(host2, "/resources", { method: "POST", headers: { "Idempotency-Key": k2 }, body: b2 });
+    expect([200, 202]).toContain(rReplay2.status);
+    assertOperationInvariants(rReplay2.json);
+    expect(rReplay2.json.status).toBe("pending");
+    expect(rReplay2.json.reconciling).toBe(true);
+    expect(rReplay2.json.effect).toBe("unknown");
+
+    const rBusy = await apiReq(host2, `/resources/${rReplay2.json.resourceUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("busy-put"), "Expected-Generation": "1" },
+      body: { spec: { key: "cek", value: "v3" } },
+    });
+    expect(rBusy.status).toBe(409);
+    expect(rBusy.json.type).toBe(`${PROBLEM_PREFIX}resource-busy`);
+    expect(rBusy.json.operationId).toBe(rReplay2.json.id);
+
+    await host2.resolveTarget(rReplay2.json.id, "complete");
+    expect((await waitOp(host2, rReplay2.json.id)).status).toBe("succeeded");
+
+    // Part 3: crash-after-target-effect -> external target-state.json already mutated BEFORE SIGKILL!
+    const host3 = await startReferenceHost({ settlement: false, execDelayMs: 10 });
+    const k3 = freshKey("crash-tgt");
+    const b3 = { form: FORM_KV, name: "survives-tgt", spec: { key: "ctk", value: "persisted-in-target" } };
+
+    await host3.setFaults("crash-after-target-effect", 1);
+    try {
+      await apiReq(host3, "/resources", { method: "POST", headers: { "Idempotency-Key": k3 }, body: b3 });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await host3.waitForExit()).signal).toBe("SIGKILL");
+
+    // Verify independent external target-state.json ALREADY contains the applied target entry BEFORE restart!
+    const targetStatePath = path.join(host3.stateDir, "target-state.json");
+    expect(fs.existsSync(targetStatePath)).toBe(true);
+    const preRestartTargetRaw = fs.readFileSync(targetStatePath, "utf8");
+    const preRestartTarget = JSON.parse(preRestartTargetRaw);
+    expect(typeof preRestartTarget).toBe("object");
+    expect(preRestartTargetRaw).toContain("ctk");
+    expect(preRestartTargetRaw).toContain("persisted-in-target");
+
+    await host3.restart();
+    const rReplay3 = await apiReq(host3, "/resources", { method: "POST", headers: { "Idempotency-Key": k3 }, body: b3 });
+    expect([200, 202]).toContain(rReplay3.status);
+    assertOperationInvariants(rReplay3.json);
+    if (rReplay3.json.status === "pending" && rReplay3.json.reconciling) {
+      await host3.resolveTarget(rReplay3.json.id, "complete");
+    }
+    const op3Done = await waitOp(host3, rReplay3.json.id);
+    expect(op3Done.status).toBe("succeeded");
+    const rRead3 = await apiReq(host3, `/resources/${op3Done.resourceUid}?refresh=true`);
+    expect(rRead3.status).toBe(200);
+    expect(rRead3.json.observed.value).toBe("persisted-in-target");
+    expect((await apiReq(host3, "/resources")).json.items.length).toBe(1);
+  }, 40000);
+
+  test("[CORE-PRIV-01][CORE-PRIV-02] Staged privateInputs PUT (preserved on failure, committed on success, omitted reuses confirmed) and private_inputs_expired", async () => {
+    const host = await startReferenceHost({ settlement: false, privateInputs: true, execDelayMs: 5 });
+
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("p-kv") },
+      body: { form: FORM_KV, name: "p-src", spec: { key: "pk", value: "world" } },
+    });
+    const kvUid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    const secret1 = "initial-signing-secret-alpha";
+    const secret2 = "failed-staged-secret-beta";
+    const secret3 = "committed-staged-secret-gamma";
+
+    const rG = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("p-g") },
+      body: {
+        form: FORM_GREETING,
+        name: "p-greet",
+        spec: { source: { resourceUid: kvUid }, prefix: "Hi ", signed: true },
+        privateInputs: { signingKey: secret1 },
+      },
+    });
+    const gUid = (await waitOp(host, rG.json.id)).resourceUid;
+    const sig1 = (await apiReq(host, `/resources/${gUid}`)).json.output.signature;
+    expect(typeof sig1).toBe("string");
+
+    await host.setFaults("execution-fail-none", 1);
+    const rFailU = await apiReq(host, `/resources/${gUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("p-fail"), "Expected-Generation": "1" },
+      body: {
+        spec: { source: { resourceUid: kvUid }, prefix: "Hi ", signed: true },
+        privateInputs: { signingKey: secret2 },
+      },
+    });
+    expect((await waitOp(host, rFailU.json.id)).status).toBe("failed");
+
+    const rKeep = await apiReq(host, `/resources/${gUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("p-keep"), "Expected-Generation": "2" },
+      body: { spec: { source: { resourceUid: kvUid }, prefix: "Hi ", signed: true } },
+    });
+    expect((await waitOp(host, rKeep.json.id)).status).toBe("succeeded");
+    expect((await apiReq(host, `/resources/${gUid}`)).json.output.signature).toBe(sig1);
+
+    await host.setFaults("private-inputs-expired", 1);
+    const rExpP = await apiReq(host, `/resources/${gUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("p-exp"), "Expected-Generation": "3" },
+      body: {
+        spec: { source: { resourceUid: kvUid }, prefix: "Hi ", signed: true },
+        privateInputs: { signingKey: secret3 },
+      },
+    });
+    const opExpP = await waitOp(host, rExpP.json.id);
+    expect(opExpP.status).toBe("failed");
+    expect(opExpP.error.code).toBe("private_inputs_expired");
+
+    const rCommit = await apiReq(host, `/resources/${gUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("p-com"), "Expected-Generation": "4" },
+      body: {
+        spec: { source: { resourceUid: kvUid }, prefix: "Hi ", signed: true },
+        privateInputs: { signingKey: secret3 },
+      },
+    });
+    expect((await waitOp(host, rCommit.json.id)).status).toBe("succeeded");
+    const rGFinal = await apiReq(host, `/resources/${gUid}`);
+    expect(rGFinal.json.output.signature).not.toBe(sig1);
+    expect(rGFinal.text).not.toContain(secret1);
+    expect(rGFinal.text).not.toContain(secret2);
+    expect(rGFinal.text).not.toContain(secret3);
+  });
+
+  test("[CORE-IDEM-01][CORE-IDEM-02][CORE-ERR-02] Idempotency visibility 404 runs BEFORE 409 idempotency-conflict when permission is revoked, and keys are isolated per Principal", async () => {
+    const host = await startReferenceHost({ settlement: false, execDelayMs: 5 });
+
+    const sharedKey = freshKey("idem-vis");
+    const bodyA = { form: FORM_KV, name: "vis-a", spec: { key: "vk-a", value: "1" } };
+    const rA = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_A,
+      headers: { "Idempotency-Key": sharedKey },
+      body: bodyA,
+    });
+    const uidA = (await waitOp(host, rA.json.id)).resourceUid;
+
+    const rB = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_B,
+      headers: { "Idempotency-Key": sharedKey },
+      body: { form: FORM_KV, name: "vis-b", spec: { key: "vk-b", value: "2" } },
+    });
+    expect([200, 202]).toContain(rB.status);
+    const opB = await waitOp(host, rB.json.id, { token: TOK_B });
+    expect(opB.status).toBe("succeeded");
+    expect(opB.resourceUid).not.toBe(uidA);
+
+    await host.setPermissions({ principal: "principal-a", resourceUid: uidA, read: false, write: false });
+
+    const rSameRevoked = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_A,
+      headers: { "Idempotency-Key": sharedKey },
+      body: bodyA,
+    });
+    expect(rSameRevoked.status).toBe(404);
+    expect(rSameRevoked.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+
+    const rDiffRevoked = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_A,
+      headers: { "Idempotency-Key": sharedKey },
+      body: { form: FORM_KV, name: "vis-a-diff", spec: { key: "vk-a", value: "diff" } },
+    });
+    expect(rDiffRevoked.status).toBe(404);
+    expect(rDiffRevoked.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+  });
+
+  test("[CORE-AUTH-03][CORE-IDEM-01][CORE-OP-01] Cross-org (principal, actor) permission isolation AND real Promise.all parallel concurrency (duplicate Idempotency-Key POST & competing Expected-Generation PUTs)", async () => {
+    // 1. Cross-org (principal, actor) isolation (Codex H9): identically named actor "alice" in org-1 vs org-2
+    const orgHost = await startReferenceHost({
+      settlement: false,
+      tokens: "tok-org1=org-1,tok-org1-alice=org-1:alice,tok-org2=org-2,tok-org2-alice=org-2:alice",
+      execDelayMs: 5,
+    });
+    const rOrgRes = await apiReq(orgHost, "/resources", {
+      method: "POST",
+      token: "tok-org1",
+      headers: { "Idempotency-Key": freshKey("org1-c") },
+      body: { form: FORM_KV, name: "org1-secret-kv", spec: { key: "ok1", value: "v1" } },
+    });
+    const orgUid = (await waitOp(orgHost, rOrgRes.json.id, { token: "tok-org1" })).resourceUid;
+
+    // Grant (org-1, alice) explicit read+write on orgUid -> org-2:alice MUST stay 100% isolated (404)!
+    await orgHost.setPermissions({
+      principal: "org-1",
+      actor: "alice",
+      owner: "org-1",
+      resourceUid: orgUid,
+      read: true,
+      write: true,
+    });
+    expect((await apiReq(orgHost, `/resources/${orgUid}`, { token: "tok-org1-alice" })).status).toBe(200);
+    const rOrg2Alice = await apiReq(orgHost, `/resources/${orgUid}`, { token: "tok-org2-alice" });
+    expect(rOrg2Alice.status).toBe(404);
+    expect(rOrg2Alice.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+    const rOrg2AlicePut = await apiReq(orgHost, `/resources/${orgUid}`, {
+      method: "PUT",
+      token: "tok-org2-alice",
+      headers: { "Idempotency-Key": freshKey("org2-put"), "Expected-Generation": "1" },
+      body: { spec: { key: "ok1", value: "pwned" } },
+    });
+    expect(rOrg2AlicePut.status).toBe(404);
+
+    // 2. Real Promise.all parallel concurrency (Antigravity L1)
+    const concHost = await startReferenceHost({ settlement: false, execDelayMs: 25 });
+    const dupKey = freshKey("conc-dup");
+    const dupBody = { form: FORM_KV, name: "parallel-same-key", spec: { key: "psk", value: "v1" } };
+
+    // 5 simultaneous POST /resources with the exact same Idempotency-Key -> zero duplicate resources, single Op ID!
+    const dupResList = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        apiReq(concHost, "/resources", {
+          method: "POST",
+          headers: { "Idempotency-Key": dupKey },
+          body: dupBody,
+        })
+      )
+    );
+    const acceptedDups = dupResList.filter((r) => r.status === 200 || r.status === 202);
+    const conflictDups = dupResList.filter((r) => r.status === 409 && r.json?.type === `${PROBLEM_PREFIX}idempotency-conflict`);
+    expect(acceptedDups.length).toBeGreaterThanOrEqual(1);
+    expect(acceptedDups.length + conflictDups.length).toBe(5);
+    const opIds = new Set(acceptedDups.map((r) => r.json.id));
+    expect(opIds.size).toBe(1);
+    const concOp = await waitOp(concHost, [...opIds][0]);
+    expect(concOp.status).toBe("succeeded");
+    expect((await apiReq(concHost, "/resources")).json.items.length).toBe(1);
+
+    // 5 simultaneous conflicting PUTs at Expected-Generation: 1 with distinct keys -> AT MOST ONE accepted!
+    const putResList = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        apiReq(concHost, `/resources/${concOp.resourceUid}`, {
+          method: "PUT",
+          headers: { "Idempotency-Key": freshKey(`conc-put-${idx}`), "Expected-Generation": "1" },
+          body: { spec: { key: "psk", value: `race-${idx}` } },
+        })
+      )
+    );
+    const acceptedPuts = putResList.filter((r) => r.status === 200 || r.status === 202);
+    const rejectedPuts = putResList.filter(
+      (r) =>
+        (r.status === 409 && r.json?.type === `${PROBLEM_PREFIX}resource-busy`) ||
+        (r.status === 412 && r.json?.type === `${PROBLEM_PREFIX}generation-mismatch`)
+    );
+    expect(acceptedPuts.length).toBe(1);
+    expect(acceptedPuts.length + rejectedPuts.length).toBe(5);
+    expect((await waitOp(concHost, acceptedPuts[0].json.id)).status).toBe("succeeded");
+    expect((await apiReq(concHost, `/resources/${concOp.resourceUid}`)).json.generation).toBe(2);
+  }, 30000);
+});
+
+// ===========================================================================
+// 4. Settlement White-Box & Fault-Injection Harness Tests
+// ===========================================================================
+
+describe("Settlement White-Box & Fault-Injection Harness Tests", () => {
+  test("[SETT-ALW-01][SETT-ALW-02][SETT-ALW-03][SETT-ALW-04] card-checkout attempt-bound isolation (delayed confirm/fail on attempt A cannot touch attempt B), late confirmation after close without resurrection, no $0 receipt on cancelled pending Allowance, and payment-decline 402 without key registration", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+
+    // 1. Immediate payment-decline -> 402 payment-failed without registering Idempotency-Key
+    const retryableKey = freshKey("decline-retry");
+    await host.setFaults("payment-decline", 1);
+    const rDecline = await openAllowance(host, {
+      method: METHOD_SHARED_CREDIT,
+      maxAmount: "2.00",
+      windowSeconds: null,
+      key: retryableKey,
+    });
+    expect(rDecline.res.status).toBe(402);
+    expect(rDecline.res.json.type).toBe(`${PROBLEM_PREFIX}payment-failed`);
+
+    const rRetryOk = await openAllowance(host, {
+      method: METHOD_SHARED_CREDIT,
+      maxAmount: "2.00",
+      windowSeconds: null,
+      key: retryableKey,
+    });
+    expect(rRetryOk.res.status).toBe(200);
+    expect(rRetryOk.allowance.status).toBe("active");
+
+    // 2. card-checkout open -> 202 pending + attemptId extraction + TOK_RO nextAction:null
+    const oAsync = await openAllowance(host, {
+      method: METHOD_CARD_CHECKOUT,
+      maxAmount: "10.00",
+      windowSeconds: null,
+    });
+    expect(oAsync.res.status).toBe(202);
+    expect(oAsync.res.headers["retry-after"]).toMatch(/^(0|[1-9][0-9]*)$/);
+    assertAllowanceInvariants(oAsync.allowance, { baseUrl: host.baseUrl });
+    const openAttemptId = extractAttemptId(oAsync.allowance);
+    expect(typeof openAttemptId).toBe("string");
+
+    const rRoPend = await apiReq(host, `/allowances/${oAsync.allowance.id}`, { token: TOK_RO });
+    expect(rRoPend.status).toBe(200);
+    expect(rRoPend.json.nextAction).toBeNull();
+
+    // Missing attemptId on admin /checkout/confirm and /checkout/fail MUST fail with 400!
+    let missingConfirmStatus = null;
+    try {
+      await host.confirmCheckout({ allowanceId: oAsync.allowance.id });
+    } catch (e) {
+      missingConfirmStatus = e.status;
+    }
+    expect(missingConfirmStatus).toBe(400);
+
+    let missingFailStatus = null;
+    try {
+      await host.failCheckout({ allowanceId: oAsync.allowance.id, message: "missing id" });
+    } catch (e) {
+      missingFailStatus = e.status;
+    }
+    expect(missingFailStatus).toBe(400);
+
+    await host.confirmCheckout({ allowanceId: oAsync.allowance.id, attemptId: openAttemptId, taxAmount: "1.00" });
+    const alwAct = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    assertAllowanceInvariants(alwAct, { baseUrl: host.baseUrl });
+    expect(alwAct.status).toBe("active");
+    expect(alwAct.nextAction).toBeNull();
+    expect(parseDecimal(alwAct.maxAmount)).toBe(parseDecimal("10.00"));
+
+    // 3. Attempt-bound top-up isolation: start attempt A ($2.00) -> fail A -> start attempt B ($5.00) ->
+    // deliver delayed confirmCheckout AND failCheckout with attemptId A -> MUST NOT confirm or fail attempt B!
+    const rTopA = await apiReq(host, `/allowances/${oAsync.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("top-a") },
+      body: { addAmount: "2.00" },
+    });
+    expect(rTopA.status).toBe(202);
+    const attemptA = extractAttemptId(rTopA.json);
+    expect(attemptA).not.toBeNull();
+
+    // Concurrent second top-up while A is still pending -> 409 allowance-state-conflict!
+    const rTopConcurrent = await apiReq(host, `/allowances/${oAsync.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("top-conc") },
+      body: { addAmount: "3.00" },
+    });
+    expect(rTopConcurrent.status).toBe(409);
+    expect(rTopConcurrent.json.type).toBe(`${PROBLEM_PREFIX}allowance-state-conflict`);
+
+    await host.failCheckout({ allowanceId: oAsync.allowance.id, attemptId: attemptA, message: "3DS2 abandoned" });
+    const alwAfterFailA = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    expect(alwAfterFailA.status).toBe("active");
+    expect(alwAfterFailA.nextAction).toBeNull();
+    expect(parseDecimal(alwAfterFailA.maxAmount)).toBe(parseDecimal("10.00"));
+
+    const rTopB = await apiReq(host, `/allowances/${oAsync.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("top-b") },
+      body: { addAmount: "5.00" },
+    });
+    expect(rTopB.status).toBe(202);
+    const attemptB = extractAttemptId(rTopB.json);
+    expect(attemptB).not.toBe(attemptA);
+
+    // Delayed webhook notifications carrying stale attemptId A MUST NOT affect attempt B!
+    try {
+      await host.confirmCheckout({ allowanceId: oAsync.allowance.id, attemptId: attemptA });
+    } catch {
+      // Ignoring or rejecting stale attemptId is conforming
+    }
+    try {
+      await host.failCheckout({ allowanceId: oAsync.allowance.id, attemptId: attemptA, message: "stale fail" });
+    } catch {
+      // Ignoring or rejecting stale attemptId is conforming
+    }
+
+    const alwStillWaitingB = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    expect(alwStillWaitingB.status).toBe("active");
+    expect(parseDecimal(alwStillWaitingB.maxAmount)).toBe(parseDecimal("10.00"));
+    expect(extractAttemptId(alwStillWaitingB)).toBe(attemptB);
+
+    // Confirm attempt B -> maxAmount increases by $5.00 to $15.00 and failureMessage clears!
+    await host.confirmCheckout({ allowanceId: oAsync.allowance.id, attemptId: attemptB, taxAmount: "0.50" });
+    const alwAfterB = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    assertAllowanceInvariants(alwAfterB, { baseUrl: host.baseUrl });
+    expect(parseDecimal(alwAfterB.maxAmount)).toBe(parseDecimal("15.00"));
+    expect(alwAfterB.nextAction).toBeNull();
+    expect(alwAfterB.failureMessage).toBeNull();
+
+    // 3b. Locally expired top-up attempt receiving late paid confirmCheckout(attemptId) MUST record
+    // a ONE-TIME late-arrival refund/credit movement without mutating a newer pending attempt!
+    const rTopExp = await apiReq(host, `/allowances/${oAsync.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("top-exp") },
+      body: { addAmount: "2.00" },
+    });
+    expect(rTopExp.status).toBe(202);
+    const expiredAttemptId = extractAttemptId(rTopExp.json);
+    expect(expiredAttemptId).not.toBeNull();
+
+    // Advance clock past local pending checkout expiry (+3600s) so expiredAttemptId expires locally
+    await host.advanceClock(3600);
+    const alwAfterLocalExp = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    expect(alwAfterLocalExp.status).toBe("active");
+    expect(alwAfterLocalExp.nextAction).toBeNull();
+    expect(parseDecimal(alwAfterLocalExp.maxAmount)).toBe(parseDecimal("15.00"));
+
+    // Start newer top-up attempt C ($3.00)
+    const rTopC = await apiReq(host, `/allowances/${oAsync.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("top-c") },
+      body: { addAmount: "3.00" },
+    });
+    expect(rTopC.status).toBe(202);
+    const attemptC = extractAttemptId(rTopC.json);
+    expect(attemptC).not.toBe(expiredAttemptId);
+
+    // Late paid confirmCheckout for expiredAttemptId -> records ONE-TIME late refund without touching attempt C!
+    const movesBeforeExpLate = (await host.getMovements()).items.length;
+    try {
+      await host.confirmCheckout({ allowanceId: oAsync.allowance.id, attemptId: expiredAttemptId, taxAmount: "0.20" });
+    } catch {
+      // 200 or 409 both acceptable if late refund recorded
+    }
+    const movesAfterExpLate1 = (await host.getMovements()).items.slice(movesBeforeExpLate);
+    expect(movesAfterExpLate1.some((m) => /refund|return|credit|void/i.test(String(m.kind)))).toBe(true);
+
+    // Duplicate delivery of the same late confirmCheckout MUST NOT record a second refund!
+    const countAfterFirstLate = (await host.getMovements()).items.length;
+    try {
+      await host.confirmCheckout({ allowanceId: oAsync.allowance.id, attemptId: expiredAttemptId, taxAmount: "0.20" });
+    } catch {
+      // ignore duplicate
+    }
+    expect((await host.getMovements()).items.length).toBe(countAfterFirstLate);
+
+    // Newer attempt C is still intact and untouched!
+    const alwStillC = (await apiReq(host, `/allowances/${oAsync.allowance.id}`)).json;
+    expect(parseDecimal(alwStillC.maxAmount)).toBe(parseDecimal("15.00"));
+    expect(extractAttemptId(alwStillC)).toBe(attemptC);
+    await host.failCheckout({ allowanceId: oAsync.allowance.id, attemptId: attemptC, message: "cleanup C" });
+
+    // 4. Cancelled pending Allowance produces NO $0 receipt AND late confirmation after close does NOT resurrect it!
+    const receiptsBeforeCancel = (await apiReq(host, "/billing/summary")).json.latestReceipts.length;
+    const oCancelPend = await openAllowance(host, {
+      method: METHOD_CARD_CHECKOUT,
+      maxAmount: "4.00",
+      windowSeconds: null,
+    });
+    expect(oCancelPend.res.status).toBe(202);
+    const cancelAttemptId = extractAttemptId(oCancelPend.allowance);
+
+    const rClosePend = await apiReq(host, `/allowances/${oCancelPend.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cl-pend") },
+    });
+    expect(rClosePend.status).toBe(200);
+    assertAllowanceInvariants(rClosePend.json, { baseUrl: host.baseUrl });
+    expect(rClosePend.json.status).toBe("closed");
+
+    // No bogus $0 receipt added to billing summary for cancelled pending Allowance!
+    const sumAfterCancel = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterCancel, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumAfterCancel.latestReceipts.length).toBe(receiptsBeforeCancel);
+
+    // Late confirmation arriving AFTER close MUST NOT resurrect the closed Allowance and MUST record refund/credit!
+    const movesBeforeLate = (await host.getMovements()).items.length;
+    try {
+      await host.confirmCheckout({ allowanceId: oCancelPend.allowance.id, attemptId: cancelAttemptId });
+    } catch {
+      // Some implementations return 200 recording late refund, others 409/200
+    }
+    const alwStillClosed = (await apiReq(host, `/allowances/${oCancelPend.allowance.id}`)).json;
+    assertAllowanceInvariants(alwStillClosed, { baseUrl: host.baseUrl });
+    expect(alwStillClosed.status).toBe("closed");
+    const lateMoves = (await host.getMovements()).items.slice(movesBeforeLate);
+    expect(lateMoves.some((m) => /refund|return|credit|void/i.test(String(m.kind)))).toBe(true);
+  });
+
+  test("[SETT-MON-01][SETT-SUM-01][SETT-ALW-04][SETT-ALW-05] Exact prepaid exclusive-tax refund/rail reconciliation on close, ongoing postpaid billing cycle + exact final close delta tax, and month rollover resetting GET /billing/summary spend to $0", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+
+    // 1. Prepaid card-checkout confirmed with exclusive tax ($1.00 on $10.00 = exact 10% rate):
+    // Spend exact $1.00 ($0.01 KV1 + $0.01 KV2 + $0.98 metered storage = $1.00), close (default 202 metered drain),
+    // drainUsage -> verify exact finalAmount ("1.00"), exact retained tax ("0.10"), unused principal ("9.00" minus fee),
+    // and gross rail refund = refundedAmount + refundableTax ("0.90")!
+    const oPre = await openAllowance(host, {
+      method: METHOD_CARD_CHECKOUT,
+      maxAmount: "10.00",
+      windowSeconds: null,
+    });
+    const attId = extractAttemptId(oPre.allowance);
+    await host.confirmCheckout({ allowanceId: oPre.allowance.id, attemptId: attId, taxAmount: "1.00" });
+
+    const rKv1 = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("tax-kv1") },
+      body: {
+        form: FORM_KV,
+        name: "tax-kv-1",
+        spec: { key: "tk1", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: oPre.allowance.id },
+      },
+    });
+    const kv1Uid = (await waitOp(host, rKv1.json.id)).resourceUid; // $0.01
+
+    const rKv2Pre = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("tax-kv2") },
+      body: {
+        form: FORM_KV,
+        name: "tax-kv-2",
+        spec: { key: "tk2", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: oPre.allowance.id },
+      },
+    });
+    expect((await waitOp(host, rKv2Pre.json.id)).status).toBe("succeeded"); // $0.01
+
+    const tPre0 = (await host.getClock()).now;
+    await host.advanceClock(60);
+    const tPre1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: oPre.allowance.id,
+      resourceUid: kv1Uid,
+      componentId: "storage",
+      quantity: "140000000", // 140,000,000 * 0.000007 / 1000 = exact $0.98 -> total $1.00!
+      periodStart: tPre0,
+      periodEnd: tPre1,
+      measurementId: "meas-pre-098",
+    });
+
+    const movesBeforePreClose = (await host.getMovements()).items.length;
+    const rClPre = await apiReq(host, `/allowances/${oPre.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("tax-cl") },
+    });
+    // Default metered drain -> 202 closing with Retry-After until drainUsage!
+    expect(rClPre.status).toBe(202);
+    expect(rClPre.headers["retry-after"]).toMatch(/^(0|[1-9][0-9]*)$/);
+    expect(rClPre.json.status).toBe("closing");
+    await host.drainUsage(oPre.allowance.id);
+
+    const alwPreClosed = (await apiReq(host, `/allowances/${oPre.allowance.id}`)).json;
+    assertAllowanceInvariants(alwPreClosed, { baseUrl: host.baseUrl });
+    expect(alwPreClosed.status).toBe("closed");
+    expect(parseDecimal(alwPreClosed.settlement.finalAmount)).toBe(parseDecimal("1.00"));
+    // Exact 10% exclusive tax retained on $1.00 spend is $0.10 (refundable exclusive tax = $0.90)!
+    expect(parseDecimal(alwPreClosed.settlement.taxAmount)).toBe(parseDecimal("0.10"));
+    const refundedPrincipal = parseDecimal(alwPreClosed.settlement.refundedAmount);
+    expect(refundedPrincipal).toBeGreaterThan(0n);
+    expect(refundedPrincipal).toBeLessThanOrEqual(parseDecimal("9.00"));
+
+    // Gross rail refund movement MUST include refundable exclusive tax ($0.90) on top of refunded principal!
+    const preCloseMoves = (await host.getMovements()).items.slice(movesBeforePreClose);
+    const refundMove = preCloseMoves.find((m) => /refund|return/i.test(String(m.kind)));
+    expect(refundMove).toBeDefined();
+    expect(parseDecimal(refundMove.amount)).toBe(refundedPrincipal + parseDecimal("0.90"));
+
+    // 2. Ongoing periodic billing cycle on standing corporate-invoice WITHOUT closing or interrupting Resources,
+    // followed by post-cycle usage, month rollover verification, and exact final unbilled delta close tax!
+    const oPost = await openAllowance(host, {
+      method: METHOD_CORP_INVOICE,
+      maxAmount: "100.00",
+      windowSeconds: null,
+    });
+    const rKv2 = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cyc-kv") },
+      body: {
+        form: FORM_KV,
+        name: "postpaid-kv",
+        spec: { key: "ppk", value: "running" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: oPost.allowance.id },
+      },
+    });
+    const kv2Uid = (await waitOp(host, rKv2.json.id)).resourceUid; // $0.01
+
+    // Add two $0.01 notes + $0.07 metered storage -> exact $0.10 before billing cycle!
+    for (let i = 1; i <= 2; i++) {
+      const rN = await apiReq(host, "/resources", {
+        method: "POST",
+        headers: { "Idempotency-Key": freshKey(`cyc-n${i}`) },
+        body: {
+          form: FORM_NOTE,
+          name: `postpaid-note-${i}`,
+          spec: { text: `note ${i}` },
+          settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: oPost.allowance.id },
+        },
+      });
+      expect((await waitOp(host, rN.json.id)).status).toBe("succeeded");
+    }
+    const tp0 = (await host.getClock()).now;
+    await host.advanceClock(60);
+    const tp1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: oPost.allowance.id,
+      resourceUid: kv2Uid,
+      componentId: "storage",
+      quantity: "10000000", // exact $0.07 -> total $0.10!
+      periodStart: tp0,
+      periodEnd: tp1,
+      measurementId: "meas-post-007",
+    });
+
+    await host.runBillingCycle({ allowanceId: oPost.allowance.id, taxRate: "0.10" });
+    const alwPostCycle = (await apiReq(host, `/allowances/${oPost.allowance.id}`)).json;
+    assertAllowanceInvariants(alwPostCycle, { baseUrl: host.baseUrl });
+    expect(alwPostCycle.status).toBe("active");
+    expect(parseDecimal(alwPostCycle.billedAmount)).toBe(parseDecimal("0.10"));
+    expect(alwPostCycle.receiptUrl).not.toBeNull();
+
+    // Resource stays uninterrupted; incur additional $0.70 metered usage post-cycle (total $0.80, unbilled delta $0.70)
+    const rUpdAfterCycle = await apiReq(host, `/resources/${kv2Uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("cyc-upd"), "Expected-Generation": "1" },
+      body: { spec: { key: "ppk", value: "still-running" } },
+    });
+    expect((await waitOp(host, rUpdAfterCycle.json.id)).status).toBe("succeeded"); // +$0.005 -> $0.105
+
+    const sumCur = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumCur, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    const usdCur = sumCur.currencies.find((c) => c.asset === "USD");
+    expect(usdCur).toBeDefined();
+    expect(parseDecimal(usdCur.estimatedSpend)).toBeGreaterThan(0n);
+    expect(parseDecimal(usdCur.billedSpend)).toBeGreaterThan(0n);
+
+    // 3. Advance clock into next calendar month (+35 days) -> estimatedSpend & billedSpend reset to "0"!
+    await host.advanceClock(35 * 86400);
+    const sumNextMonth = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumNextMonth, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumNextMonth.periodStart).not.toBe(sumCur.periodStart);
+    const usdNext = sumNextMonth.currencies.find((c) => c.asset === "USD");
+    expect(usdNext).toBeDefined();
+    expect(parseDecimal(usdNext.estimatedSpend)).toBe(0n);
+    expect(parseDecimal(usdNext.billedSpend)).toBe(0n);
+    expect(parseDecimal(usdNext.availableBalance)).toBeGreaterThan(0n);
+
+    // 4. Add another $0.005 update + $0.69... even cleaner: $0.005 update (making unbilled $0.01) + $0.69?
+    // Even simpler: another $0.005 update -> unbilled $0.010, + $0.07 metered -> unbilled $0.08, + 2*$0.01 notes -> unbilled exact $0.10!
+    const rUpd2 = await apiReq(host, `/resources/${kv2Uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("cyc-upd2"), "Expected-Generation": "2" },
+      body: { spec: { key: "ppk", value: "closing-soon" } },
+    });
+    expect((await waitOp(host, rUpd2.json.id)).status).toBe("succeeded"); // +$0.005 -> unbilled = $0.010
+
+    const tp2 = (await host.getClock()).now;
+    await host.advanceClock(60);
+    const tp3 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: oPost.allowance.id,
+      resourceUid: kv2Uid,
+      componentId: "storage",
+      quantity: "10000000", // +$0.07 -> unbilled = $0.08
+      periodStart: tp2,
+      periodEnd: tp3,
+      measurementId: "meas-post-delta-007",
+    });
+    for (let i = 3; i <= 4; i++) {
+      const rN = await apiReq(host, "/resources", {
+        method: "POST",
+        headers: { "Idempotency-Key": freshKey(`cyc-n${i}`) },
+        body: {
+          form: FORM_NOTE,
+          name: `postpaid-note-${i}`,
+          spec: { text: `note ${i}` },
+          settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: oPost.allowance.id },
+        },
+      });
+      expect((await waitOp(host, rN.json.id)).status).toBe("succeeded"); // +$0.02 -> unbilled delta = exact $0.10, total = exact $0.20!
+    }
+
+    const receiptsBeforePostClose = (await apiReq(host, "/billing/summary")).json.latestReceipts.length;
+    const rClPost = await apiReq(host, `/allowances/${oPost.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("post-cl") },
+    });
+    expect(rClPost.status).toBe(202);
+    await host.drainUsage(oPost.allowance.id);
+
+    const alwPostClosed = (await apiReq(host, `/allowances/${oPost.allowance.id}`)).json;
+    assertAllowanceInvariants(alwPostClosed, { baseUrl: host.baseUrl });
+    expect(alwPostClosed.status).toBe("closed");
+    expect(parseDecimal(alwPostClosed.settlement.finalAmount)).toBe(parseDecimal("0.20"));
+    expect(parseDecimal(alwPostClosed.settlement.billedAmount)).toBe(parseDecimal("0.20"));
+    // Final unbilled delta ($0.10) taxed at remembered 10% rate -> $0.01 delta tax (cumulative tax $0.02)!
+    const sumAfterPostClose = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterPostClose, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumAfterPostClose.latestReceipts.length).toBeGreaterThan(receiptsBeforePostClose);
+    expect(alwPostClosed.settlement.receiptUrl).not.toBeNull();
+    const finalPostReceipt = sumAfterPostClose.latestReceipts.find(
+      (r) => r.url === alwPostClosed.settlement.receiptUrl
+    );
+    expect(finalPostReceipt).toBeDefined();
+    expect(parseDecimal(finalPostReceipt.subtotal)).toBe(parseDecimal("0.10"));
+    expect(parseDecimal(finalPostReceipt.taxAmount)).toBe(parseDecimal("0.01"));
+    expect(parseDecimal(finalPostReceipt.total)).toBe(parseDecimal("0.11"));
+    expect([parseDecimal("0.01"), parseDecimal("0.02")]).toContain(parseDecimal(alwPostClosed.settlement.taxAmount));
+  });
+
+  test("[SETT-ALW-02][SETT-ALW-03][SETT-ALW-04][SETT-DISC-01] Standing Allowance indefinite top-up past cumulative M.maxAmount (1000.00), addAmount < M.minAmount rejection (422), and card-hold authorize_capture rules", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+
+    // 0. Extreme windowSeconds overflowing RFC 3339 year 9999 -> rejected 422/400 WITHOUT debiting wallet or rail!
+    const wBeforeHugeWin = parseDecimal((await host.getWallet("principal-a")).balance);
+    const movesBeforeHugeWin = (await host.getMovements()).items.length;
+    const rHugeWin = await openAllowance(host, {
+      method: METHOD_SHARED_CREDIT,
+      maxAmount: "1.00",
+      windowSeconds: 9007199254740991,
+    });
+    expect([400, 422]).toContain(rHugeWin.res.status);
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(wBeforeHugeWin);
+    expect((await host.getMovements()).items.length).toBe(movesBeforeHugeWin);
+
+    // 1. addAmount < M.minAmount on shared-credit (minAmount: "0.10") -> 422 invalid-spec
+    const oSc = (await openAllowance(host, { method: METHOD_SHARED_CREDIT, maxAmount: "1.00", windowSeconds: null })).allowance;
+    const rTooSmall = await apiReq(host, `/allowances/${oSc.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("sc-small") },
+      body: { addAmount: "0.05" },
+    });
+    expect(rTooSmall.status).toBe(422);
+    expect(rTooSmall.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    // 2. Standing corporate-invoice tops up indefinitely across cycles:
+    // open $600 -> spend $500 (available $100) -> top up $600 -> maxAmount becomes $1200 (> M.maxAmount $1000!),
+    // allowed because availableAmount ($100) + addAmount ($600) = $700 <= $1000!
+    const oStand = (await openAllowance(host, { method: METHOD_CORP_INVOICE, maxAmount: "600.00", windowSeconds: null })).allowance;
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("st-kv") },
+      body: {
+        form: FORM_KV,
+        name: "stand-high-kv",
+        spec: { key: "shk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r1" }, allowanceId: oStand.id },
+      },
+    });
+    const kvUid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    // 71,428,571,429 * 0.000007 / 1000 = $500.00 exact (or use 71428571428 -> ~$500.00; 70,000,000,000 * 7 / 10^9 = $490 exact!)
+    const t0 = (await host.getClock()).now;
+    await host.advanceClock(60);
+    const t1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: oStand.id,
+      resourceUid: kvUid,
+      componentId: "storage",
+      quantity: "70000000000", // 70,000,000,000 * 0.000007 / 1000 = exact $490.00!
+      periodStart: t0,
+      periodEnd: t1,
+      measurementId: "meas-stand-490",
+    });
+    const alwMid = (await apiReq(host, `/allowances/${oStand.id}`)).json;
+    expect(parseDecimal(alwMid.chargedAmount)).toBe(parseDecimal("490.00"));
+    expect(parseDecimal(alwMid.availableAmount)).toBe(parseDecimal("110.00"));
+
+    // Top up +$600 -> available becomes $710 <= $1000 while cumulative maxAmount reaches $1200 > $1000!
+    const rOverCum = await apiReq(host, `/allowances/${oStand.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("st-top600") },
+      body: { addAmount: "600.00" },
+    });
+    expect(rOverCum.status).toBe(200);
+    assertAllowanceInvariants(rOverCum.json, { baseUrl: host.baseUrl });
+    expect(parseDecimal(rOverCum.json.maxAmount)).toBe(parseDecimal("1200.00"));
+    expect(parseDecimal(rOverCum.json.availableAmount)).toBe(parseDecimal("710.00"));
+
+    // Top up +$400 when available is $710 ($710 + $400 = $1110 > $1000 M.maxAmount) -> 422 invalid-spec!
+    const rOverHeadroom = await apiReq(host, `/allowances/${oStand.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("st-top400") },
+      body: { addAmount: "400.00" },
+    });
+    expect(rOverHeadroom.status).toBe(422);
+    expect(rOverHeadroom.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    // 3. card-hold authorize_capture rejects standing & top-up (422) and voids unused hold on close
+    expect((await openAllowance(host, { method: METHOD_CARD_HOLD, maxAmount: "2.00", windowSeconds: null })).res.status).toBe(422);
+    expect((await openAllowance(host, { method: METHOD_CARD_HOLD, maxAmount: "2.00", windowSeconds: 500000 })).res.status).toBe(422);
+
+    const oHold = await openAllowance(host, { method: METHOD_CARD_HOLD, maxAmount: "2.00", windowSeconds: 3600 });
+    expect(oHold.res.status).toBe(200);
+    const rHoldTop = await apiReq(host, `/allowances/${oHold.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ch-top") },
+      body: { addAmount: "1.00" },
+    });
+    expect(rHoldTop.status).toBe(422);
+
+    const rHoldClose = await apiReq(host, `/allowances/${oHold.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ch-cl") },
+    });
+    expect(rHoldClose.status).toBe(200);
+    expect(rHoldClose.json.status).toBe("closed");
+    expect(parseDecimal(rHoldClose.json.settlement.finalAmount)).toBe(0n);
+  });
+
+  test("[SETT-ALW-02][SETT-ALW-04][SETT-OFF-01][SETT-BIND-01] Finite shared-credit wallet backing & credit_only refund reuse + note-included account eligibility enforcement", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+
+    // 1. Finite shared-credit wallet: default $50 -> set to $5 -> open $4 succeeds -> competing $2 fails 402 ->
+    // close $4 (credit_only) restores $5 -> new $4 succeeds!
+    const wInit = await host.getWallet("principal-a");
+    expect(parseDecimal(wInit.balance)).toBe(parseDecimal("50.00"));
+    await host.setWallet("principal-a", "5.00");
+
+    const oA = await openAllowance(host, { method: METHOD_SHARED_CREDIT, maxAmount: "4.00", windowSeconds: null });
+    expect(oA.res.status).toBe(200);
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(parseDecimal("1.00"));
+
+    const competingKey = freshKey("wallet-comp");
+    const oB = await openAllowance(host, {
+      method: METHOD_SHARED_CREDIT,
+      maxAmount: "2.00",
+      windowSeconds: null,
+      key: competingKey,
+    });
+    expect(oB.res.status).toBe(402);
+    expect(oB.res.json.type).toBe(`${PROBLEM_PREFIX}payment-failed`);
+
+    // Close oA -> credit_only refunds $4.00 back to wallet ($5.00 total)
+    const rClA = await apiReq(host, `/allowances/${oA.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("wallet-cl-a") },
+    });
+    expect(rClA.status).toBe(200);
+    expect(parseDecimal(rClA.json.settlement.refundedAmount)).toBe(parseDecimal("4.00"));
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(parseDecimal("5.00"));
+
+    // Now reusing competingKey (not registered on 402!) succeeds cleanly!
+    const oBRetry = await openAllowance(host, {
+      method: METHOD_SHARED_CREDIT,
+      maxAmount: "4.00",
+      windowSeconds: null,
+      key: competingKey,
+    });
+    expect(oBRetry.res.status).toBe(200);
+
+    // 2. note-included account eligibility: principal-b starts with includedEntitlement: false -> 403 forbidden!
+    const oZeroB = await openAllowance(host, {
+      token: TOK_B,
+      method: METHOD_CORP_INVOICE,
+      maxAmount: "0",
+      windowSeconds: null,
+    });
+    expect(oZeroB.res.status).toBe(200);
+
+    const rIneligible = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_B,
+      headers: { "Idempotency-Key": freshKey("elig-no") },
+      body: {
+        form: FORM_NOTE,
+        name: "ineligible-note",
+        spec: { text: "blocked" },
+        settlement: { offering: { id: "note-included", revision: "r1" }, allowanceId: oZeroB.allowance.id },
+      },
+    });
+    expect(rIneligible.status).toBe(403);
+    expect(rIneligible.json.type).toBe(`${PROBLEM_PREFIX}forbidden`);
+
+    // Grant includedEntitlement to principal-b -> binding note-included now succeeds!
+    await host.setPermissions({ principal: "principal-b", includedEntitlement: true });
+    const rEligible = await apiReq(host, "/resources", {
+      method: "POST",
+      token: TOK_B,
+      headers: { "Idempotency-Key": freshKey("elig-ok") },
+      body: {
+        form: FORM_NOTE,
+        name: "eligible-note",
+        spec: { text: "allowed" },
+        settlement: { offering: { id: "note-included", revision: "r1" }, allowanceId: oZeroB.allowance.id },
+      },
+    });
+    expect((await waitOp(host, rEligible.json.id, { token: TOK_B })).status).toBe("succeeded");
+  });
+
+  test("[SETT-BIND-01][SETT-BIND-02][SETT-BIND-03] Recovery PUT while confirmed===null charges create price ($0.02, closing free-creation bypass), expectedOffering CAS before no-op 204, in-place PUT surviving Offering retirement, and /billing downgrade to pricing:'free' (allowanceId:null)", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+    const alw1 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+    const alw2 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+
+    // Create KV source on alw1 ($0.01)
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("b-kv") },
+      body: {
+        form: FORM_KV,
+        name: "cas-kv",
+        spec: { key: "cask", value: "v1" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const kvUid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    // 1. Free-creation billing bypass prevention (settlement.md §5.1):
+    // greeting-standard has create-fee "$0.02" and NO update-fee ("$0")!
+    // Failed create releases Hold ($0 charged, confirmed: null) -> recovery PUT MUST reserve & capture "$0.02"!
+    await host.setFaults("execution-fail-none", 1);
+    const rGrFail = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("b-grf") },
+      body: {
+        form: FORM_GREETING,
+        name: "unconf-greeting",
+        spec: { source: { resourceUid: kvUid }, prefix: "Fail " },
+        settlement: { offering: { id: "greeting-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const opGrFail = await waitOp(host, rGrFail.json.id);
+    expect(opGrFail.status).toBe("failed");
+    const grUid = opGrFail.resourceUid;
+    expect((await apiReq(host, `/resources/${grUid}`)).json.confirmed).toBeNull();
+    expect(parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount)).toBe(parseDecimal("0.01"));
+
+    const rGrRec = await apiReq(host, `/resources/${grUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("b-grrec"), "Expected-Generation": "1" },
+      body: { spec: { source: { resourceUid: kvUid }, prefix: "Recovered " } },
+    });
+    const opGrRec = await waitOp(host, rGrRec.json.id);
+    expect(opGrRec.status).toBe("succeeded");
+    // Charged amount MUST now be $0.01 (KV) + $0.02 (greeting create-fee captured on recovery PUT) = $0.03!
+    expect(parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount)).toBe(parseDecimal("0.03"));
+
+    // Subsequent PUT AFTER confirmed !== null uses normal update-fee ($0 on greeting-standard), NOT create-fee!
+    const rGrUpdAfterConfirm = await apiReq(host, `/resources/${grUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("b-gr-upd2"), "Expected-Generation": "2" },
+      body: { spec: { source: { resourceUid: kvUid }, prefix: "Updated " } },
+    });
+    expect((await waitOp(host, rGrUpdAfterConfirm.json.id)).status).toBe("succeeded");
+    expect(parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount)).toBe(parseDecimal("0.03"));
+
+    // 2. Bump kv-standard r1 -> r2: in-place PUT on r1 still works, expectedOffering CAS fires before no-op 204
+    const bumped = await host.bumpOffering("kv-standard");
+    expect(bumped.revision).toBe("r2");
+
+    const rPutRetired = await apiReq(host, `/resources/${kvUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("b-put-r1"), "Expected-Generation": "1" },
+      body: {
+        spec: { key: "cask", value: "v2" },
+        settlement: { expectedOffering: { id: "kv-standard", revision: "r1" } },
+      },
+    });
+    expect((await waitOp(host, rPutRetired.json.id)).status).toBe("succeeded");
+
+    const rCasBeforeNoop = await apiReq(host, `/resources/${kvUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("b-cas-noop"), "Expected-Generation": "2" },
+      body: {
+        spec: { key: "cask", value: "v2" },
+        settlement: { expectedOffering: { id: "kv-standard", revision: "r2" } },
+      },
+    });
+    expect(rCasBeforeNoop.status).toBe(409);
+    expect(rCasBeforeNoop.json.type).toBe(`${PROBLEM_PREFIX}offering-changed`);
+
+    // 3. POST /resources/{uid}/billing switch to alw2@r2 and downgrade paid note-standard to note-free (allowanceId: null)!
+    const rBillOk = await apiReq(host, `/resources/${kvUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("b-sw-ok"), "Expected-Generation": "2" },
+      body: { allowanceId: alw2.id, offering: { id: "kv-standard", revision: "r2" } },
+    });
+    expect(rBillOk.status).toBe(200);
+    expect(rBillOk.json.generation).toBe(3);
+    expect(rBillOk.json.settlement.allowanceId).toBe(alw2.id);
+
+    const rNote = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("b-nt") },
+      body: {
+        form: FORM_NOTE,
+        name: "downgrade-note",
+        spec: { text: "paid then free" },
+        settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const noteUid = (await waitOp(host, rNote.json.id)).resourceUid;
+
+    const rDowngrade = await apiReq(host, `/resources/${noteUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("b-nt-free"), "Expected-Generation": "1" },
+      body: { allowanceId: null, offering: { id: "note-free", revision: "r1" } },
+    });
+    expect(rDowngrade.status).toBe(200);
+    assertResourceInvariants(rDowngrade.json, { settlementEnabled: true });
+    expect(rDowngrade.json.generation).toBe(2);
+    expect(rDowngrade.json.settlement.allowanceId).toBeNull();
+    expect(rDowngrade.json.settlement.offering).toEqual({ id: "note-free", revision: "r1" });
+    expect(rDowngrade.json.settlement.exitDeadline).toBeNull();
+    expect(rDowngrade.json.settlement.paused).toBe(false);
+  });
+
+  test("[SETT-ALW-05][SETT-ALW-04][SETT-HOLD-01][CORE-DISC-03] True post-rail SIGKILL (open & close refund inspected BEFORE restart), default metered drain on close, same-state --settlement false refusal, and Hold release at $0", async () => {
+    // 1. crash-after-rail-effect on OPEN: inspect rail-state.json BEFORE restart showing $3.00 debit & $47.00 wallet!
+    const hostCrash = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+    const railKey = freshKey("crash-rail");
+    const railBody = {
+      method: METHOD_SHARED_CREDIT,
+      asset: "USD",
+      maxAmount: "3.00",
+      windowSeconds: null,
+    };
+
+    await hostCrash.setFaults("crash-after-rail-effect", 1);
+    try {
+      await apiReq(hostCrash, "/allowances", {
+        method: "POST",
+        headers: { "Idempotency-Key": railKey },
+        body: railBody,
+      });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await hostCrash.waitForExit()).signal).toBe("SIGKILL");
+    const railStatePath = path.join(hostCrash.stateDir, "rail-state.json");
+    expect(fs.existsSync(railStatePath)).toBe(true);
+    // True pre-restart inspection of external rail-state.json (Codex M1; wallets stored as 10^-8-scaled integer strings)
+    const preOpenRailRaw = fs.readFileSync(railStatePath, "utf8");
+    const preOpenRail = JSON.parse(preOpenRailRaw);
+    expect(typeof preOpenRail).toBe("object");
+    expect(BigInt(preOpenRail.wallets["principal-a"])).toBe(parseDecimal("47.00"));
+    const preOpenMoves = Array.isArray(preOpenRail.movements)
+      ? preOpenRail.movements
+      : Array.isArray(preOpenRail.items)
+        ? preOpenRail.items
+        : [];
+    expect(preOpenMoves.some((m) => parseDecimal(m.amount) === parseDecimal("3.00"))).toBe(true);
+
+    await hostCrash.restart();
+    const rAfterCrash = await apiReq(hostCrash, "/allowances", {
+      method: "POST",
+      headers: { "Idempotency-Key": railKey },
+      body: railBody,
+    });
+    expect(rAfterCrash.status).toBe(200);
+    assertAllowanceInvariants(rAfterCrash.json, { baseUrl: hostCrash.baseUrl });
+    expect(rAfterCrash.json.status).toBe("active");
+    const crashAlwId = rAfterCrash.json.id;
+
+    // Wallet MUST have been debited EXACTLY ONCE ($50.00 - $3.00 = $47.00), and rail movements show exactly 1 debit!
+    expect(parseDecimal((await hostCrash.getWallet("principal-a")).balance)).toBe(parseDecimal("47.00"));
+    const openMoves = (await hostCrash.getMovements()).items.filter((m) => parseDecimal(m.amount) === parseDecimal("3.00"));
+    expect(openMoves.length).toBe(1);
+
+    // 1b. crash-after-rail-effect on CLOSE REFUND: inspect parsed rail-state.json BEFORE restart -> replay /close -> ZERO double-refund!
+    const closeCrashKey = freshKey("crash-close-rail");
+    await hostCrash.setFaults("crash-after-rail-effect", 1);
+    try {
+      await apiReq(hostCrash, `/allowances/${crashAlwId}/close`, {
+        method: "POST",
+        headers: { "Idempotency-Key": closeCrashKey },
+      });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await hostCrash.waitForExit()).signal).toBe("SIGKILL");
+    const railDisk = JSON.parse(fs.readFileSync(railStatePath, "utf8"));
+    expect(BigInt(railDisk.wallets["principal-a"])).toBe(parseDecimal("50.00"));
+    const diskMoves = Array.isArray(railDisk.movements)
+      ? railDisk.movements
+      : Array.isArray(railDisk.items)
+        ? railDisk.items
+        : [];
+    const diskRefund = diskMoves.find(
+      (m) => m.kind === "refund" && String(m.key || "").includes(crashAlwId)
+    );
+    expect(diskRefund).toBeDefined();
+    expect(parseDecimal(diskRefund.amount)).toBe(parseDecimal("3.00"));
+
+    await hostCrash.restart();
+    const rCloseAfterCrash = await apiReq(hostCrash, `/allowances/${crashAlwId}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": closeCrashKey },
+    });
+    expect(rCloseAfterCrash.status).toBe(200);
+    assertAllowanceInvariants(rCloseAfterCrash.json, { baseUrl: hostCrash.baseUrl });
+    expect(rCloseAfterCrash.json.status).toBe("closed");
+    // Wallet restored to exact $50.00 (NOT $53.00!) and exactly ONE refund movement recorded!
+    expect(parseDecimal((await hostCrash.getWallet("principal-a")).balance)).toBe(parseDecimal("50.00"));
+    const refundMovesAfterCrash = (await hostCrash.getMovements()).items.filter((m) =>
+      /refund|return|credit/i.test(String(m.kind))
+    );
+    expect(refundMovesAfterCrash.length).toBe(1);
+
+    // 1c. Same-state restart with --settlement false while live bound Resource/Allowance exist MUST exit non-zero (Codex H8)!
+    const persistDir = fs.mkdtempSync(path.join(path.dirname(hostCrash.stateDir), "takoform-disablesett-"));
+    try {
+      const hSettOn = await startReferenceHost({ stateDir: persistDir, settlement: true, execDelayMs: 5 });
+      const liveAlw = (await openAllowance(hSettOn, { maxAmount: "1.00" })).allowance;
+      const rLiveRes = await apiReq(hSettOn, "/resources", {
+        method: "POST",
+        headers: { "Idempotency-Key": freshKey("dis-sett-r") },
+        body: {
+          form: FORM_KV,
+          name: "live-bound-kv",
+          spec: { key: "lbk", value: "v" },
+          settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: liveAlw.id },
+        },
+      });
+      expect((await waitOp(hSettOn, rLiveRes.json.id)).status).toBe("succeeded");
+      await hSettOn.stop({ removeState: false });
+
+      const hSettOff = new ReferenceHostHarness({ stateDir: persistDir, settlement: false, execDelayMs: 5 });
+      let startRejected = false;
+      try {
+        await hSettOff.start();
+      } catch {
+        startRejected = true;
+      } finally {
+        await hSettOff.stop({ removeState: false });
+      }
+      expect(startRejected).toBe(true);
+      expect(hSettOff.exitInfo?.code).not.toBe(0);
+    } finally {
+      fs.rmSync(persistDir, { recursive: true, force: true });
+    }
+
+    // 2. Default metered drain on close WITHOUT arming any fault (Codex H4):
+    // POST /close on an Allowance with metered bindings returns 202 closing until drainUsage OR usageDelayLimitSeconds (300s)!
+    const host = await startReferenceHost({ settlement: true, operationTimeout: 1200, execDelayMs: 5 });
+    const alwD1 = (await openAllowance(host, { maxAmount: "2.00" })).allowance;
+    const rD1Kv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("drain-kv1") },
+      body: {
+        form: FORM_KV,
+        name: "drain-kv-1",
+        spec: { key: "dk1", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r1" }, allowanceId: alwD1.id },
+      },
+    });
+    expect((await waitOp(host, rD1Kv.json.id)).status).toBe("succeeded");
+
+    // NO fault armed -> MUST STILL return 202 closing by default because kv-metered-only has metered usage!
+    const rCl1 = await apiReq(host, `/allowances/${alwD1.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("drain-cl1") },
+    });
+    expect(rCl1.status).toBe(202);
+    expect(rCl1.headers["retry-after"]).toMatch(/^(0|[1-9][0-9]*)$/);
+    expect(rCl1.json.status).toBe("closing");
+
+    await host.advanceClock(30); // still well below 300s usageDelayLimitSeconds
+    expect((await apiReq(host, `/allowances/${alwD1.id}`)).json.status).toBe("closing");
+
+    await host.drainUsage(alwD1.id);
+    const alwD1Closed = (await apiReq(host, `/allowances/${alwD1.id}`)).json;
+    assertAllowanceInvariants(alwD1Closed, { baseUrl: host.baseUrl });
+    expect(alwD1Closed.status).toBe("closed");
+
+    // Second default metered drain test: auto-finalizes after usageDelayLimitSeconds (300s) without explicit drainUsage
+    const alwD2 = (await openAllowance(host, { maxAmount: "2.00" })).allowance;
+    const rD2Kv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("drain-kv2") },
+      body: {
+        form: FORM_KV,
+        name: "drain-kv-2",
+        spec: { key: "dk2", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r1" }, allowanceId: alwD2.id },
+      },
+    });
+    expect((await waitOp(host, rD2Kv.json.id)).status).toBe("succeeded");
+
+    const rCl2 = await apiReq(host, `/allowances/${alwD2.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("drain-cl2") },
+    });
+    expect(rCl2.status).toBe(202);
+    expect(rCl2.json.status).toBe("closing");
+    await host.advanceClock(305);
+    expect((await apiReq(host, `/allowances/${alwD2.id}`)).json.status).toBe("closed");
+
+    // Explicit metering-drain-pending fault on a non-metered Allowance ALSO holds closing until drainUsage
+    const alwD3 = (await openAllowance(host, { maxAmount: "1.00" })).allowance;
+    await host.setFaults("metering-drain-pending", 1);
+    const rCl3 = await apiReq(host, `/allowances/${alwD3.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("drain-cl3") },
+    });
+    expect(rCl3.status).toBe(202);
+    expect(rCl3.json.status).toBe("closing");
+    await host.drainUsage(alwD3.id);
+    expect((await apiReq(host, `/allowances/${alwD3.id}`)).json.status).toBe("closed");
+
+    // 3. Hold release at $0 on failed (none/partial) and reconcileLimitSeconds (staying $0 after late completion)
+    const alwH = (await openAllowance(host, { maxAmount: "1.00" })).allowance;
+    await host.setFaults("execution-fail-partial", 1);
+    const rFp = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("h-fp") },
+      body: {
+        form: FORM_KV,
+        name: "hold-fp",
+        spec: { key: "hfpk", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alwH.id },
+      },
+    });
+    const opFp = await waitOp(host, rFp.json.id);
+    expect(opFp.status).toBe("failed");
+    expect(opFp.settlement?.status).toBe("released");
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwH.id}`)).json.chargedAmount)).toBe(0n);
+
+    await host.setFaults("execution-uncertain", 1);
+    const rUnc = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("h-unc") },
+      body: {
+        form: FORM_KV,
+        name: "hold-unc",
+        spec: { key: "hunck", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alwH.id },
+      },
+    });
+    const opUnc = await waitOpReconciling(host, rUnc.json.id);
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwH.id}`)).json.heldAmount)).toBe(parseDecimal("0.01"));
+
+    await host.advanceClock(601); // past reconcileLimitSeconds (600s), below operationTimeout (1200s)
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwH.id}`)).json.heldAmount)).toBe(0n);
+
+    await host.resolveTarget(opUnc.id, "complete");
+    expect((await waitOp(host, opUnc.id)).status).toBe("succeeded");
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwH.id}`)).json.chargedAmount)).toBe(0n);
+  }, 30000);
+
+  test("[SETT-LEDGER-01][SETT-LEDGER-02][SETT-EXIT-01] measurementId dedup, cross-switch attribution, earliest DELETE cutoff across retried deletes, unconditional quantity:'0' non-exhaustion, blocking-Op exitDeadline extension on windowExpiresAt & /close, late-confirming create exit grace, and paused compute resume", async () => {
+    const host = await startReferenceHost({ settlement: true, operationTimeout: 1200, execDelayMs: 5 });
+
+    // 1. measurementId required (400), dedup, conflict (409), backdated rejection, cross-switch & point-reading attribution
+    const alw1 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+    const alw2 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+
+    const tBeforeCreate0 = (await host.getClock()).now;
+    await host.advanceClock(2);
+    const tBeforeCreate1 = (await host.getClock()).now;
+    await host.advanceClock(3);
+
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("m-sw-c") },
+      body: {
+        form: FORM_KV,
+        name: "met-switch-kv",
+        spec: { key: "mswk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const uid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    await host.advanceClock(2);
+    const t0 = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const t1 = (await host.getClock()).now;
+
+    // POST /usage/drain on an "active" (non-closing) Allowance MUST fail with 409!
+    let drainActiveStatus = null;
+    try {
+      await host.drainUsage(alw1.id);
+    } catch (e) {
+      drainActiveStatus = e.status;
+    }
+    expect(drainActiveStatus).toBe(409);
+
+    // Future-ending POST /usage (periodEnd > now) MUST fail with 400 or 422!
+    const tFutureEnd = new Date(Date.parse(t1) + 3600 * 1000).toISOString();
+    let futureUsageStatus = null;
+    try {
+      await host.recordUsage({
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: t0,
+        periodEnd: tFutureEnd,
+        measurementId: "meas-future-rejected",
+      });
+    } catch (e) {
+      futureUsageStatus = e.status;
+    }
+    expect([400, 422]).toContain(futureUsageStatus);
+
+    // Missing measurementId -> 400 (Codex H2)
+    let missingMeasStatus = null;
+    try {
+      await host.recordUsage({
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: t0,
+        periodEnd: t1,
+      });
+    } catch (e) {
+      missingMeasStatus = e.status;
+    }
+    expect(missingMeasStatus).toBe(400);
+
+    // Usage backdated before Resource creation -> rejected (Codex H3)
+    let backdatedRejected = false;
+    try {
+      await host.recordUsage({
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: tBeforeCreate0,
+        periodEnd: tBeforeCreate1,
+        measurementId: "meas-before-create",
+      });
+    } catch {
+      backdatedRejected = true;
+    }
+    expect(backdatedRejected).toBe(true);
+    expect(parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount)).toBe(0n);
+
+    // measurementId: "toString" succeeds on first use (no prototype collision!) & identical replay bills ONLY ONCE ($0.007)!
+    await host.recordUsage({
+      resourceUid: uid,
+      componentId: "storage",
+      quantity: "1000000",
+      periodStart: t0,
+      periodEnd: t1,
+      measurementId: "toString",
+    });
+    await host.recordUsage({
+      resourceUid: uid,
+      componentId: "storage",
+      quantity: "1000000",
+      periodStart: t0,
+      periodEnd: t1,
+      measurementId: "toString",
+    });
+    const uDedup = await fetchAllUsage(host, alw1.id, { resourceUid: uid });
+    expect(uDedup.length).toBe(1);
+    expect(parseDecimal(uDedup[0].amount)).toBe(parseDecimal("0.007"));
+
+    // Conflicting payload with same measurementId -> 409 (Codex H2)!
+    let conflictMeasStatus = null;
+    try {
+      await host.recordUsage({
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "2000000",
+        periodStart: t0,
+        periodEnd: t1,
+        measurementId: "toString",
+      });
+    } catch (e) {
+      conflictMeasStatus = e.status;
+    }
+    expect(conflictMeasStatus).toBe(409);
+
+    // Bump kv-metered-only r1 -> r2 and switch Resource from alw1@r1 to alw2@r2
+    await host.bumpOffering("kv-metered-only");
+    await host.advanceClock(10);
+    const tPreSwitchEnd = (await host.getClock()).now;
+    await host.advanceClock(2);
+    const rSw = await apiReq(host, `/resources/${uid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("m-sw-b"), "Expected-Generation": "1" },
+      body: { allowanceId: alw2.id, offering: { id: "kv-metered-only", revision: "r2" } },
+    });
+    expect(rSw.status).toBe(200);
+    const tAtSwitch = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const tPostSwitchEnd = (await host.getClock()).now;
+
+    // Delayed pre-switch interval [t1, tPreSwitchEnd) -> attributes to alw1 under r1!
+    await host.recordUsage({
+      resourceUid: uid,
+      componentId: "storage",
+      quantity: "1000000",
+      periodStart: t1,
+      periodEnd: tPreSwitchEnd,
+      measurementId: "meas-pre-switch",
+    });
+    const uAlw1After = await fetchAllUsage(host, alw1.id, { resourceUid: uid });
+    expect(uAlw1After.length).toBe(2);
+    expect(uAlw1After[1].offering).toEqual({ id: "kv-metered-only", revision: "r1" });
+
+    // Point reading (periodStart === periodEnd) at switch timestamp -> attributes ONLY to new binding alw2@r2 (Codex H3)!
+    await host.recordUsage({
+      resourceUid: uid,
+      componentId: "storage",
+      quantity: "1000000",
+      periodStart: tAtSwitch,
+      periodEnd: tAtSwitch,
+      measurementId: "meas-point-at-switch",
+    });
+    expect((await fetchAllUsage(host, alw1.id, { resourceUid: uid })).length).toBe(2);
+    const uAlw2Point = await fetchAllUsage(host, alw2.id, { resourceUid: uid });
+    expect(uAlw2Point.length).toBe(1);
+    expect(uAlw2Point[0].offering).toEqual({ id: "kv-metered-only", revision: "r2" });
+
+    // Cross-switch interval [t1, tPostSwitchEnd) spanning the switch -> rejected OR cleanly split with ZERO double-billing!
+    const sumBeforeCross =
+      parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount) +
+      parseDecimal((await apiReq(host, `/allowances/${alw2.id}`)).json.chargedAmount);
+    let crossRejected = false;
+    try {
+      await host.recordUsage({
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: t1,
+        periodEnd: tPostSwitchEnd,
+        measurementId: "meas-cross-switch",
+      });
+    } catch {
+      crossRejected = true;
+    }
+    const sumAfterCross =
+      parseDecimal((await apiReq(host, `/allowances/${alw1.id}`)).json.chargedAmount) +
+      parseDecimal((await apiReq(host, `/allowances/${alw2.id}`)).json.chargedAmount);
+    if (crossRejected) {
+      expect(sumAfterCross).toBe(sumBeforeCross);
+    } else {
+      // Split case: total across both Allowances MUST NOT double-bill ($0.007 total, never $0.014!)
+      expect(sumAfterCross - sumBeforeCross).toBeLessThan(parseDecimal("0.014"));
+    }
+
+    // 2. Retried DELETE earliest cutoff preservation (settlement.md §6):
+    // First DELETE fails -> advance 2s -> tDel1 -> advance 15s -> tBetween -> advance 15s -> second DELETE fails ->
+    // usage during [tDel1, tBetween) MUST be rejected (earliest cutoff preserved!)
+    await host.setFaults("execution-fail-none", 1);
+    const rDelFail1 = await apiReq(host, `/resources/${uid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("cut-d1"), "Expected-Generation": "2" },
+    });
+    expect((await waitOp(host, rDelFail1.json.id)).status).toBe("failed");
+    await host.advanceClock(2);
+    const tDel1 = (await host.getClock()).now;
+
+    await host.advanceClock(15);
+    const tBetween = (await host.getClock()).now;
+    await host.advanceClock(15);
+
+    await host.setFaults("execution-fail-none", 1);
+    const rDelFail2 = await apiReq(host, `/resources/${uid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("cut-d2"), "Expected-Generation": "3" },
+    });
+    expect((await waitOp(host, rDelFail2.json.id)).status).toBe("failed");
+
+    const chargedBeforeCutoff = parseDecimal((await apiReq(host, `/allowances/${alw2.id}`)).json.chargedAmount);
+    const usageCountBeforeCutoff = (await fetchAllUsage(host, alw2.id, { resourceUid: uid })).length;
+    try {
+      await host.recordUsage({
+        allowanceId: alw2.id,
+        resourceUid: uid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: tDel1,
+        periodEnd: tBetween,
+        measurementId: "meas-between-deletes",
+      });
+    } catch {
+      // Rejection is expected and conforming
+    }
+    expect(parseDecimal((await apiReq(host, `/allowances/${alw2.id}`)).json.chargedAmount)).toBe(chargedBeforeCutoff);
+    expect((await fetchAllUsage(host, alw2.id, { resourceUid: uid })).length).toBe(usageCountBeforeCutoff);
+
+    // 3. Unconditional zero-cost metered test (quantity: "0") NEVER exhausts even at $0 headroom,
+    // while positive pre-cap charge exceeding availableAmount DOES exhaust and pause compute!
+    const alwZeroTest = (
+      await openAllowance(host, { method: METHOD_CORP_INVOICE, maxAmount: "0.02", windowSeconds: null })
+    ).allowance;
+    const rKvZ = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("z-kv") },
+      body: {
+        form: FORM_KV,
+        name: "zero-qty-kv",
+        spec: { key: "zqk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwZeroTest.id },
+      },
+    });
+    expect([200, 202]).toContain(rKvZ.status);
+    const uidZ = (await waitOp(host, rKvZ.json.id)).resourceUid;
+
+    // Also bind compute-pausable greeting-standard ($0.02) on alwZeroTest -> consumes entire $0.02 so availableAmount === "0"!
+    const rGrZ = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("z-gr") },
+      body: {
+        form: FORM_GREETING,
+        name: "pausable-greeting",
+        spec: { source: { resourceUid: uidZ }, prefix: "Hi " },
+        settlement: { offering: { id: "greeting-standard", revision: "r1" }, allowanceId: alwZeroTest.id },
+      },
+    });
+    const grZUid = (await waitOp(host, rGrZ.json.id)).resourceUid;
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwZeroTest.id}`)).json.availableAmount)).toBe(0n);
+
+    // Report quantity: "0" at availableAmount === "0" -> UNCONDITIONALLY stays "active" (NEVER exhausts)!
+    const tz0 = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const tz1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: alwZeroTest.id,
+      resourceUid: uidZ,
+      componentId: "storage",
+      quantity: "0",
+      periodStart: tz0,
+      periodEnd: tz1,
+      measurementId: "meas-zero-qty",
+    });
+    const alwAfterZero = (await apiReq(host, `/allowances/${alwZeroTest.id}`)).json;
+    assertAllowanceInvariants(alwAfterZero, { baseUrl: host.baseUrl });
+    expect(alwAfterZero.status).toBe("active");
+    expect(alwAfterZero.stoppedAt).toBeNull();
+    const zeroRecs = await fetchAllUsage(host, alwZeroTest.id, { resourceUid: uidZ });
+    expect(zeroRecs[zeroRecs.length - 1].quantity).toBe("0");
+    expect(parseDecimal(zeroRecs[zeroRecs.length - 1].amount)).toBe(0n);
+
+    // Now report POSITIVE quantity: "1000000" ($0.007 > $0 available) -> truncates to $0, transitions to "exhausted", sets exitDeadline & pauses greeting!
+    await host.advanceClock(10);
+    const tz2 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: alwZeroTest.id,
+      resourceUid: uidZ,
+      componentId: "storage",
+      quantity: "1000000",
+      periodStart: tz1,
+      periodEnd: tz2,
+      measurementId: "meas-pos-exhaust",
+    });
+    const alwExh = (await apiReq(host, `/allowances/${alwZeroTest.id}`)).json;
+    expect(alwExh.status).toBe("exhausted");
+    expect(alwExh.stoppedAt).not.toBeNull();
+    const grPaused = (await apiReq(host, `/resources/${grZUid}`)).json;
+    expect(grPaused.settlement.exitDeadline).not.toBeNull();
+    expect(grPaused.settlement.paused).toBe(true);
+
+    // Capture stopped interval before reactivating via /fund (Codex H3: stopped-interval history preserved after reactivation!)
+    await host.advanceClock(2);
+    const tStoppedStart = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const tStoppedEnd = (await host.getClock()).now;
+    await host.advanceClock(2);
+
+    // Reactivate via /fund -> paused MUST automatically resume to false and exitDeadline clear to null!
+    const rFundRes = await apiReq(host, `/allowances/${alwZeroTest.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("z-fund") },
+      body: { addAmount: "1.00" },
+    });
+    expect(rFundRes.status).toBe(200);
+    expect(rFundRes.json.status).toBe("active");
+    const grResumed = (await apiReq(host, `/resources/${grZUid}`)).json;
+    expect(grResumed.settlement.paused).toBe(false);
+    expect(grResumed.settlement.exitDeadline).toBeNull();
+
+    // Delayed usage inside the historical stopped interval [tStoppedStart, tStoppedEnd) MUST STILL be rejected after reactivation!
+    const chargedBeforeStoppedReplay = parseDecimal((await apiReq(host, `/allowances/${alwZeroTest.id}`)).json.chargedAmount);
+    let stoppedIntervalRejected = false;
+    try {
+      await host.recordUsage({
+        allowanceId: alwZeroTest.id,
+        resourceUid: uidZ,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: tStoppedStart,
+        periodEnd: tStoppedEnd,
+        measurementId: "meas-inside-prior-stopped-interval",
+      });
+    } catch {
+      stoppedIntervalRejected = true;
+    }
+    expect(stoppedIntervalRejected).toBe(true);
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwZeroTest.id}`)).json.chargedAmount)).toBe(
+      chargedBeforeStoppedReplay
+    );
+
+    // 3b. Metered overflow with active Hold exhausts Allowance AND window-only /fund does NOT reactivate at $0 (Antigravity M1/M3 + Codex M4)!
+    const alwHoldExh = (
+      await openAllowance(host, { method: METHOD_CORP_INVOICE, maxAmount: "0.02", windowSeconds: 3600 })
+    ).allowance;
+    const rHeMet = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("he-met") },
+      body: {
+        form: FORM_KV,
+        name: "hold-overflow-met",
+        spec: { key: "homk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwHoldExh.id },
+      },
+    });
+    expect([200, 202]).toContain(rHeMet.status);
+    const heMetUid = (await waitOp(host, rHeMet.json.id)).resourceUid;
+
+    // Hold $0.01 via uncertain kv-standard create (leaves heldAmount: "0.01", availableAmount: "0.01")
+    await host.setFaults("execution-uncertain", 1);
+    const rHeHold = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("he-hold") },
+      body: {
+        form: FORM_KV,
+        name: "hold-overflow-std",
+        spec: { key: "hosk", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alwHoldExh.id },
+      },
+    });
+    expect([200, 202]).toContain(rHeHold.status);
+    const opHeHold = await waitOpReconciling(host, rHeHold.json.id);
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwHoldExh.id}`)).json.heldAmount)).toBe(parseDecimal("0.01"));
+
+    // Positive metered overflow ($0.014 > $0.01 available) truncates to $0.01 -> availableAmount === "0" while heldAmount === "0.01" -> EXHAUSTED!
+    const the0 = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const the1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: alwHoldExh.id,
+      resourceUid: heMetUid,
+      componentId: "storage",
+      quantity: "2000000", // $0.014 > $0.01 remaining headroom
+      periodStart: the0,
+      periodEnd: the1,
+      measurementId: "meas-overflow-with-hold",
+    });
+    const alwExhWithHold = (await apiReq(host, `/allowances/${alwHoldExh.id}`)).json;
+    assertAllowanceInvariants(alwExhWithHold, { baseUrl: host.baseUrl });
+    expect(alwExhWithHold.status).toBe("exhausted");
+    expect(parseDecimal(alwExhWithHold.heldAmount)).toBe(parseDecimal("0.01"));
+    expect(parseDecimal(alwExhWithHold.availableAmount)).toBe(0n);
+
+    // Complete held create -> captures $0.01, still exhausted at $0 headroom
+    await host.resolveTarget(opHeHold.id, "complete");
+    await waitOp(host, opHeHold.id);
+
+    // Window-only /fund ({ extendSeconds: 600 }, addAmount omitted) MUST NOT reactivate exhausted Allowance at $0!
+    const prevExp = Date.parse((await apiReq(host, `/allowances/${alwHoldExh.id}`)).json.windowExpiresAt);
+    const rExtOnly = await apiReq(host, `/allowances/${alwHoldExh.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("he-ext") },
+      body: { extendSeconds: 600 },
+    });
+    expect(rExtOnly.status).toBe(200);
+    assertAllowanceInvariants(rExtOnly.json, { baseUrl: host.baseUrl });
+    expect(Date.parse(rExtOnly.json.windowExpiresAt)).toBeGreaterThan(prevExp);
+    expect(rExtOnly.json.status).toBe("exhausted");
+
+    // 4. Blocking Operation extending exitDeadline on timed windowExpiresAt expiry AND explicit /close!
+    const alwTimed = (
+      await openAllowance(host, { method: METHOD_CARD_HOLD, maxAmount: "1.00", windowSeconds: 120 })
+    ).allowance;
+    const rTk = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("tm-c") },
+      body: {
+        form: FORM_KV,
+        name: "timed-blocking-kv",
+        spec: { key: "tbk", value: "v1" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwTimed.id },
+      },
+    });
+    expect([200, 202]).toContain(rTk.status);
+    const tkUid = (await waitOp(host, rTk.json.id)).resourceUid;
+
+    // Start uncertain PUT before windowExpiresAt, then advance past windowExpiresAt (+200s)
+    await host.setFaults("execution-uncertain", 1);
+    const rTkPut = await apiReq(host, `/resources/${tkUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("tm-u"), "Expected-Generation": "1" },
+      body: { spec: { key: "tbk", value: "v2" } },
+    });
+    const opTkPut = await waitOpReconciling(host, rTkPut.json.id);
+
+    await host.advanceClock(200); // windowExpiresAt passed while PUT is blocking!
+    const tkWhileBlocked = (await apiReq(host, `/resources/${tkUid}`)).json;
+    expect(tkWhileBlocked.settlement.exitDeadline).not.toBeNull();
+    const initialDeadline = Date.parse(tkWhileBlocked.settlement.exitDeadline);
+
+    // Advance another 300s while still blocked, then resolve PUT -> exitDeadline MUST retain full 86400s grace (Codex H5)!
+    await host.advanceClock(300);
+    const timedNowBeforeResolveMs = Date.parse((await host.getClock()).now);
+    await host.resolveTarget(opTkPut.id, "complete");
+    await waitOp(host, opTkPut.id);
+    const tkAfterUnblock = (await apiReq(host, `/resources/${tkUid}`)).json;
+    expect(Date.parse(tkAfterUnblock.settlement.exitDeadline)).toBeGreaterThan(initialDeadline);
+    expect(Date.parse(tkAfterUnblock.settlement.exitDeadline)).toBeGreaterThanOrEqual(
+      timedNowBeforeResolveMs + 86400 * 1000
+    );
+    // ?refresh=true and /billing remain available!
+    expect((await apiReq(host, `/resources/${tkUid}?refresh=true`)).status).toBe(200);
+    const rMoveTimed = await apiReq(host, `/resources/${tkUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("tm-mv"), "Expected-Generation": "2" },
+      body: { allowanceId: alw2.id },
+    });
+    expect(rMoveTimed.status).toBe(200);
+    expect(rMoveTimed.json.settlement.exitDeadline).toBeNull();
+
+    // 4b. Explicit POST /allowances/{id}/close while a PUT on a confirmed Resource is pending/reconciling ->
+    // exitDeadline MUST extend across "closing"/"closed" while blocked so full 86400s grace remains!
+    const alwCloseBlk = (await openAllowance(host, { maxAmount: "1.00" })).allowance;
+    const rCb = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cb-c") },
+      body: {
+        form: FORM_KV,
+        name: "close-blocking-kv",
+        spec: { key: "cbk", value: "v1" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwCloseBlk.id },
+      },
+    });
+    expect([200, 202]).toContain(rCb.status);
+    const cbUid = (await waitOp(host, rCb.json.id)).resourceUid;
+
+    await host.setFaults("execution-uncertain", 1);
+    const rCbPut = await apiReq(host, `/resources/${cbUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("cb-u"), "Expected-Generation": "1" },
+      body: { spec: { key: "cbk", value: "v2" } },
+    });
+    const opCbPut = await waitOpReconciling(host, rCbPut.json.id);
+
+    const rCloseWhileBlk = await apiReq(host, `/allowances/${alwCloseBlk.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cb-cl") },
+    });
+    expect([200, 202]).toContain(rCloseWhileBlk.status);
+    const cbInitialDeadline = Date.parse((await apiReq(host, `/resources/${cbUid}`)).json.settlement.exitDeadline);
+
+    // Advance 300s while blocked in reconciling state, then resolve PUT -> full 86400s grace remains!
+    await host.advanceClock(300);
+    const cbNowBeforeResolveMs = Date.parse((await host.getClock()).now);
+    await host.resolveTarget(opCbPut.id, "complete");
+    await waitOp(host, opCbPut.id);
+    const cbAfterUnblock = (await apiReq(host, `/resources/${cbUid}`)).json;
+    expect(Date.parse(cbAfterUnblock.settlement.exitDeadline)).toBeGreaterThan(cbInitialDeadline);
+    expect(Date.parse(cbAfterUnblock.settlement.exitDeadline)).toBeGreaterThanOrEqual(
+      cbNowBeforeResolveMs + 86400 * 1000
+    );
+    expect((await apiReq(host, `/resources/${cbUid}?refresh=true`)).status).toBe(200);
+    const rMoveCb = await apiReq(host, `/resources/${cbUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cb-mv"), "Expected-Generation": "2" },
+      body: { allowanceId: alw2.id },
+    });
+    expect(rMoveCb.status).toBe(200);
+    expect(rMoveCb.json.settlement.exitDeadline).toBeNull();
+
+    // 5. Late-confirming create accepted BEFORE stoppedAt receives full exit grace (NOT zero grace!),
+    // while a failed pre-stop create sets non-null exitDeadline === stoppedAt (zero grace past stoppedAt)!
+    const alwLateC = (await openAllowance(host, { maxAmount: "0.10" })).allowance;
+    await host.setFaults("execution-uncertain", 1);
+    const rLateCreate = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("lc-c") },
+      body: {
+        form: FORM_KV,
+        name: "late-confirm-kv",
+        spec: { key: "lck", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwLateC.id },
+      },
+    });
+    expect([200, 202]).toContain(rLateCreate.status);
+    const opLateC = await waitOpReconciling(host, rLateCreate.json.id);
+
+    await host.setFaults("execution-uncertain", 1);
+    const rLateFailCreate = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("lc-f") },
+      body: {
+        form: FORM_KV,
+        name: "late-fail-kv",
+        spec: { key: "lfk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwLateC.id },
+      },
+    });
+    expect([200, 202]).toContain(rLateFailCreate.status);
+    const opLateFail = await waitOpReconciling(host, rLateFailCreate.json.id);
+
+    // Explicit /close stops Allowance while both creates are still pending!
+    await apiReq(host, `/allowances/${alwLateC.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("lc-cl") },
+    });
+    const alwLateStoppedAt = (await apiReq(host, `/allowances/${alwLateC.id}`)).json.stoppedAt;
+    expect(alwLateStoppedAt).not.toBeNull();
+    await host.advanceClock(10);
+
+    // Resolve first create as "complete" -> MUST receive full exitGraceSeconds (86400s) from firstConfirmedAt!
+    const lcNowBeforeResolveMs = Date.parse((await host.getClock()).now);
+    await host.resolveTarget(opLateC.id, "complete");
+    await waitOp(host, opLateC.id);
+    const lateConfirmedRes = (await apiReq(host, `/resources/${opLateC.resourceUid}`)).json;
+    assertResourceInvariants(lateConfirmedRes, { settlementEnabled: true });
+    expect(lateConfirmedRes.confirmed).not.toBeNull();
+    expect(lateConfirmedRes.settlement.exitDeadline).not.toBeNull();
+    expect(Date.parse(lateConfirmedRes.settlement.exitDeadline)).toBeGreaterThanOrEqual(
+      lcNowBeforeResolveMs + 86400 * 1000
+    );
+
+    // Resolve second create as "none" (failed) -> confirmed stays null & non-null exitDeadline === stoppedAt (Antigravity M2)!
+    await host.resolveTarget(opLateFail.id, "none");
+    expect((await waitOp(host, opLateFail.id)).status).toBe("failed");
+    const lateFailedRes = (await apiReq(host, `/resources/${opLateFail.resourceUid}`)).json;
+    assertResourceInvariants(lateFailedRes, { settlementEnabled: true });
+    expect(lateFailedRes.confirmed).toBeNull();
+    expect(lateFailedRes.settlement.exitDeadline).toBe(alwLateStoppedAt);
+
+    // 6. Unconfirmed Resource (failed create, confirmed === null with no pending create) receives ZERO exit grace past stoppedAt!
+    const alwUnconf = (await openAllowance(host, { maxAmount: "0.10" })).allowance;
+    const rBurn = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("uc-burn") },
+      body: {
+        form: FORM_KV,
+        name: "uc-burn-kv",
+        spec: { key: "ucbk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r2" }, allowanceId: alwUnconf.id },
+      },
+    });
+    expect([200, 202]).toContain(rBurn.status);
+    const burnUid = (await waitOp(host, rBurn.json.id)).resourceUid;
+
+    await host.setFaults("execution-fail-none", 1);
+    const rUnconfNote = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("uc-note") },
+      body: {
+        form: FORM_NOTE,
+        name: "uc-unconf-note",
+        spec: { text: "unconfirmed" },
+        settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: alwUnconf.id },
+      },
+    });
+    expect((await waitOp(host, rUnconfNote.json.id)).status).toBe("failed");
+
+    const tu0 = (await host.getClock()).now;
+    await host.advanceClock(10);
+    const tu1 = (await host.getClock()).now;
+    await host.recordUsage({
+      allowanceId: alwUnconf.id,
+      resourceUid: burnUid,
+      componentId: "storage",
+      quantity: "20000000",
+      periodStart: tu0,
+      periodEnd: tu1,
+      measurementId: "meas-unconf-burn",
+    });
+    expect((await apiReq(host, `/allowances/${alwUnconf.id}`)).json.status).toBe("exhausted");
+
+    const rDelBurn = await apiReq(host, `/resources/${burnUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("uc-delb"), "Expected-Generation": "1" },
+    });
+    expect((await waitOp(host, rDelBurn.json.id)).status).toBe("succeeded");
+
+    // Advance 10s (past stoppedAt, well below 86400s confirmed exitGraceSeconds!) -> unconfirmed note has zero exit grace,
+    // so Allowance transitions immediately out of exhausted into closing (awaiting metered drain) -> drainUsage -> closed!
+    await host.advanceClock(10);
+    let alwUnconfNow = (await apiReq(host, `/allowances/${alwUnconf.id}`)).json;
+    expect(["closing", "closed"]).toContain(alwUnconfNow.status);
+    if (alwUnconfNow.status === "closing") {
+      await host.drainUsage(alwUnconf.id);
+      alwUnconfNow = (await apiReq(host, `/allowances/${alwUnconf.id}`)).json;
+    }
+    expect(alwUnconfNow.status).toBe("closed");
+    expect(alwUnconfNow.settlement.closeReason).toBe("expired");
+  });
+});
+
+// ===========================================================================
+// 5. Mutation Self-Tests (transparent mutating proxy in front of REAL Host)
+// ===========================================================================
+
+async function startMutatingProxy(targetOrigin, mutations = {}) {
+  const targetUrl = new URL(targetOrigin);
+  let proxyOrigin = null;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBuf = Buffer.concat(chunks);
+      const rawBody = rawBuf.toString("utf8");
+      const u = new URL(req.url, proxyOrigin);
+
+      // Mutation 1: wrongly accept malformed JSON on POST /resources
+      if (
+        mutations.acceptMalformedJson &&
+        req.method === "POST" &&
+        u.pathname.endsWith("/resources") &&
+        rawBody === '{"name":'
+      ) {
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ wronglyAccepted: true }));
+        return;
+      }
+
+      const proxyHost = new URL(proxyOrigin).host;
+      const fwdHeaders = {};
+      let incomingHost = null;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i];
+        const v = req.rawHeaders[i + 1];
+        const lk = k.toLowerCase();
+        if (lk === "content-length") continue;
+        if (lk === "host") {
+          incomingHost = v;
+          continue;
+        }
+        const mappedVal = lk === "origin" && v === proxyOrigin ? targetOrigin : v;
+        if (fwdHeaders[k] !== undefined) {
+          fwdHeaders[k] = Array.isArray(fwdHeaders[k])
+            ? [...fwdHeaders[k], mappedVal]
+            : [fwdHeaders[k], mappedVal];
+        } else {
+          fwdHeaders[k] = mappedVal;
+        }
+      }
+      fwdHeaders.Host = incomingHost === proxyHost ? targetUrl.host : (incomingHost ?? targetUrl.host);
+      if (rawBuf.length > 0) fwdHeaders["Content-Length"] = String(rawBuf.length);
+
+      const upReq = http.request(
+        {
+          hostname: targetUrl.hostname,
+          port: targetUrl.port,
+          method: req.method,
+          path: req.url,
+          headers: fwdHeaders,
+          agent: false,
+        },
+        (upRes) => {
+          const upChunks = [];
+          upRes.on("data", (c) => upChunks.push(c));
+          upRes.on("end", () => {
+            let outBuf = Buffer.concat(upChunks);
+            let outStatus = upRes.statusCode ?? 500;
+            const outHeaders = { ...upRes.headers };
+            delete outHeaders["content-length"];
+            delete outHeaders["transfer-encoding"];
+
+            if (req.method === "GET" && u.pathname === "/.well-known/takoform" && outStatus === 200) {
+              const disc = JSON.parse(outBuf.toString("utf8"));
+              if (typeof disc.baseUrl === "string") {
+                disc.baseUrl = disc.baseUrl.replace(targetOrigin, proxyOrigin);
+              }
+              if (typeof disc.documentation === "string" && disc.documentation.startsWith(targetOrigin)) {
+                disc.documentation = disc.documentation.replace(targetOrigin, proxyOrigin);
+              }
+              if (
+                typeof disc.authentication?.documentation === "string" &&
+                disc.authentication.documentation.startsWith(targetOrigin)
+              ) {
+                disc.authentication.documentation = disc.authentication.documentation.replace(
+                  targetOrigin,
+                  proxyOrigin
+                );
+              }
+              if (
+                typeof disc.settlement?.termsUrl === "string" &&
+                disc.settlement.termsUrl.startsWith(targetOrigin)
+              ) {
+                disc.settlement.termsUrl = disc.settlement.termsUrl.replace(targetOrigin, proxyOrigin);
+              }
+              outBuf = Buffer.from(JSON.stringify(disc), "utf8");
+            }
+
+            if (
+              (u.pathname.endsWith("/login") || u.pathname.includes("/allowances")) &&
+              outBuf.length > 0 &&
+              String(outHeaders["content-type"] || "").includes("application/json")
+            ) {
+              try {
+                const parsed = JSON.parse(outBuf.toString("utf8"));
+                if (typeof parsed.verificationUrl === "string" && parsed.verificationUrl.startsWith(targetOrigin)) {
+                  parsed.verificationUrl = parsed.verificationUrl.replace(targetOrigin, proxyOrigin);
+                }
+                if (typeof parsed.nextAction?.url === "string" && parsed.nextAction.url.startsWith(targetOrigin)) {
+                  parsed.nextAction.url = parsed.nextAction.url.replace(targetOrigin, proxyOrigin);
+                }
+                outBuf = Buffer.from(JSON.stringify(parsed), "utf8");
+              } catch {
+                // leave untouched
+              }
+            }
+
+            // Mutation 2: rewrite safe no-op PUT 204 to 200
+            if (mutations.return200OnNoopPut && req.method === "PUT" && outStatus === 204) {
+              outStatus = 200;
+              outBuf = Buffer.from("{}", "utf8");
+              outHeaders["content-type"] = "application/json";
+            }
+
+            // Mutation 3: strip Cache-Control: no-store
+            if (mutations.omitNoStore) {
+              delete outHeaders["cache-control"];
+            }
+
+            // Mutation 4: inject forbidden delete-priced component into GET /offerings
+            if (
+              mutations.priceDeleteOnOffering &&
+              req.method === "GET" &&
+              u.pathname.endsWith("/offerings") &&
+              outStatus === 200
+            ) {
+              const page = JSON.parse(outBuf.toString("utf8"));
+              if (Array.isArray(page.items) && page.items.length > 0) {
+                page.items[0].components.push({
+                  id: "evil-delete-fee",
+                  kind: "action",
+                  action: "delete",
+                  price: "1.00",
+                });
+                outBuf = Buffer.from(JSON.stringify(page), "utf8");
+              }
+            }
+
+            outHeaders["content-length"] = String(outBuf.length);
+            res.writeHead(outStatus, outHeaders);
+            res.end(outBuf);
+          });
+        }
+      );
+
+      upReq.on("error", (err) => {
+        if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
+        if (!res.writableEnded) res.end(String(err));
+      });
+      if (rawBuf.length > 0) upReq.write(rawBuf);
+      upReq.end();
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  proxyOrigin = `http://127.0.0.1:${addr.port}`;
+  return {
+    origin: proxyOrigin,
+    mutations,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+describe("Mutation Self-Tests", () => {
+  test("[CORE-HTTP-02][CORE-RES-05][CORE-HTTP-03][SETT-OFF-01] Unmutated transparent proxy passes Core + Settlement 100%; each single protocol mutation fails its exact probe check", async () => {
+    const host = await startReferenceHost({
+      login: true,
+      privateInputs: true,
+      settlement: true,
+      execDelayMs: 0,
+    });
+    const mutations = {
+      acceptMalformedJson: false,
+      return200OnNoopPut: false,
+      omitNoStore: false,
+      priceDeleteOnOffering: false,
+    };
+    const proxy = await startMutatingProxy(host.origin, mutations);
+    try {
+      const baseOpts = {
+        origin: proxy.origin,
+        token: TOK_A,
+        secondaryToken: TOK_B,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        disposable: true,
+      };
+
+      const baseCore = await runCoreConformance(baseOpts);
+      if (!baseCore.ok) {
+        console.error("Baseline Core proxy failures:", baseCore.results.filter((r) => r.status === "fail"));
+      }
+      expect(baseCore.ok).toBe(true);
+      expect(baseCore.failed).toBe(0);
+
+      const baseSett = await runSettlementConformance(baseOpts);
+      if (!baseSett.ok) {
+        console.error("Baseline Settlement proxy failures:", baseSett.results.filter((r) => r.status === "fail"));
+      }
+      expect(baseSett.ok).toBe(true);
+      expect(baseSett.failed).toBe(0);
+
+      // Mutation 1: acceptMalformedJson -> http-framing-and-methods fails (requires disposable: true)
+      mutations.acceptMalformedJson = true;
+      const m1 = await runCoreConformance(baseOpts);
+      mutations.acceptMalformedJson = false;
+      expect(m1.ok).toBe(false);
+      expect(m1.results.find((r) => r.id === "http-framing-and-methods")?.status).toBe("fail");
+
+      // Mutation 2: return200OnNoopPut -> resource-update-noop-and-force fails
+      mutations.return200OnNoopPut = true;
+      const m2 = await runCoreConformance(baseOpts);
+      mutations.return200OnNoopPut = false;
+      expect(m2.ok).toBe(false);
+      expect(m2.results.find((r) => r.id === "resource-update-noop-and-force")?.status).toBe("fail");
+
+      // Mutation 3: omitNoStore -> auth-and-me fails (even in read-only mode!)
+      mutations.omitNoStore = true;
+      const m3 = await runCoreConformance({ ...baseOpts, disposable: false });
+      mutations.omitNoStore = false;
+      expect(m3.ok).toBe(false);
+      expect(m3.results.find((r) => r.id === "auth-and-me")?.status).toBe("fail");
+
+      // Mutation 4: priceDeleteOnOffering -> settlement-offerings fails (even in read-only mode!)
+      mutations.priceDeleteOnOffering = true;
+      const m4 = await runSettlementConformance({ ...baseOpts, disposable: false });
+      mutations.priceDeleteOnOffering = false;
+      expect(m4.ok).toBe(false);
+      expect(m4.results.find((r) => r.id === "settlement-offerings")?.status).toBe("fail");
+    } finally {
+      await proxy.close();
+    }
+  }, 120000);
+});
