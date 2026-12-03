@@ -149,9 +149,11 @@ A conforming Meter specification MUST:
 1. declare its canonical `ExactUrl`;
 2. define the exact physical or logical unit being counted (for example,
    UTF-8 byte-seconds, HTTP requests, or CPU milliseconds), how non-negative
-   integer quantities are measured, and the fixed aggregation interval and
+   integer quantities are measured, the fixed aggregation interval and
    boundary alignment used for reporting so interval splitting cannot alter
-   rounded totals.
+   rounded totals, and how sub-interval quantities are attributed across an
+   Allowance-only `/billing` switch (exact sub-interval readings or
+   time-proportional proration over the interval).
 
 A Meter defines only what is measured, never a currency or price.
 
@@ -165,7 +167,8 @@ by the [Examples](/spec/v1/examples).
 URL: `https://interfaces.publisher.example/kv-entry-reader/1.0.0`
 
 A provider maintains one UTF-8 string entry and exposes `observed.entryExists`
-(`boolean`), `observed.key` (`string`), and `observed.value` (`string`).
+(`boolean`), together with `observed.key` (`string`) and `observed.value`
+(`string`) whenever `observed.entryExists` is `true` (omitted when `false`).
 Binding grants read access only and remains readable during Settlement exit
 grace.
 
@@ -180,7 +183,8 @@ inputs.
 
 - `spec`: `{ key: string (1..128, immutable), value: string (0..4096) }`,
   unknown members and `null` rejected.
-- `observed`: `{ entryExists: boolean, key?: string, value?: string }`.
+- `observed`: `{ entryExists: true, key: string, value: string }` when the
+  entry exists, or `{ entryExists: false }` when absent.
 - `output`: `{}`.
 - Error codes: `key_conflict` (`effect: "none"`) when another live entry holds
   `key`.

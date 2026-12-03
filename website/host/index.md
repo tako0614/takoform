@@ -7,7 +7,7 @@ description: Guide for building a conforming takoform.com/v1 Host with 10 Core r
 
 A Takoform Host is an HTTP server implementing `takoform.com/v1` for Forms
 chosen by its Operator. Every Core invariant and every general Settlement route
-builds directly on standard-library HTTP, `URLSearchParams`, and `JSON.parse`.
+builds directly on standard-library HTTP, `URLSearchParams`, and UTF-8 JSON.
 Authoritative rules live in the [Core Protocol](/spec/v1/http) and the optional
 [Settlement Profile](/spec/v1/settlement).
 
@@ -65,11 +65,13 @@ Hosts supporting browser Clients may handle CORS preflight `OPTIONS` requests
 carrying `Origin` and `Access-Control-Request-Method` without authentication
 and without target lookup so preflight never discloses target existence. Return
 `204` for permitted origins, never reflect arbitrary origins with
-`Access-Control-Allow-Credentials: true`, allow `Authorization`,
-`Content-Type`, `Idempotency-Key`, `Expected-Generation`, and
-`Payment-Credential` when used, and send
-`Access-Control-Expose-Headers: Retry-After` alongside CORS headers on
-discovery, public catalogs, and error responses.
+`Access-Control-Allow-Credentials: true`, emit `Vary: Origin` on cacheable
+public responses whenever CORS is enabled, allow `Authorization`,
+`Content-Type`, `Idempotency-Key`, `Expected-Generation`, `Payment-Credential`
+when used, and any scheme-required request headers such as `DPoP`, and send
+`Access-Control-Expose-Headers: Retry-After` alongside any scheme-required
+response headers such as `DPoP-Nonce` and CORS headers on responses including
+discovery, public catalogs, `202`, and error responses.
 
 Accept `Content-Type: application/json` with an optional case-insensitive
 `charset=utf-8` parameter on Core routes carrying a body, returning HTTP `415`
@@ -77,13 +79,17 @@ for other media types and HTTP `413` for bodies exceeding
 `limits.maxRequestBytes`. Extensions that define additional HTTP routes must
 place them under `{root}/ext/...` and advertise them in `Discovery.extensions`;
 such routes may define binary or streaming media types and separate size
-limits, while transport and origin guards, `Cache-Control: no-store`, `{root}`
+limits, while transport and origin guards, Section 1.4 caching rules, `{root}`
 credential scoping, and Principal isolation still apply to every route under
 `{root}`. Reject a body on bodyless routes and a missing body on body-requiring
-routes with `400 invalid-request`. Parse UTF-8 JSON with your standard library,
-reject malformed JSON or non-object roots with `400 invalid-request`, and drive
-request validation through authorization and execution plus idempotency checks
-from that same parsed object. Path parameters follow RFC 3986 UTF-8
+routes with `400 invalid-request`. Validate UTF-8 JSON with a strict JSON token
+check instead of bare `JSON.parse` alone, because bare `JSON.parse` silently
+overwrites duplicate keys and rounds imprecise floats: reject malformed UTF-8
+JSON, non-object roots, duplicate decoded object member names at any nesting
+depth, or non-integral and out-of-range values for `Integer` fields with `400
+invalid-request`, comparing general JSON numbers by exact mathematical value,
+and drive request validation through authorization and execution plus
+idempotency checks from that same parsed object. Path parameters follow RFC 3986 UTF-8
 percent-decoding: configure standard HTTP routers and reverse proxies such as
 `ServeMux`, `axum`, `FastAPI`, or `nginx` so raw `..`, `%2F`/`%2f`, and
 invalid percent-encodings like `%ZZ` are never normalized into a valid route
@@ -270,8 +276,9 @@ monetary math in exact decimal or rational arithmetic using plain
   upward prorated interval rounding, allow `acceptedMethods: []` only on
   `"free"` Offerings while an omitted field accepts every method matching
   `asset`, prohibit `delete` action prices, allow `pricing: "free"` Offerings
-  to create without an Allowance, and set `exitGraceSeconds` to at least
-  `86400` seconds on public data-bearing Forms.
+  to create without an Allowance, and set `exitGraceSeconds` to at least `1`
+  second, with `86400` seconds or 24 hours recommended for data-bearing Forms
+  on public commercial Hosts.
 - Serve `GET {root}/billing/summary` returning per-currency `estimatedSpend`
   and `billedSpend` scoped to `[periodStart, periodEnd)`, `availableBalance`
   reflecting headroom across active Allowances on this Host,
@@ -364,32 +371,38 @@ monetary math in exact decimal or rational arithmetic using plain
   (`recordedAt < to`; fail invalid syntax or `from > to` with `400`), summing
   to `chargedAmount`. Deduplicate metered inputs via durable measurement
   identity or a monotonic cursor so each measurement contributes at most once,
-  attribute every `[periodStart, periodEnd)` interval to the Allowance and
-  Offering revision active during that interval by splitting or rejecting
-  intervals crossing a `/billing` switch, and preserve the earliest accepted
-  `DELETE` cutoff across retried deletes. Only a succeeded recovery `PUT`
-  clears that stopped cutoff, while retaining history to reject late readings
-  from the stopped interval. Truncate positive metered charges exceeding
-  `availableAmount`, absorb the excess, and move an `active` Allowance to
-  `exhausted` with `stoppedAt = now`.
+  and attribute every `[periodStart, periodEnd)` interval to the Allowance and
+  Offering revision active during that interval while rejecting usage before
+  Resource creation. On an Allowance-only `/billing` switch within one Meter
+  interval under the same Offering `(id, revision)`, compute the
+  single-interval `ceil` charge once over total billable quantity and allocate
+  proportional `floor` shares across earlier bindings with the exact residual
+  on the latest active binding; when the Offering changes or an Allowance stops
+  mid-interval, partition at the tariff-change or stop boundary and round each
+  active segment independently. Preserve the earliest accepted `DELETE` cutoff
+  across retried deletes. Only a succeeded recovery `PUT` clears that stopped
+  cutoff, while retaining history to reject late readings from the stopped
+  interval. Truncate positive metered charges exceeding `availableAmount`,
+  absorb the excess, and move an `active` Allowance to `exhausted` with
+  `stoppedAt = now`.
 - On `exhausted`, `closing`, or `closed` Allowances, expose the effective exit
   deadline directly in `Resource.settlement.exitDeadline`: at least
   `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds` for Resources confirmed
-  before `stoppedAt` or whose pre-`stoppedAt` `create` later confirms, extended
-  across `exhausted`, `closing`, and `closed` whenever an in-flight non-delete
-  Operation blocks `/billing` or `?refresh=true`, and extended whenever Host
-  unavailability or throughput limits prevent a timely authorized export from
-  finishing. Unconfirmed Resources with no pre-`stoppedAt` `create` receive no
-  exit grace. Keep `GET`, including `?refresh=true` once idle, Form data
-  export, `/billing` switches, and free `DELETE` open until `exitDeadline`.
-  Where a Form permits pausing active compute after `stoppedAt`, set
-  `paused: true` and resume a billing-imposed pause (`paused: false`) on
-  reactivation via `/fund` or switching to an active Allowance or unbound
-  `"free"` Offering via `/billing`. A Host may restrict affected actions only
-  as necessary for a binding legal obligation or evidenced ongoing abuse;
-  funding recovery clears only billing pauses, lawful export and unaffected
-  Resources stay open, and a payment dispute alone never authorizes early
-  destruction.
+  before `stoppedAt` or whose pre-`stoppedAt` `create` or recovery `PUT` later
+  confirms, extended across `exhausted`, `closing`, and `closed` whenever an
+  in-flight non-delete Operation blocks `/billing` or `?refresh=true`, and
+  extended whenever Host unavailability or throughput limits prevent a timely
+  authorized export from finishing. Unconfirmed Resources with `confirmed: null`
+  and no pending pre-`stoppedAt` `create` or recovery `PUT` receive no exit
+  grace. Keep `GET`, including `?refresh=true` once idle, Form data export,
+  `/billing` switches, and free `DELETE` open until `exitDeadline`. Where a Form
+  permits pausing active compute after `stoppedAt`, set `paused: true` and
+  resume a billing-imposed pause (`paused: false`) on reactivation via `/fund`
+  or switching to an active Allowance or unbound `"free"` Offering via
+  `/billing`. A Host may restrict affected actions only as necessary for a
+  binding legal obligation or evidenced ongoing abuse; funding recovery clears
+  only billing pauses, lawful export and unaffected Resources stay open, and a
+  payment dispute alone never authorizes early destruction.
 
 ## 6. Test against the conformance suite
 

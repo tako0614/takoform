@@ -34,13 +34,13 @@ A Meter defines no currency or price. See
 
 ## Payment Method
 
-A specification at an exact HTTPS URL or registered short token defining how
-funds are collected or returned through one payment mechanism, including
-postpaid billing. Every Payment Method declares its `billingModel` (`prepaid`,
-`postpaid`, or `authorize_capture`), `supportsStanding`, `supportsTopUp`,
-`refundPolicy`, optional `nextAction` checkout schema, and tax or receipt rules.
-Cryptographic `402` and push-based methods set `challengeRequired: true` and
-define their own proof and push-return mechanics. See
+A specification at an exact HTTPS URL defining how funds are collected or
+returned through one payment mechanism, including postpaid billing. Every
+Payment Method declares its `billingModel` (`prepaid`, `postpaid`, or
+`authorize_capture`), `supportsStanding`, `supportsTopUp`, `refundPolicy`,
+optional `nextAction` checkout schema, and tax or receipt rules. Cryptographic
+`402` and push-based methods set `challengeRequired: true` and define their own
+proof and push-return mechanics. See
 [Authoring Payment Methods](/spec/v1/settlement#8-authoring-payment-methods).
 
 ## Host
@@ -180,9 +180,10 @@ after permanently ceasing and fencing execution. On Settlement Hosts, any
 A plain ASCII token header matching `^[A-Za-z0-9._:-]{16,128}$` (no quotes)
 required on every state-changing route except `/login*`. Keys are scoped to
 `(Host, Principal)` across all routes. Repeating an identical request replays
-the original outcome; reusing a key with a different payload, unverifiable
-private inputs, or while still in flight returns `409 idempotency-conflict`.
-See [Idempotency](/spec/v1/http#7-idempotency).
+the current outcome; concurrent in-flight copies either serialize or return
+`409 idempotency-conflict`, and reusing a key with a different payload or
+unverifiable private inputs returns `409 idempotency-conflict`. See
+[Idempotency](/spec/v1/http#7-idempotency).
 
 ## replay window
 
@@ -219,10 +220,13 @@ only when `pricing` is `"free"`; `delete` is never priced. See
 ## DecimalAmount
 
 A non-negative base-10 decimal string matching
-`^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$` such as `"0"`, `"10.00"`, or
+`^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$` with up to 55 integer digits, up to 8
+fractional digits, and at most 64 characters, such as `"0"`, `"10.00"`, or
 `"0.000007"`, paired with an `AssetCode` defined as an ISO 4217 3-letter
-currency code or exact HTTPS URL. Hosts perform all monetary math in exact
-decimal or rational arithmetic, never binary floating-point. See
+currency code or exact HTTPS URL. Individual Allowance spending ceilings stay
+at or below 18 integer digits so cumulative totals and billing summaries never
+overflow. Hosts perform all monetary math in exact decimal or rational
+arithmetic, never binary floating-point. See
 [Settlement Profile Section 2](/spec/v1/settlement#2-money-tax-and-rounding).
 
 ## Billing Summary
@@ -276,9 +280,9 @@ Ledger amounts sum to `Allowance.chargedAmount`. See
 ## Exit
 
 The Settlement rules protecting live Resources bound to an `exhausted`,
-`closing`, or `closed` Allowance. Confirmed Resources and pending `create`s
-accepted before `stoppedAt` that later confirm expose their effective deadline
-directly in `Resource.settlement.exitDeadline`: at least
+`closing`, or `closed` Allowance. Confirmed Resources and pending `create`s or
+recovery `PUT`s accepted before `stoppedAt` that later confirm expose their
+effective deadline directly in `Resource.settlement.exitDeadline`: at least
 `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
 `exhausted`, `closing`, and `closed` whenever an in-flight non-delete Operation
 blocks `/billing` or `?refresh=true` or when Host unavailability or throughput

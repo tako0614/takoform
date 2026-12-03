@@ -222,21 +222,22 @@ See [Resources](/spec/v1/http#5-resources),
 ## 4. Leave a Host
 
 On a Settlement Host, an Allowance transitions to `exhausted` and sets
-`stoppedAt` when metered charges hit `availableAmount`, or enters `closing`
-automatically when a finite `windowExpiresAt` passes. Standing Allowances have
-`windowExpiresAt: null` and run continuously until closed by the Client,
-exhaustion past exit deadlines, or Host termination.
+`stoppedAt` when positive metered charges exceed `availableAmount` (exact fill
+with zero overflow does not exhaust), or enters `closing` automatically when a
+finite `windowExpiresAt` passes. Standing Allowances have `windowExpiresAt: null`
+and run continuously until closed by the Client, exhaustion past exit
+deadlines, or Host termination.
 
 When an Allowance is `exhausted`, `closing`, or `closed`, every confirmed
-Resource, including a `create` accepted before `stoppedAt` that later confirms,
-exposes its effective protection deadline directly in
+Resource, including a `create` or recovery `PUT` accepted before `stoppedAt`
+that later confirms, exposes its effective protection deadline directly in
 `Resource.settlement.exitDeadline`: at least
 `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
 `exhausted`, `closing`, and `closed` Allowances while an in-flight non-delete
 Operation blocks `/billing` or `?refresh=true`. Financial close at
 `windowExpiresAt` never shortens `exitDeadline`. Unconfirmed Resources with
-`confirmed: null` and no pending pre-stop `create` receive no exit grace past
-`stoppedAt`.
+`confirmed: null` and no pending pre-stop `create` or recovery `PUT` receive no
+exit grace past `stoppedAt`.
 
 Until `exitDeadline` passes, `GET {root}/resources/{uid}` including
 `?refresh=true` once idle, Form data or checkpoint export, billing switches

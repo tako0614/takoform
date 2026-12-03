@@ -5,31 +5,31 @@
     {
       "path": "spec/v1/README.md",
       "status": "draft",
-      "sha256": "sha256:2d683213f1bd6f2f5fa662fe2e44ed54caadf37057f08dc74c96f32f69dcd38d",
+      "sha256": "sha256:d7488f29f18f95181c672475111ab73876a3d95f6d51e3b193c8da796d3eee34",
       "history": []
     },
     {
       "path": "spec/v1/http.md",
       "status": "draft",
-      "sha256": "sha256:14e054af8b113f0ead1b46d94a3146e4fc93cb5f206dfcbbd0b993278aa379b5",
+      "sha256": "sha256:814b5222223ba465ad438f131d1cfa1b1f8d1cb2782c6d91407b02449e0e850b",
       "history": []
     },
     {
       "path": "spec/v1/settlement.md",
       "status": "draft",
-      "sha256": "sha256:6d650d40f38601a813b124e6f06d1de983db42b3301e1c9260ffd572e6516b60",
+      "sha256": "sha256:9aeea3c74100a71690c3614a845054559ebc1e9f76ce726cfd9b63bb4cac174a",
       "history": []
     },
     {
       "path": "spec/v1/authoring.md",
       "status": "draft",
-      "sha256": "sha256:2e4466c8e1ff010ffcbb3ddf461dee780d0c190a5b891ddfd7bac798c5b56c8e",
+      "sha256": "sha256:f743ccecc754fd792eab6bcccdd51824bb6c4b07a9f09be708079b5eb80d6f6f",
       "history": []
     },
     {
       "path": "spec/v1/considerations.md",
       "status": "draft",
-      "sha256": "sha256:ded5eb44a1ba5a272c6f1c72872f7496c95090508c9dc211956c978773bbef11",
+      "sha256": "sha256:7749b57a76e0bdebbb7bfe032d066ac2a1e9da42ec0c96f8076e4a56a9997ff9",
       "history": []
     }
   ]

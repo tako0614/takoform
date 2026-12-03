@@ -31,8 +31,8 @@ Never send authentication headers, `privateInputs`, or payment credentials to
 any origin other than `baseUrl`'s origin or to any path outside `{root}`, and
 never automatically follow `3xx` redirects on discovery or API requests. Before
 sending Host credentials to an extension route advertised in
-`Discovery.extensions`, verify that its path starts with `{root}/ext/` and
-contains no `.` or `..` segments.
+`Discovery.extensions`, verify that its URI starts with `{root}/ext/` and
+contains no `.` or `..` segments, including percent-encoded `%2e` or `%2E`.
 
 Browser single-page applications calling a Host directly should send
 `fetch(url, { redirect: "error", credentials: "omit" })`, rely on the Host's
@@ -49,7 +49,8 @@ redirect URIs, console API keys, or per-session permission matrices via
 
 1. Send `POST {root}/login` with optional `{ clientName }` or an empty body;
    this route ignores `Authorization` so expired or revoked tokens never block
-   re-login.
+   re-login. Local or Host-verified setups may return immediate `200`
+   `LoginApproved` with a `Bearer` token and no polling needed.
 2. On `202` (`LoginPending`), validate `verificationUrl` before opening or
    displaying it: it must belong to `baseUrl`'s exact origin using `https` (or
    loopback `http` only when `baseUrl` uses loopback `http`), with no userinfo,
@@ -60,7 +61,9 @@ redirect URIs, console API keys, or per-session permission matrices via
    and never in a URI, honoring `Retry-After` on `202` and `429` responses
    (falling back to `pollIntervalSeconds`), until `200` returns `denied`,
    `expired`, or one-time `LoginApproved` carrying `credential.token` for
-   `Bearer`.
+   `Bearer`. A `404 not-found` response means the attempt is unknown, unusable,
+   or already collected, so discard `pollSecret` and restart `POST {root}/login`
+   if needed.
 4. List active device sessions with `GET {root}/login/sessions` (inspecting
    `lastUsedAt` and `current`) and revoke a lost device or log out with
    `DELETE {root}/login/sessions/{id}`. Every session authenticates a durable,
@@ -223,10 +226,11 @@ first and filterable by `resourceUid`, `status`, and `clientReference`, to see
 recent or failed work from any device, and inspect `Resource.lastError` for
 failure details that outlive Operation retention.
 
-- Sending `PUT` on an `idle` Resource with an unchanged normalized `spec`, no
-  `privateInputs`, and `force` not set to `true` returns `204 No Content` with
-  no new generation, no Operation, and `$0` charge. Send `force: true` when you
-  want explicit drift repair.
+- Sending `PUT` on a confirmed `idle` Resource whose Form supports
+  `update: true`, with an unchanged normalized `spec`, no `privateInputs`,
+  `force` not set to `true`, and no extension or profile change requested,
+  returns `204 No Content` with no new generation, no Operation, and `$0`
+  charge. Send `force: true` when you want explicit drift repair.
 - On `PUT`, omitting `privateInputs` preserves confirmed secrets, while sending
   `privateInputs` or `{}` stages a full replacement that commits only on
   success. If an Operation fails with `error.code` equal to

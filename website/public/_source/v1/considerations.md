@@ -135,7 +135,7 @@ well-known URI suffix [RFC8615] and the `Expected-Generation` HTTP field
 
 | Field name | Status | Reference | Comments |
 | --- | --- | --- | --- |
-| `Idempotency-Key` | `provisional` | [Core Protocol, Section 7](http.md#7-idempotency) | Plain ASCII token matching `^[A-Za-z0-9._:-]{16,128}$` |
+| `Idempotency-Key` | `provisional` | [Core Protocol, Section 7](http.md#7-idempotency) | Plain unquoted ASCII token matching `^[A-Za-z0-9._:-]{16,128}$` (intentionally unquoted rather than an RFC 9651 Structured Field String for standard HTTP client ergonomics; Clients MUST send raw tokens without quotes) |
 | `Expected-Generation` | `provisional` | [Core Protocol, Section 5.4](http.md#54-update) | Plain positive base-10 integer (`1` to `999999999999999`) |
 
 ### 3.3 Core problem types
@@ -232,3 +232,14 @@ This section is informative.
   unlocking, absent-target `DELETE` convergence, Form delisting preservation,
   case-sensitive code-point `Identifier` ordering, and Client `Discovery.api`
   verification.
+- 2026-12-03 (pre-freeze pass): Closed remaining wire-interop and freeze edges:
+  per-action unresolved reference tracking, atomic `stoppedAt` on every stop
+  and post-close ledger immutability, exit grace for recovery `PUT` first
+  confirmations, single-interval `ceil` allocation across Allowance-only
+  switches, exact-overflow exhaustion boundary and Hold-release reactivation,
+  24-digit `DecimalAmount` headroom, complete open/fund/close replay and
+  retention rules, unconditional Offering validation for `"free"` bindings,
+  duplicate JSON key rejection, Core Host inclusion of Authoring Section 2.6
+  SSRF rules, non-JSON extension idempotency equivalence, `ExactUrl`-only
+  Payment Methods, uniform safe browser URL validation, per-kind `UsageRecord`
+  and `OperationSettlement` types, and strict CI freeze-history verification.

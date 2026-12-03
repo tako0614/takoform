@@ -33,7 +33,8 @@ export const PROTOCOL_VERSION = "takoform.com/v1";
 export const PROBLEM_PREFIX = "https://takoform.com/v1/problems/";
 
 const DECIMAL_SCALE = 100_000_000n; // 10^8 exact scale for DecimalAmount (<= 8 fractional digits)
-const DECIMAL_RE = /^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$/;
+const DECIMAL_RE = /^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$/;
+const MAX_ALLOWANCE_CEILING_SCALED = 999_999_999_999_999_999_9999_9999n; // 999999999999999999.99999999 (18 int digits)
 const ISO4217_RE = /^[A-Z]{3}$/;
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -237,11 +238,12 @@ export function isBaseUrl(v, { allowLocalHttp = false, expectedOrigin = null } =
   return true;
 }
 
-export function isSafeHttpUrl(v, { allowLocalHttp = false } = {}) {
+export function isSafeHttpUrl(v, { allowLocalHttp = false, allowFragment = true } = {}) {
   if (typeof v !== "string" || v.length === 0 || Buffer.byteLength(v, "utf8") > 2048) return false;
   if (CONTROL_CHAR_RE.test(v)) return false;
   const parts = extractRawAuthorityAndPath(v);
   if (!parts) return false;
+  if (!allowFragment && parts.fragment !== "") return false;
   if (!parts.authority || parts.authority.includes("@")) return false;
   if (parts.path.length > 0 && hasDotPathSegment(parts.path)) return false;
   let u;
@@ -282,21 +284,21 @@ export function isVerificationUrl(v, { baseUrl } = {}) {
 }
 
 /**
- * Hosted payment redirect URL validator (settlement.md §4.2).
- * Validates safe browser URL syntax while allowing external HTTPS checkout origins.
+ * Hosted payment redirect URL validator (settlement.md §3.1, §4.2).
+ * Validates safe browser URL syntax (no fragment) while allowing external HTTPS checkout origins.
  */
 export function isRedirectUrl(v, { baseUrl } = {}) {
   const baseIsHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp });
+  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp, allowFragment: false });
 }
 
 /**
- * Receipt/invoice URL validator (settlement.md §3.3).
- * Validates safe browser URL syntax while allowing external HTTPS receipt origins.
+ * Receipt/invoice URL validator (settlement.md §3.1, §3.3).
+ * Validates safe browser URL syntax (no fragment) while allowing external HTTPS receipt origins.
  */
 export function isReceiptUrl(v, { baseUrl } = {}) {
   const baseIsHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp });
+  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp, allowFragment: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -579,7 +581,10 @@ export function assertOperationInvariants(op) {
   assert(isIdentifier(op.id), `Operation.id invalid: ${JSON.stringify(op.id)}`);
   assert(isIdentifier(op.resourceUid), `Operation.resourceUid invalid: ${JSON.stringify(op.resourceUid)}`);
   assert(["create", "update", "delete"].includes(op.action), `Operation.action invalid: ${JSON.stringify(op.action)}`);
-  assert(isInteger(op.generation) && op.generation >= 1, `Operation.generation invalid: ${JSON.stringify(op.generation)}`);
+  assert(
+    isInteger(op.generation) && op.generation >= 1 && op.generation <= 999999999999999,
+    `Operation.generation invalid: ${JSON.stringify(op.generation)}`
+  );
   assert(["pending", "succeeded", "failed"].includes(op.status), `Operation.status invalid: ${JSON.stringify(op.status)}`);
   assert(typeof op.reconciling === "boolean", "Operation.reconciling must be boolean");
   assert(["none", "partial", "unknown", "complete"].includes(op.effect), `Operation.effect invalid: ${JSON.stringify(op.effect)}`);
@@ -638,14 +643,17 @@ export function assertSettlementDiscoveryInvariants(s, { baseUrl } = {}) {
   assert(typeof s.publicOfferings === "boolean", "settlement.publicOfferings must be boolean");
   assert(s.taxMode === "exclusive" || s.taxMode === "inclusive", `settlement.taxMode invalid: ${JSON.stringify(s.taxMode)}`);
   const allowLocalHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  assert(isSafeHttpUrl(s.termsUrl, { allowLocalHttp }), `settlement.termsUrl invalid: ${JSON.stringify(s.termsUrl)}`);
+  assert(
+    isSafeHttpUrl(s.termsUrl, { allowLocalHttp, allowFragment: false }),
+    `settlement.termsUrl invalid: ${JSON.stringify(s.termsUrl)}`
+  );
   assert(isInteger(s.reconcileLimitSeconds) && s.reconcileLimitSeconds >= 1, "reconcileLimitSeconds >= 1");
   assert(isInteger(s.usageDelayLimitSeconds) && s.usageDelayLimitSeconds >= 1, "usageDelayLimitSeconds >= 1");
   assert(Array.isArray(s.paymentMethods), "settlement.paymentMethods must be an array");
   const seenMethodAssets = new Set();
   for (const m of s.paymentMethods) {
     assert(isPlainObject(m), "PaymentMethodSupport must be an object");
-    assert(typeof m.method === "string" && m.method.length > 0, "PaymentMethodSupport.method invalid");
+    assert(isExactUrl(m.method), `PaymentMethodSupport.method invalid ExactUrl: ${JSON.stringify(m.method)}`);
     if (m.label !== undefined) assert(typeof m.label === "string", "PaymentMethodSupport.label must be string");
     assert(isAssetCode(m.asset), `PaymentMethodSupport.asset invalid: ${JSON.stringify(m.asset)}`);
     const pairKey = `${m.method}\u0000${m.asset}`;
@@ -660,6 +668,10 @@ export function assertSettlementDiscoveryInvariants(s, { baseUrl } = {}) {
     );
     assert(isDecimalAmount(m.minAmount), `PaymentMethodSupport.minAmount invalid: ${JSON.stringify(m.minAmount)}`);
     assert(isDecimalAmount(m.maxAmount), `PaymentMethodSupport.maxAmount invalid: ${JSON.stringify(m.maxAmount)}`);
+    assert(
+      parseDecimal(m.maxAmount) <= MAX_ALLOWANCE_CEILING_SCALED,
+      `PaymentMethodSupport.maxAmount exceeds 18 integer digits: ${JSON.stringify(m.maxAmount)}`
+    );
     assert(parseDecimal(m.minAmount) <= parseDecimal(m.maxAmount), "PaymentMethodSupport minAmount > maxAmount");
     assert(typeof m.supportsStanding === "boolean", "PaymentMethodSupport.supportsStanding must be boolean");
     assert(
@@ -733,8 +745,8 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null,
   assert(isInteger(o.exitGraceSeconds) && o.exitGraceSeconds >= 1, "Offering.exitGraceSeconds >= 1");
   if (o.acceptedMethods !== undefined) {
     assert(
-      Array.isArray(o.acceptedMethods) && o.acceptedMethods.every((m) => typeof m === "string" && m.length > 0),
-      "Offering.acceptedMethods must be string[]"
+      Array.isArray(o.acceptedMethods) && o.acceptedMethods.every((m) => isExactUrl(m)),
+      "Offering.acceptedMethods must be ExactUrl[]"
     );
     if (o.acceptedMethods.length === 0) {
       assert(
@@ -755,7 +767,10 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null,
     }
   }
   const allowLocalHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  assert(isSafeHttpUrl(o.termsUrl, { allowLocalHttp }), `Offering.termsUrl invalid: ${JSON.stringify(o.termsUrl)}`);
+  assert(
+    isSafeHttpUrl(o.termsUrl, { allowLocalHttp, allowFragment: false }),
+    `Offering.termsUrl invalid: ${JSON.stringify(o.termsUrl)}`
+  );
 }
 
 export function assertOfferingsSemanticallyEqual(expected, actual) {
@@ -899,7 +914,7 @@ export function assertAllowanceInvariants(a, { baseUrl } = {}) {
   assert(!("space" in a), "Allowance must not include legacy space member");
   assert(isIdentifier(a.id), `Allowance.id invalid: ${JSON.stringify(a.id)}`);
   assert(isAssetCode(a.asset), `Allowance.asset invalid: ${JSON.stringify(a.asset)}`);
-  assert(typeof a.method === "string" && a.method.length > 0, "Allowance.method invalid");
+  assert(isExactUrl(a.method), `Allowance.method invalid ExactUrl: ${JSON.stringify(a.method)}`);
   assert(
     ["prepaid", "postpaid", "authorize_capture"].includes(a.billingModel),
     `Allowance.billingModel invalid: ${JSON.stringify(a.billingModel)}`
@@ -924,6 +939,10 @@ export function assertAllowanceInvariants(a, { baseUrl } = {}) {
   const availV = parseDecimal(a.availableAmount);
   const billedV = parseDecimal(a.billedAmount);
   assert(
+    maxV <= MAX_ALLOWANCE_CEILING_SCALED,
+    `Allowance.maxAmount exceeds 18 integer digits: ${JSON.stringify(a.maxAmount)}`
+  );
+  assert(
     chargedV + heldV <= maxV,
     `Allowance accounting violation: charged(${a.chargedAmount}) + held(${a.heldAmount}) > max(${a.maxAmount})`
   );
@@ -941,7 +960,12 @@ export function assertAllowanceInvariants(a, { baseUrl } = {}) {
   assert(a.windowStartedAt === null || isTimestamp(a.windowStartedAt), "Allowance.windowStartedAt invalid");
   assert(a.windowExpiresAt === null || isTimestamp(a.windowExpiresAt), "Allowance.windowExpiresAt invalid");
   if (a.windowSeconds === null) {
+    assert(a.windowStartedAt === null, "Standing Allowance (windowSeconds: null) must have windowStartedAt: null");
     assert(a.windowExpiresAt === null, "Standing Allowance (windowSeconds: null) must have windowExpiresAt: null");
+  }
+  if (a.status === "pending") {
+    assert(a.windowStartedAt === null, "Pending Allowance must have windowStartedAt: null");
+    assert(a.windowExpiresAt === null, "Pending Allowance must have windowExpiresAt: null");
   }
   assert(a.stoppedAt === null || isTimestamp(a.stoppedAt), "Allowance.stoppedAt invalid");
   if (a.nextAction !== null) {
@@ -953,6 +977,7 @@ export function assertAllowanceInvariants(a, { baseUrl } = {}) {
   );
   assert(a.failureMessage === null || typeof a.failureMessage === "string", "Allowance.failureMessage invalid");
   if (a.status === "closed") {
+    assert(heldV === 0n, `Closed Allowance must have heldAmount === 0 (got ${a.heldAmount})`);
     assert(isPlainObject(a.settlement), "Closed Allowance must have non-null settlement");
     const st = a.settlement;
     assert(isTimestamp(st.settledAt), "AllowanceSettlement.settledAt invalid");
@@ -967,6 +992,10 @@ export function assertAllowanceInvariants(a, { baseUrl } = {}) {
     assert(
       parseDecimal(st.finalAmount) === chargedV,
       `AllowanceSettlement.finalAmount (${st.finalAmount}) must equal chargedAmount (${a.chargedAmount})`
+    );
+    assert(
+      parseDecimal(st.billedAmount) <= parseDecimal(st.finalAmount),
+      `AllowanceSettlement.billedAmount (${st.billedAmount}) must not exceed finalAmount (${st.finalAmount})`
     );
     assert(
       st.receiptUrl === null || isReceiptUrl(st.receiptUrl, { baseUrl }),
@@ -991,10 +1020,11 @@ export function assertUsageRecordInvariants(u) {
   assert(u.kind === "action" || u.kind === "metered", `UsageRecord.kind invalid: ${JSON.stringify(u.kind)}`);
   assert(isIdentifier(u.componentId), "UsageRecord.componentId invalid");
   if (u.kind === "action") {
-    assert(isIdentifier(u.operationId), "action UsageRecord must have operationId");
+    assert(isIdentifier(u.operationId), "action UsageRecord must have non-null Identifier operationId");
     assert(u.meter === null, "action UsageRecord must have meter: null");
     assert(u.quantity === null, "action UsageRecord must have quantity: null");
-    assert(u.periodStart === null && u.periodEnd === null, "action UsageRecord must have null periods");
+    assert(u.periodStart === null, "action UsageRecord must have periodStart: null");
+    assert(u.periodEnd === null, "action UsageRecord must have periodEnd: null");
   } else {
     assert(u.operationId === null, "metered UsageRecord must have operationId: null");
     assert(isExactUrl(u.meter), `metered UsageRecord.meter invalid: ${JSON.stringify(u.meter)}`);
@@ -1002,7 +1032,8 @@ export function assertUsageRecordInvariants(u) {
       typeof u.quantity === "string" && USAGE_QTY_RE.test(u.quantity),
       `metered UsageRecord.quantity invalid: ${JSON.stringify(u.quantity)}`
     );
-    assert(isTimestamp(u.periodStart) && isTimestamp(u.periodEnd), "metered UsageRecord periods invalid");
+    assert(isTimestamp(u.periodStart), `metered UsageRecord.periodStart invalid: ${JSON.stringify(u.periodStart)}`);
+    assert(isTimestamp(u.periodEnd), `metered UsageRecord.periodEnd invalid: ${JSON.stringify(u.periodEnd)}`);
     assert(Date.parse(u.periodStart) <= Date.parse(u.periodEnd), "metered UsageRecord periodStart > periodEnd");
   }
   assert(isAssetCode(u.asset), "UsageRecord.asset invalid");
@@ -1822,6 +1853,9 @@ export async function runCoreConformance(options = {}) {
       const rBadForm = await client.req("/forms?form=not-an-exact-url", { noAuth: discovery.publicForms });
       assertProblem(rBadForm, 400, `${PROBLEM_PREFIX}invalid-request`);
 
+      const rBadInterface = await client.req("/forms?interface=not-an-exact-url", { noAuth: discovery.publicForms });
+      assertProblem(rBadInterface, 400, `${PROBLEM_PREFIX}invalid-request`);
+
       const rBadLimit = await client.req("/forms?limit=0", { noAuth: discovery.publicForms });
       assertProblem(rBadLimit, 400, `${PROBLEM_PREFIX}invalid-request`);
       const rOverLimit = await client.req(`/forms?limit=${discovery.limits.maxPageSize + 1}`, {
@@ -1852,6 +1886,29 @@ export async function runCoreConformance(options = {}) {
           rFilt.status === 200 && rFilt.json.items.length === 1 && rFilt.json.items[0].form === forms[0].form,
           "GET /forms?form filter failed"
         );
+      }
+
+      const formWithIface = forms.find((f) => f.interfaces.length > 0);
+      if (formWithIface) {
+        const iface = formWithIface.interfaces[0];
+        const ifaceForms = await listAllPages(client, `/forms?interface=${encodeURIComponent(iface)}`, {
+          token: discovery.publicForms ? null : token,
+          maxPages,
+          maxPollDelayMs,
+        });
+        for (let i = 0; i < ifaceForms.length; i++) {
+          assertFormSupportInvariants(ifaceForms[i], { discoveryPrivateInputs: discovery.privateInputs });
+          assert(
+            ifaceForms[i].interfaces.includes(iface),
+            `GET /forms?interface=${iface} returned Form ${ifaceForms[i].form} without that interface`
+          );
+          if (i > 0) {
+            assert(
+              compareCodePoint(ifaceForms[i - 1].form, ifaceForms[i].form) < 0,
+              `GET /forms?interface=${iface} must be strictly ordered by form ascending in code-point order`
+            );
+          }
+        }
       }
       return `forms=${forms.length}`;
     });
@@ -3148,6 +3205,16 @@ export async function runSettlementConformance(options = {}) {
         }
       }
       assertProblem(
+        await client.req("/offerings?form=not-an-exact-url", { noAuth: discovery.settlement.publicOfferings }),
+        400,
+        `${PROBLEM_PREFIX}invalid-request`
+      );
+      assertProblem(
+        await client.req("/offerings?interface=not-an-exact-url", { noAuth: discovery.settlement.publicOfferings }),
+        400,
+        `${PROBLEM_PREFIX}invalid-request`
+      );
+      assertProblem(
         await client.req("/offerings?pricing=bogus", { noAuth: discovery.settlement.publicOfferings }),
         400,
         `${PROBLEM_PREFIX}invalid-request`
@@ -3164,6 +3231,66 @@ export async function runSettlementConformance(options = {}) {
           { noAuth: discovery.settlement.publicOfferings }
         );
         assert(rFilt.status === 200 && rFilt.json.items.some((x) => x.id === sample.id), "GET /offerings filters failed");
+
+        if (discovery.publicForms || !requiresAuth || token) {
+          const catalogForms = await listAllPages(client, "/forms", {
+            token: discovery.publicForms ? null : token,
+            maxPages,
+            maxPollDelayMs,
+          });
+          const formWithIface = catalogForms.find(
+            (f) => f.interfaces.length > 0 && offerings.some((o) => o.form === f.form)
+          );
+          if (formWithIface) {
+            const iface = formWithIface.interfaces[0];
+            const ifaceOfferings = await listAllPages(client, `/offerings?interface=${encodeURIComponent(iface)}`, {
+              token: discovery.settlement.publicOfferings ? null : token,
+              maxPages,
+              maxPollDelayMs,
+            });
+            const formIfaceCache = new Map(catalogForms.map((f) => [f.form, f.interfaces]));
+            for (let i = 0; i < ifaceOfferings.length; i++) {
+              const o = ifaceOfferings[i];
+              assertOfferingInvariants(o, {
+                baseUrl: discovery.baseUrl,
+                settlementTaxMode: discovery.settlement.taxMode,
+                paymentMethods: discovery.settlement.paymentMethods,
+              });
+              if (i > 0) {
+                assert(
+                  compareCodePoint(ifaceOfferings[i - 1].id, o.id) < 0,
+                  `GET /offerings?interface=${iface} must be strictly ordered by id ascending in code-point order`
+                );
+              }
+              let ifaces = formIfaceCache.get(o.form);
+              if (ifaces === undefined) {
+                const rForm = await client.req(`/forms?form=${encodeURIComponent(o.form)}`, {
+                  noAuth: discovery.publicForms,
+                });
+                assert(
+                  rForm.status === 200 && Array.isArray(rForm.json?.items) && rForm.json.items.length <= 1,
+                  `GET /forms?form=${o.form} lookup failed for Offering ${o.id}`
+                );
+                if (rForm.json.items.length === 1) {
+                  assertFormSupportInvariants(rForm.json.items[0], {
+                    discoveryPrivateInputs: discovery.privateInputs,
+                  });
+                  ifaces = rForm.json.items[0].interfaces;
+                } else {
+                  // Form may have been delisted between live catalog traversals.
+                  ifaces = null;
+                }
+                formIfaceCache.set(o.form, ifaces);
+              }
+              if (ifaces !== null) {
+                assert(
+                  ifaces.includes(iface),
+                  `GET /offerings?interface=${iface} returned Offering ${o.id} for Form ${o.form} without that interface`
+                );
+              }
+            }
+          }
+        }
 
         const revRoute = `/offerings/${encodeURIComponent(sample.id)}/revisions/${encodeURIComponent(sample.revision)}`;
         if (!discovery.settlement.publicOfferings && requiresAuth) {

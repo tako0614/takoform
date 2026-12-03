@@ -17,6 +17,7 @@ Host: cloud.example
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:00:00 GMT
 Content-Type: application/json
 
 {
@@ -47,12 +48,14 @@ Content-Type: application/json
 POST /v1/login HTTP/1.1
 Host: cloud.example
 Content-Type: application/json
+Content-Length: 38
 
 { "clientName": "tako-cli on laptop" }
 ```
 
 ```http
 HTTP/1.1 202 Accepted
+Date: Thu, 03 Dec 2026 12:00:05 GMT
 Content-Type: application/json
 Cache-Control: no-store
 Retry-After: 2
@@ -76,12 +79,14 @@ receives the one-time Bearer token:
 POST /v1/login/lgn_9f3c7e1a4b2d8065e1a0c3f7b9d24810/poll HTTP/1.1
 Host: cloud.example
 Content-Type: application/json
+Content-Length: 87
 
 { "pollSecret": "ps_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
 ```
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:00:30 GMT
 Content-Type: application/json
 Cache-Control: no-store
 
@@ -101,7 +106,7 @@ Cache-Control: no-store
   },
   "credential": {
     "scheme": "Bearer",
-    "token": "tok_example_256bit_secret_value"
+    "token": "tok_example_0123456789abcdef0123456789abcdef"
   }
 }
 ```
@@ -114,11 +119,12 @@ verify which account or organization it is operating on:
 ```http
 GET /v1/me HTTP/1.1
 Host: cloud.example
-Authorization: Bearer tok_example_256bit_secret_value
+Authorization: Bearer tok_example_0123456789abcdef0123456789abcdef
 ```
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:00:35 GMT
 Content-Type: application/json
 Cache-Control: no-store
 
@@ -142,6 +148,7 @@ Host: cloud.example
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:00:40 GMT
 Content-Type: application/json
 
 {
@@ -162,9 +169,10 @@ Content-Type: application/json
 ```http
 POST /v1/resources HTTP/1.1
 Host: cloud.example
-Authorization: Bearer tok_example_256bit_secret_value
+Authorization: Bearer tok_example_0123456789abcdef0123456789abcdef
 Content-Type: application/json
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000001
+Content-Length: 182
 
 {
   "form": "https://forms.publisher.example/key-value-entry/1.0.0",
@@ -176,6 +184,7 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000001
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:01:01 GMT
 Content-Type: application/json
 Cache-Control: no-store
 
@@ -197,11 +206,12 @@ Cache-Control: no-store
 ```http
 GET /v1/resources/res_01?refresh=true HTTP/1.1
 Host: cloud.example
-Authorization: Bearer tok_example_256bit_secret_value
+Authorization: Bearer tok_example_0123456789abcdef0123456789abcdef
 ```
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:02:00 GMT
 Content-Type: application/json
 Cache-Control: no-store
 
@@ -229,8 +239,9 @@ Cache-Control: no-store
 To inspect recent or failed work from another device, call
 `GET /v1/operations?status=failed`. To update safely, send
 `Expected-Generation: 1` (re-sending an unchanged normalized `spec` on an
-`"idle"` Resource returns `204 No Content` with zero new generation and zero
-charge).
+`"idle"` confirmed Resource whose Form supports updates, with `privateInputs`
+absent, `force` not `true`, and no extension or profile change requested,
+returns `204 No Content` with zero new generation and zero charge).
 
 ## 2. Settlement Profile
 
@@ -285,6 +296,7 @@ Host: billing.example
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:02:30 GMT
 Content-Type: application/json
 
 {
@@ -318,15 +330,16 @@ Content-Type: application/json
 ### 2.2 Opening a standing Allowance, binding a Resource, and checking spend
 
 After signing in to `billing.example` via `POST /v1/login` to obtain its own
-Bearer token (`tok_billing_256bit_secret_value`, never reusing a credential
-from `cloud.example`), open an Allowance:
+Bearer token (`tok_billing_0123456789abcdef0123456789abcdef`, never reusing a
+credential from `cloud.example`), open an Allowance:
 
 ```http
 POST /v1/allowances HTTP/1.1
 Host: billing.example
-Authorization: Bearer tok_billing_256bit_secret_value
+Authorization: Bearer tok_billing_0123456789abcdef0123456789abcdef
 Content-Type: application/json
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000020
+Content-Length: 169
 
 {
   "method": "https://payment-methods.example/card-checkout/1.0.0",
@@ -337,11 +350,12 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000020
 }
 ```
 
-For interactive checkout (such as Stripe Checkout or PayPal), the Host returns
-`202 Accepted` with a standard redirect `nextAction`:
+For interactive checkout (such as hosted card or wallet checkout), the Host
+returns `202 Accepted` with a standard redirect `nextAction`:
 
 ```http
 HTTP/1.1 202 Accepted
+Date: Thu, 03 Dec 2026 12:03:00 GMT
 Content-Type: application/json
 Cache-Control: no-store
 Retry-After: 2
@@ -381,9 +395,10 @@ Resource bound to `alw_01`:
 ```http
 POST /v1/resources HTTP/1.1
 Host: billing.example
-Authorization: Bearer tok_billing_256bit_secret_value
+Authorization: Bearer tok_billing_0123456789abcdef0123456789abcdef
 Content-Type: application/json
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000021
+Content-Length: 297
 
 {
   "form": "https://forms.publisher.example/key-value-entry/1.0.0",
@@ -397,11 +412,52 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000021
 }
 ```
 
-Assume the create succeeds with `resourceUid: "res_02"`. At any time,
-`GET /v1/billing/summary` returns current period spend, available balance, and
-typed receipts (`kind: "funding" | "invoice" | "credit_note"`) across all
-Allowances in one request, `GET /v1/offerings/kv-standard/revisions/r1` reads
-the exact bound Offering revision even after newer revisions publish, and
+Assume the create succeeds with `resourceUid: "res_02"`. Check current period
+spend, available balance, and typed receipts in one call:
+
+```http
+GET /v1/billing/summary HTTP/1.1
+Host: billing.example
+Authorization: Bearer tok_billing_0123456789abcdef0123456789abcdef
+```
+
+```http
+HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:05:00 GMT
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "principal": "org_acme",
+  "periodStart": "2026-12-01T00:00:00Z",
+  "periodEnd": "2027-01-01T00:00:00Z",
+  "asOf": "2026-12-03T12:05:00Z",
+  "currencies": [
+    {
+      "asset": "USD",
+      "estimatedSpend": "0.01",
+      "billedSpend": "0",
+      "availableBalance": "9.99",
+      "activeAllowances": 1
+    }
+  ],
+  "latestReceipts": [
+    {
+      "id": "rcpt_01",
+      "kind": "funding",
+      "issuedAt": "2026-12-03T12:03:20Z",
+      "asset": "USD",
+      "subtotal": "10.00",
+      "taxAmount": "1.00",
+      "total": "11.00",
+      "url": "https://billing.example/receipts/rcpt_01"
+    }
+  ]
+}
+```
+
+At any time, `GET /v1/offerings/kv-standard/revisions/r1` reads the exact bound
+Offering revision even after newer revisions publish, and
 `GET /v1/allowances/alw_01/usage?resourceUid=res_02&from=2026-12-01T00:00:00Z`
 lists itemized usage for `res_02`.
 
@@ -417,7 +473,7 @@ When leaving `billing.example`:
 ```http
 DELETE /v1/resources/res_02 HTTP/1.1
 Host: billing.example
-Authorization: Bearer tok_billing_256bit_secret_value
+Authorization: Bearer tok_billing_0123456789abcdef0123456789abcdef
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000022
 Expected-Generation: 1
 ```
@@ -428,6 +484,6 @@ Expected-Generation: 1
 ```http
 POST /v1/allowances/alw_01/close HTTP/1.1
 Host: billing.example
-Authorization: Bearer tok_billing_256bit_secret_value
+Authorization: Bearer tok_billing_0123456789abcdef0123456789abcdef
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000023
 ```

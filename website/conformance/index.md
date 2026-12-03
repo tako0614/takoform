@@ -130,7 +130,7 @@ const core = await runCoreConformance({
   origin: "https://your-host.example",
   token: "<primary-token>",
   secondaryToken: "<secondary-principal-token>",
-  readOnlyToken: "<read-only-principal-token>",
+  readOnlyToken: "<primary-read-only-token>",
   disposable: false,
   allowLocalHttp: false,
 });
@@ -142,7 +142,7 @@ const settlement = await runSettlementConformance({
   origin: "https://your-host.example",
   token: "<primary-token>",
   secondaryToken: "<secondary-principal-token>",
-  readOnlyToken: "<read-only-principal-token>",
+  readOnlyToken: "<primary-read-only-token>",
   disposable: true,
   allowLocalHttp: false,
 });
@@ -158,7 +158,7 @@ Each option controls one piece of the black-box run:
 | `origin` | Target Host origin serving `GET /.well-known/takoform`. |
 | `token` | Bearer token for a Principal with Resource and funding write permissions. |
 | `secondaryToken` | Bearer token for a second Principal isolated from the primary Principal's Resources and Allowances, used to verify `404 not-found`, `422 reference-not-found`, and cursor isolation. |
-| `readOnlyToken` | Bearer token for a Principal with read permission on the primary Principal's targets but no write or funding permission, used to verify `403 forbidden`. |
+| `readOnlyToken` | Bearer token for a read-only credential or actor within the primary Principal that can read the primary Principal's Resources and Allowances but has no write or funding permission, used to verify `403 forbidden`. |
 | `disposable` | Defaults to `false` (requires boolean `true`, or `--disposable` on CLI, before issuing any non-`GET` request). When `false`, only safe read-only `GET` checks run and mutating or disabled-feature requirements report as `untested` alongside `executed`, `failed`, `partial`, and `complete` separately from `ok`. |
 | `allowLocalHttp` | Set `true` only to opt into local loopback HTTP (`127.0.0.1`, `[::1]`, or `localhost`). Leave `false` for HTTPS deployments. |
 

@@ -110,21 +110,50 @@ describe("check-spec", () => {
     }
   });
 
-  test("rejects frozen->draft regression or dropped history digests", () => {
+  test("rejects frozen->draft regression, dropped, or reordered history digests", () => {
     const d1 = sha256Digest(Buffer.from("v1", "utf8"));
     const d2 = sha256Digest(Buffer.from("v2", "utf8"));
+    const d3 = sha256Digest(Buffer.from("v3", "utf8"));
     const prev = {
-      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d1, history: [] }],
+      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d2, history: [d1] }],
     };
     const regressed = {
-      normativeFiles: [{ path: "spec/v1/http.md", status: "draft", sha256: d2, history: [] }],
+      normativeFiles: [{ path: "spec/v1/http.md", status: "draft", sha256: d3, history: [d1] }],
     };
     const probs = validateFreezeTransition(prev, regressed);
     expect(probs.some((p) => p.includes('cannot regress from "frozen" to "draft"'))).toBe(true);
-    expect(probs.some((p) => p.includes("without recording prior digest"))).toBe(true);
+    expect(probs.some((p) => p.includes("without appending prior digest"))).toBe(true);
+
+    const reordered = {
+      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d3, history: [d2, d1] }],
+    };
+    expect(validateFreezeTransition(prev, reordered).some((p) => p.includes("altered or reordered history"))).toBe(true);
+
     const validErratum = {
-      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d2, history: [d1] }],
+      normativeFiles: [{ path: "spec/v1/http.md", status: "frozen", sha256: d3, history: [d1, d2] }],
     };
     expect(validateFreezeTransition(prev, validErratum)).toEqual([]);
+  });
+
+  test("rejects missing Status line and parses leading Frozen keyword over later Draft text", () => {
+    const dir = makeTempRepo();
+    try {
+      const noStatus = "# Doc\n\nNo status header here.\n";
+      writeFileSync(join(dir, "spec/v1/http.md"), noStatus, "utf8");
+      const manifest = JSON.parse(require("node:fs").readFileSync(join(dir, "spec/v1.freeze.json"), "utf8"));
+      manifest.normativeFiles.find((e) => e.path === "spec/v1/http.md").sha256 = sha256Digest(Buffer.from(noStatus, "utf8"));
+      writeFileSync(join(dir, "spec/v1.freeze.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      expect(validateFreezeManifest(dir).some((p) => p.includes("missing or unrecognized Status line"))).toBe(true);
+
+      const frozenSupersedes = "# Doc\n\nStatus: Frozen (supersedes Draft), 2026-12-03.\n";
+      writeFileSync(join(dir, "spec/v1/http.md"), frozenSupersedes, "utf8");
+      manifest.normativeFiles.find((e) => e.path === "spec/v1/http.md").sha256 = sha256Digest(Buffer.from(frozenSupersedes, "utf8"));
+      writeFileSync(join(dir, "spec/v1.freeze.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      expect(validateFreezeManifest(dir)).toEqual([]);
+
+      expect(validateFreezeManifest(dir, { baseRef: "nonexistent-ref" }).some((p) => p.includes("cannot read --base"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

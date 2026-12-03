@@ -120,7 +120,7 @@ contains no requirements.
 | Form | A specification, identified by an exact URL, that defines one kind of managed entity: its desired configuration, observable state, outputs, and actions. |
 | Interface | A specification, identified by an exact URL, that defines how a caller or another Resource consumes a managed entity. |
 | Meter | A specification, identified by an exact URL, that defines one unit of measured use. A Meter defines no price. |
-| Payment Method | A specification, identified by an exact URL or registered token, that defines how funds are collected, billed, or returned through one payment mechanism. |
+| Payment Method | A specification, identified by an exact URL, that defines how funds are collected, billed, or returned through one payment mechanism. |
 | Managed entity | The underlying object or service maintained in an execution target for a Resource, such as a database or deployed program. |
 | Execution target | The local or remote system in which a Host creates and changes managed entities. |
 | Resource | The Host's durable record of one managed entity, identified by a Host-assigned UID. |
@@ -138,8 +138,9 @@ JSON structures use a subset of TypeScript type syntax:
 - `string`, `boolean`, `T[]`, `Record<K, V>`, `A | B`, and `A & B` carry their
   usual JSON meanings.
 - `Integer` is a JSON integer in `0` to `9007199254740991` (2^53 - 1)
-  inclusive. Receivers MUST reject non-integral numbers and values outside this
-  range.
+  inclusive. Receivers MUST reject non-integral JSON number tokens (including
+  fractional lexemes that IEEE-754 binary64 would round to an integer) and
+  values outside this range.
 - `Timestamp` is an [RFC3339] UTC `date-time` string using uppercase `T` and
   `Z` only, with 0 to 3 fractional second digits and no leap second (`:60`).
 - `Identifier` is a non-empty string of 1 to 128 characters matching
@@ -150,8 +151,10 @@ JSON structures use a subset of TypeScript type syntax:
 - `ExactUrl` is defined in [Section 3](#3-exact-url-identities).
 
 JSON values conform to [RFC8259] encoded as UTF-8 without a BOM. JSON numbers
-compare by mathematical value (`1` equals `1.0`; `-0` equals `0`) for no-op
-update detection and idempotency body equality.
+compare by exact mathematical value (`1` equals `1.0`; `-0` equals `0`) for
+no-op update detection and idempotency body equality; Hosts SHOULD compare raw
+numeric tokens losslessly when values may exceed IEEE-754 binary64 precision,
+and monetary amounts always use decimal strings (`DecimalAmount`).
 
 ## 3. Exact URL identities
 
@@ -204,9 +207,9 @@ execution target). Clients reconcile desired state against live state using
 
 | Class | Requirements |
 | --- | --- |
-| Core Host | Every requirement on Hosts in this document, in the [Core Protocol](http.md), and in Sections 3 and 4.1 of [Considerations and References](considerations.md) |
+| Core Host | Every requirement on Hosts in this document, in the [Core Protocol](http.md), in the Host-directed runtime rules of [Authoring Contracts, Section 2.6](authoring.md#26-interfaces-and-references), and in Sections 3 and 4.1 of [Considerations and References](considerations.md) |
 | Settlement Host | Every requirement of a Core Host and every requirement on Hosts in the [Settlement Profile](settlement.md) |
-| Client | Every requirement on Clients in this document, in the [Core Protocol](http.md), in Section 3 of [Considerations and References](considerations.md), and in the [Settlement Profile](settlement.md) when used |
+| Client | Every requirement on Clients in this document, in the [Core Protocol](http.md), in Sections 3 and 4.1 of [Considerations and References](considerations.md), and in the [Settlement Profile](settlement.md) when used |
 | Contract specification | Every requirement in [Authoring Contracts](authoring.md) (for a Form, Interface, or Meter) or in [Settlement Profile, Section 8](settlement.md#8-authoring-payment-methods) (for a Payment Method) |
 
 An implementation conforms to a class only if it satisfies every requirement of

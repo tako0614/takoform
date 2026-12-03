@@ -68,13 +68,15 @@ const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{16,128}$/;
 const EXPECTED_GEN_RE = /^[1-9][0-9]{0,14}$/;
 const LIMIT_RE = /^[1-9][0-9]{0,15}$/;
-const DECIMAL_RE = /^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$/;
+const DECIMAL_RE = /^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$/;
 const NON_NEG_INT_STR_RE = /^(0|[1-9][0-9]{0,17})$/;
 const ISO4217_RE = /^[A-Z]{3}$/;
 const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const RFC3986_SEGMENT_RE = /^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9a-fA-F]{2})*$/;
 
 const SCALE = 100_000_000n;
+const MAX_ALLOWANCE_SCALED = 10n ** 26n - 1n; // 999999999999999999.99999999 (18 integer + 8 fractional digits)
+const MAX_DECIMAL_SCALED = 10n ** 63n - 1n; // 55 integer + 8 fractional digits (max 64 chars)
 const DEFAULT_WALLET_SCALED = 50n * SCALE; // "50.00" USD
 const MAX_RFC3339_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 const BROWSER_SESSION_COOKIE = "takoform_browser_session";
@@ -563,7 +565,8 @@ function isValidExactUrl(s) {
     if (portNum === 443 || portNum < 1 || portNum > 65535) return false;
   }
 
-  // Host must be lowercase DNS name, no IP literal, no trailing dot
+  // Host must be lowercase DNS name (<= 253 octets), no IP literal, no trailing dot
+  if (host.length > 253) return false;
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(host)) {
     return false;
   }
@@ -1400,6 +1403,24 @@ function startHost(config) {
     );
   }
 
+  function resolveOfferingAcceptedMethods(offering) {
+    if (Array.isArray(offering.resolvedAcceptedMethods)) {
+      return offering.resolvedAcceptedMethods;
+    }
+    if (Array.isArray(offering.acceptedMethods)) {
+      return offering.acceptedMethods;
+    }
+    return PAYMENT_METHODS.filter((m) => m.asset === offering.asset).map((m) => m.method);
+  }
+
+  function freezeOfferingSnapshot(offering) {
+    const snap = JSON.parse(JSON.stringify(offering));
+    if (!Array.isArray(snap.resolvedAcceptedMethods)) {
+      snap.resolvedAcceptedMethods = resolveOfferingAcceptedMethods(offering);
+    }
+    return snap;
+  }
+
   // -------------------------------------------------------------------------
   // Fault Injection Helper
   // -------------------------------------------------------------------------
@@ -1924,6 +1945,16 @@ function startHost(config) {
     return avail > 0n ? avail : 0n;
   }
 
+  function principalActiveAvailableScaled(owner, asset) {
+    let total = 0n;
+    for (const a of Object.values(state.allowances)) {
+      if (a.owner === owner && a.asset === asset && a.status === "active") {
+        total += allowanceAvailableScaled(a);
+      }
+    }
+    return total;
+  }
+
   function formatAllowance(alw, auth) {
     const canFund = auth ? canFundAllowance(auth, alw) : true;
     const avail = allowanceAvailableScaled(alw);
@@ -1988,8 +2019,12 @@ function startHost(config) {
     } else {
       res.settlement.paused = false;
       const op = state.operations[res.lastOperation];
-      const hasPendingPreStopCreate = op && op.action === "create" && op.status === "pending" && op.createdAtMs <= stopMs;
-      if (!hasPendingPreStopCreate) {
+      const hasPendingPreStopProvision =
+        op &&
+        (op.action === "create" || op.action === "update") &&
+        op.status === "pending" &&
+        op.createdAtMs <= stopMs;
+      if (!hasPendingPreStopProvision) {
         const existingMs = res.settlement.exitDeadline ? Date.parse(res.settlement.exitDeadline) : null;
         const effectiveMs = existingMs !== null && existingMs > stopMs ? existingMs : stopMs;
         res.settlement.exitDeadline = toIso(effectiveMs);
@@ -2135,6 +2170,16 @@ function startHost(config) {
     }
   }
 
+  function extendIdempotencyRetentionForAllowanceClose(alwId) {
+    if (!alwId) return;
+    const minExp = state.nowMs + config.replayWindowSeconds * 1000;
+    for (const rec of Object.values(state.idempotency)) {
+      if (rec.kind === "allowance-close" && rec.targetId === alwId) {
+        rec.expiresAtMs = Math.max(rec.expiresAtMs || 0, minExp);
+      }
+    }
+  }
+
   function isPendingIdempotencyRecord(rec) {
     if (rec.kind === "operation") {
       const op = state.operations[rec.targetId];
@@ -2145,6 +2190,10 @@ function startHost(config) {
       if (attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)) {
         return state.checkoutAttempts[attemptId].status === "pending";
       }
+    }
+    if (rec.kind === "allowance-close") {
+      const alw = state.allowances[rec.targetId];
+      return Boolean(alw && alw.status === "closing");
     }
     return false;
   }
@@ -2187,6 +2236,7 @@ function startHost(config) {
       alw.stoppedAtMs = alw.stoppedAtMs ?? state.nowMs;
       alw.settledAtMs = state.nowMs;
       alw.retainUntilMs = state.nowMs + config.replayWindowSeconds * 1000;
+      extendIdempotencyRetentionForAllowanceClose(alw.id);
       alw.settlement = {
         settledAt: nowIso(),
         closeReason: alw.closeReason || "client_requested",
@@ -2357,6 +2407,7 @@ function startHost(config) {
     alw.status = "closed";
     alw.settledAtMs = state.nowMs;
     alw.retainUntilMs = state.nowMs + config.replayWindowSeconds * 1000;
+    extendIdempotencyRetentionForAllowanceClose(alw.id);
     alw.settlement = {
       settledAt: nowIso(),
       closeReason: alw.closeReason || "client_requested",
@@ -2378,7 +2429,9 @@ function startHost(config) {
     if (alw) {
       const curHeld = BigInt(alw.heldScaled);
       alw.heldScaled = (curHeld >= holdAmt ? curHeld - holdAmt : 0n).toString();
-      if (alw.status === "closing" && canFinalizeClosingAllowance(alw)) {
+      if (alw.status === "exhausted" && allowanceAvailableScaled(alw) > 0n) {
+        maybeReactivateExhaustedAllowance(alw);
+      } else if (alw.status === "closing" && canFinalizeClosingAllowance(alw)) {
         finalizeAllowanceClose(alw);
       }
     }
@@ -2694,6 +2747,9 @@ function startHost(config) {
       };
       if (op.action !== "delete") {
         if (effect === "none") {
+          // Per-action tracking (http.md §5.6): failing with effect "none" releases only unconfirmed
+          // targets introduced solely by this action (res.spec is excluded while phase === "error"),
+          // while preserving every earlier "partial"/"unknown" target in res.unresolvedReferences.
           res.failedNoneUnconfirmed = true;
         } else if (effect === "partial" || effect === "unknown") {
           // Lock unresolved target references until reconciled or superseded by a succeeded action
@@ -2983,6 +3039,7 @@ function startHost(config) {
           }
         }
         if (!blockedByOp && now >= latestDeadlineMs) {
+          alw.stoppedAtMs = alw.stoppedAtMs ?? now;
           alw.closeReason = "expired";
           alw.status = "closing";
           cancelPendingCheckoutAttempts(alw);
@@ -3289,15 +3346,7 @@ function startHost(config) {
     const buf = bodyRes.buffer;
     const hasBody = buf.length > 0;
 
-    const ceHdr = getSingleHeader(req, "content-encoding");
-    if (ceHdr.count > 0 && (hasBody || mode === "required")) {
-      const enc = ceHdr.value.trim().toLowerCase();
-      if (enc !== "" && enc !== "identity") {
-        sendBlankProblem(res, 415, "Unsupported Media Type", "Unsupported Content-Encoding");
-        return null;
-      }
-    }
-
+    // Bodyless routes: reject any present body with 400 BEFORE Content-Encoding / Content-Type (415)
     if (mode === "none") {
       if (hasBody) {
         sendProblem(res, "invalid-request", "This route does not accept a request body");
@@ -3306,28 +3355,33 @@ function startHost(config) {
       return { body: null, hasBody: false };
     }
 
+    // Body-requiring routes: reject an absent body with 400 BEFORE Content-Encoding / Content-Type (415)
+    if (mode === "required" && !hasBody) {
+      sendProblem(res, "invalid-request", "Request body is required");
+      return null;
+    }
+
+    if (mode === "optional" && !hasBody) {
+      return { body: {}, hasBody: false };
+    }
+
+    const ceHdr = getSingleHeader(req, "content-encoding");
+    if (ceHdr.count > 1) {
+      sendBlankProblem(res, 415, "Unsupported Media Type", "Unsupported Content-Encoding");
+      return null;
+    }
+    if (ceHdr.count === 1) {
+      const enc = ceHdr.value.trim().toLowerCase();
+      if (enc !== "" && enc !== "identity") {
+        sendBlankProblem(res, 415, "Unsupported Media Type", "Unsupported Content-Encoding");
+        return null;
+      }
+    }
+
     const ctHdr = getSingleHeader(req, "content-type");
-    if (mode === "required") {
-      if (!hasBody) {
-        if (ctHdr.count === 1 && !isValidJsonContentType(ctHdr.value)) {
-          sendBlankProblem(res, 415, "Unsupported Media Type", "Content-Type must be application/json");
-          return null;
-        }
-        sendProblem(res, "invalid-request", "Request body is required");
-        return null;
-      }
-      if (ctHdr.count !== 1 || !isValidJsonContentType(ctHdr.value)) {
-        sendBlankProblem(res, 415, "Unsupported Media Type", "Content-Type must be application/json");
-        return null;
-      }
-    } else if (mode === "optional") {
-      if (!hasBody) {
-        return { body: {}, hasBody: false };
-      }
-      if (ctHdr.count !== 1 || !isValidJsonContentType(ctHdr.value)) {
-        sendBlankProblem(res, 415, "Unsupported Media Type", "Content-Type must be application/json");
-        return null;
-      }
+    if (ctHdr.count !== 1 || !isValidJsonContentType(ctHdr.value)) {
+      sendBlankProblem(res, 415, "Unsupported Media Type", "Content-Type must be application/json");
+      return null;
     }
 
     const parsed = parseStrictJsonObject(buf);
@@ -3511,10 +3565,24 @@ function startHost(config) {
 
     if (rec.kind === "allowance-open") {
       const alw = state.allowances[rec.targetId];
+      const attemptId = rec.extra?.attemptId || null;
+      const att = attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)
+        ? state.checkoutAttempts[attemptId]
+        : null;
       if (alw.status === "pending") {
         sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
-      } else {
+      } else if (alw.wasEverActivated || (att && att.status === "confirmed")) {
         sendJson(res, 200, formatAllowance(alw, auth));
+      } else {
+        const detail =
+          (att && att.failureMessage) ||
+          alw.failureMessage ||
+          (att && att.status === "expired_locally"
+            ? "Checkout expired"
+            : (att && att.status === "cancelled"
+              ? "Initial funding checkout cancelled"
+              : "Initial funding failed"));
+        sendProblem(res, "payment-failed", detail);
       }
       return { hit: true };
     }
@@ -4379,7 +4447,7 @@ function startHost(config) {
       sendProblem(res, "forbidden", "Credential cannot manage login sessions");
       return;
     }
-    const pg = parsePagination(parsedTarget.query, new Set(), "login-sessions", { p: auth.principal, a: auth.actor }, res);
+    const pg = parsePagination(parsedTarget.query, new Set(), "login-sessions", { p: auth.principal, actor: auth.actor ?? null }, res);
     if (!pg) return;
 
     const currentId = auth.session ? auth.session.id : null;
@@ -4517,13 +4585,6 @@ function startHost(config) {
       return;
     }
 
-    for (const existing of Object.values(state.resources)) {
-      if (existing.owner === owner && existing.name === body.name) {
-        sendProblem(res, "name-conflict", `Resource name already in use: ${body.name}`);
-        return;
-      }
-    }
-
     let chosenOffering = null;
     let chosenAllowance = null;
     let holdScaled = 0n;
@@ -4560,9 +4621,37 @@ function startHost(config) {
         return;
       }
 
+      // Check body-reference visibility & charge permission (422/403) BEFORE name-conflict (409) & offering-changed (409)
       const off = findCurrentOfferingById(body.settlement.offering.id);
       if (!off) {
         sendProblem(res, "reference-not-found", "Offering not found");
+        return;
+      }
+
+      let targetAlw = null;
+      const alwId = body.settlement.allowanceId;
+      if (alwId !== undefined && alwId !== null) {
+        const alw = Object.hasOwn(state.allowances, alwId) ? state.allowances[alwId] : null;
+        if (!alw || !canReadAllowance(auth, alw)) {
+          sendProblem(res, "reference-not-found", "Allowance not found");
+          return;
+        }
+        if (!canFundAllowance(auth, alw)) {
+          sendProblem(res, "forbidden", "Principal lacks charge permission on Allowance");
+          return;
+        }
+        targetAlw = alw;
+      }
+
+      for (const existing of Object.values(state.resources)) {
+        if (existing.owner === owner && existing.name === body.name) {
+          sendProblem(res, "name-conflict", `Resource name already in use: ${body.name}`);
+          return;
+        }
+      }
+
+      if (Array.isArray(state.delistedForms) && state.delistedForms.includes(off.form)) {
+        sendProblem(res, "offering-changed", "Offering is no longer published because its Form was delisted");
         return;
       }
       if (off.revision !== body.settlement.offering.revision) {
@@ -4579,22 +4668,13 @@ function startHost(config) {
       }
       chosenOffering = off;
 
-      const alwId = body.settlement.allowanceId;
-      if (alwId === undefined || alwId === null) {
+      if (targetAlw === null) {
         if (off.pricing !== "free") {
           sendProblem(res, "invalid-spec", "allowanceId is required unless offering.pricing is free");
           return;
         }
       } else {
-        const alw = state.allowances[alwId];
-        if (!alw || !canReadAllowance(auth, alw)) {
-          sendProblem(res, "reference-not-found", "Allowance not found");
-          return;
-        }
-        if (!canFundAllowance(auth, alw)) {
-          sendProblem(res, "forbidden", "Principal lacks charge permission on Allowance");
-          return;
-        }
+        const alw = targetAlw;
         if (alw.status !== "active") {
           sendProblem(res, "allowance-state-conflict", "Allowance is not active");
           return;
@@ -4603,7 +4683,7 @@ function startHost(config) {
           sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
           return;
         }
-        if (Array.isArray(off.acceptedMethods) && !off.acceptedMethods.includes(alw.method)) {
+        if (!resolveOfferingAcceptedMethods(off).includes(alw.method)) {
           sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
           return;
         }
@@ -4615,6 +4695,13 @@ function startHost(config) {
           return;
         }
         chosenAllowance = alw;
+      }
+    } else {
+      for (const existing of Object.values(state.resources)) {
+        if (existing.owner === owner && existing.name === body.name) {
+          sendProblem(res, "name-conflict", `Resource name already in use: ${body.name}`);
+          return;
+        }
       }
     }
 
@@ -4653,7 +4740,7 @@ function startHost(config) {
     };
 
     if (config.settlement && chosenOffering) {
-      const offSnap = JSON.parse(JSON.stringify(chosenOffering));
+      const offSnap = freezeOfferingSnapshot(chosenOffering);
       const boundAlwId = chosenAllowance ? chosenAllowance.id : null;
       resourceRec.settlement = {
         allowanceId: boundAlwId,
@@ -4742,6 +4829,7 @@ function startHost(config) {
       "resources",
       {
         p: auth.principal,
+        actor: auth.actor ?? null,
         name: filterName,
         clientReference: filterClientRef,
         form: filterForm,
@@ -4904,6 +4992,13 @@ function startHost(config) {
     if (!framed) return;
     const body = framed.body;
 
+    // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
+    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    if (!r || !canReadResource(auth, r)) {
+      sendProblem(res, "not-found", "Resource not found");
+      return;
+    }
+
     const replay = checkIdempotencyReplay(auth, idemKey, "PUT", parsedTarget.decodedPath, parsedTarget.queryCanonical, expectedGen, body, res);
     if (replay.hit) return;
 
@@ -4969,14 +5064,72 @@ function startHost(config) {
       }
     }
 
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
-    if (!r || !canReadResource(auth, r)) {
-      sendProblem(res, "not-found", "Resource not found");
-      return;
-    }
     if (!canWriteResource(auth, r)) {
       sendProblem(res, "forbidden", "Principal lacks write permission on this Resource");
       return;
+    }
+
+    // Body-reference visibility (422 reference-not-found) BEFORE Expected-Generation (412) and resource-busy (409)
+    for (const ref of extractSpecReferences(r.form, body.spec)) {
+      if (!validateRefObject(body.spec[ref.field])) continue;
+      const target = state.resources[ref.uid];
+      if (!target || !canReferenceResource(auth, target)) {
+        sendProblem(res, "reference-not-found", `Referenced resource not found: ${ref.field}`);
+        return;
+      }
+    }
+
+    let hasExtensionChange = false;
+    if (body.extensions !== undefined && Object.keys(body.extensions).length > 0) {
+      const currentExts = isPlainObject(r.extensions) ? r.extensions : {};
+      for (const [extKey, extVal] of Object.entries(body.extensions)) {
+        if (!Object.hasOwn(currentExts, extKey) || !deepEqual(extVal, currentExts[extKey])) {
+          hasExtensionChange = true;
+          break;
+        }
+      }
+    }
+
+    let isDefiniteSafeNoop = false;
+    if (
+      expectedGen === r.generation &&
+      r.phase === "idle" &&
+      r.confirmed !== null &&
+      body.privateInputs === undefined &&
+      body.force !== true &&
+      !hasExtensionChange &&
+      (!config.settlement || !expectedOffering || (
+        r.settlement &&
+        r.settlement.offering.id === expectedOffering.id &&
+        r.settlement.offering.revision === expectedOffering.revision
+      ))
+    ) {
+      const formDefForNoop = getImplementedFormSupport(r.form);
+      if (formDefForNoop && formDefForNoop.update) {
+        const noopSpecRes = validateAndNormalizeSpec(r.form, body.spec, r.confirmed.spec, r.confirmedPrivateInputs, undefined);
+        if (noopSpecRes.ok && deepEqual(noopSpecRes.spec, r.confirmed.spec)) {
+          isDefiniteSafeNoop = true;
+        }
+      }
+    }
+
+    // Bound-Allowance readability/charge checks (422/403) BEFORE Expected-Generation (412) and resource-busy (409)
+    if (config.settlement && !isDefiniteSafeNoop) {
+      if (r.offeringSnapshot?.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
+        sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
+        return;
+      }
+      if (r.settlement && r.settlement.allowanceId !== null) {
+        const alw = state.allowances[r.settlement.allowanceId];
+        if (!alw || !canReadAllowance(auth, alw)) {
+          sendProblem(res, "reference-not-found", "Bound Allowance not found");
+          return;
+        }
+        if (!canFundAllowance(auth, alw)) {
+          sendProblem(res, "forbidden", "Principal lacks charge permission on bound Allowance");
+          return;
+        }
+      }
     }
 
     if (expectedGen !== r.generation) {
@@ -5018,7 +5171,7 @@ function startHost(config) {
       return;
     }
 
-    // Check expectedOffering precondition BEFORE safe no-op 204
+    // Check expectedOffering precondition AFTER Expected-Generation (412) and BEFORE safe no-op 204
     if (config.settlement && expectedOffering) {
       if (
         !r.settlement ||
@@ -5031,16 +5184,6 @@ function startHost(config) {
     }
 
     // Safe no-op 204 check (only when extensions is absent or requests no change relative to stored r.extensions)
-    let hasExtensionChange = false;
-    if (body.extensions !== undefined && Object.keys(body.extensions).length > 0) {
-      const currentExts = isPlainObject(r.extensions) ? r.extensions : {};
-      for (const [extKey, extVal] of Object.entries(body.extensions)) {
-        if (!Object.hasOwn(currentExts, extKey) || !deepEqual(extVal, currentExts[extKey])) {
-          hasExtensionChange = true;
-          break;
-        }
-      }
-    }
     if (
       r.phase === "idle" &&
       r.confirmed !== null &&
@@ -5161,19 +5304,44 @@ function startHost(config) {
     const framed = await parseJsonFraming(req, res, "none");
     if (!framed) return;
 
+    // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2),
+    // while allowing identical replay of a completed DELETE on a readable deleted Resource.
+    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    if (!r || !canReadResource(auth, r)) {
+      const delRes = !r && isValidIdentifier(uid) ? state.deletedResources[uid] : null;
+      const mapKey = `${auth.principal}\0${idemKey}`;
+      const rec = delRes && evalResourcePerms(auth, delRes.owner, delRes.uid).read
+        ? state.idempotency[mapKey]
+        : null;
+      const isOwnDeleteReplay = Boolean(
+        rec &&
+        rec.kind === "operation" &&
+        rec.method === "DELETE" &&
+        rec.path === parsedTarget.decodedPath &&
+        rec.queryCanonical === parsedTarget.queryCanonical &&
+        state.operations[rec.targetId] &&
+        state.operations[rec.targetId].action === "delete" &&
+        state.operations[rec.targetId].resourceUid === uid,
+      );
+      if (!isOwnDeleteReplay) {
+        sendProblem(res, "not-found", "Resource not found");
+        return;
+      }
+    }
+
     const replay = checkIdempotencyReplay(auth, idemKey, "DELETE", parsedTarget.decodedPath, parsedTarget.queryCanonical, expectedGen, null, res);
     if (replay.hit) return;
+
+    if (!r || !canReadResource(auth, r)) {
+      sendProblem(res, "not-found", "Resource not found");
+      return;
+    }
 
     if (consumeFault("rate-limited")) {
       sendProblem(res, "rate-limited", "Rate limit exceeded", {}, { "Retry-After": "5" });
       return;
     }
 
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
-    if (!r || !canReadResource(auth, r)) {
-      sendProblem(res, "not-found", "Resource not found");
-      return;
-    }
     if (!canWriteResource(auth, r)) {
       sendProblem(res, "forbidden", "Principal lacks delete permission on this Resource");
       return;
@@ -5257,7 +5425,7 @@ function startHost(config) {
       q,
       new Set(["resourceUid", "status", "clientReference"]),
       "operations",
-      { p: auth.principal, resourceUid: filterUid, status: filterStatus, clientReference: filterClientRef },
+      { p: auth.principal, actor: auth.actor ?? null, resourceUid: filterUid, status: filterStatus, clientReference: filterClientRef },
       res,
     );
     if (!pg) return;
@@ -5566,6 +5734,13 @@ function startHost(config) {
       sendProblem(res, "invalid-spec", `maxAmount must be between ${methodDef.minAmount} and ${methodDef.maxAmount}`);
       return;
     }
+    if (
+      maxScaled > MAX_ALLOWANCE_SCALED ||
+      principalActiveAvailableScaled(owner, methodDef.asset) + maxScaled > MAX_DECIMAL_SCALED
+    ) {
+      sendProblem(res, "invalid-spec", "maxAmount causes cumulative Allowance or summary total to exceed DecimalAmount bounds");
+      return;
+    }
     if (windowSeconds === null) {
       if (!methodDef.supportsStanding) {
         sendProblem(res, "invalid-spec", "This payment method does not support standing Allowances (windowSeconds: null)");
@@ -5725,7 +5900,7 @@ function startHost(config) {
       q,
       new Set(["status", "clientReference"]),
       "allowances",
-      { p: auth.principal, status: filterStatus, clientReference: filterClientRef },
+      { p: auth.principal, actor: auth.actor ?? null, status: filterStatus, clientReference: filterClientRef },
       res,
     );
     if (!pg) return;
@@ -5776,6 +5951,13 @@ function startHost(config) {
     if (!framed) return;
     const body = framed.body;
 
+    // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
+    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    if (!alw || !canReadAllowance(auth, alw)) {
+      sendProblem(res, "not-found", "Allowance not found");
+      return;
+    }
+
     const replay = checkIdempotencyReplay(auth, idemKey, "POST", parsedTarget.decodedPath, parsedTarget.queryCanonical, null, body, res);
     if (replay.hit) return;
 
@@ -5812,11 +5994,6 @@ function startHost(config) {
       extendSeconds = body.extendSeconds;
     }
 
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
-    if (!alw || !canReadAllowance(auth, alw)) {
-      sendProblem(res, "not-found", "Allowance not found");
-      return;
-    }
     if (!canFundAllowance(auth, alw)) {
       sendProblem(res, "forbidden", "Principal lacks funding authority");
       return;
@@ -5856,6 +6033,25 @@ function startHost(config) {
       // Check availableAmount + addAmount <= M.maxAmount (allows standing Allowances to top up across months!)
       if (allowanceAvailableScaled(alw) + addScaled > maxCap) {
         sendProblem(res, "invalid-spec", `Top-up causes availableAmount to exceed payment method maxAmount (${methodDef.maxAmount})`);
+        return;
+      }
+      // Reject before payment authorization if cumulative Allowance maxAmount exceeds 18-digit cap
+      // or gross/summary totals exceed 55-digit DecimalAmount bounds
+      const nextMaxScaled = BigInt(alw.maxScaled) + addScaled;
+      const estExistingTax = BigInt(alw.prepaidTaxScaled || "0");
+      const estPostpaidTax = alw.billingModel === "postpaid" && BigInt(alw.lastTaxRateScaled || "0") > 0n
+        ? (nextMaxScaled * BigInt(alw.lastTaxRateScaled) + SCALE - 1n) / SCALE
+        : 0n;
+      const nextGrossScaled = nextMaxScaled + estExistingTax + estPostpaidTax;
+      const nextSummaryAvail =
+        principalActiveAvailableScaled(alw.owner, alw.asset) +
+        (alw.status === "active" ? addScaled : allowanceAvailableScaled(alw) + addScaled);
+      if (
+        nextMaxScaled > MAX_ALLOWANCE_SCALED ||
+        nextGrossScaled > MAX_DECIMAL_SCALED ||
+        nextSummaryAvail > MAX_DECIMAL_SCALED
+      ) {
+        sendProblem(res, "invalid-spec", "Top-up causes cumulative maxAmount or gross total to exceed DecimalAmount bounds");
         return;
       }
     }
@@ -5969,8 +6165,10 @@ function startHost(config) {
       }
     }
     if (extendSeconds > 0 && alw.windowExpiresAtMs !== null) {
-      alw.windowSeconds += extendSeconds;
       alw.windowExpiresAtMs += extendSeconds * 1000;
+      alw.windowSeconds = alw.windowStartedAtMs !== null
+        ? Math.round((alw.windowExpiresAtMs - alw.windowStartedAtMs) / 1000)
+        : (alw.windowSeconds || 0) + extendSeconds;
     }
     if (addScaled > 0n) {
       maybeReactivateExhaustedAllowance(alw);
@@ -5997,6 +6195,13 @@ function startHost(config) {
     const framed = await parseJsonFraming(req, res, "none");
     if (!framed) return;
 
+    // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
+    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    if (!alw || !canReadAllowance(auth, alw)) {
+      sendProblem(res, "not-found", "Allowance not found");
+      return;
+    }
+
     const replay = checkIdempotencyReplay(auth, idemKey, "POST", parsedTarget.decodedPath, parsedTarget.queryCanonical, null, null, res);
     if (replay.hit) return;
 
@@ -6005,11 +6210,6 @@ function startHost(config) {
       return;
     }
 
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
-    if (!alw || !canReadAllowance(auth, alw)) {
-      sendProblem(res, "not-found", "Allowance not found");
-      return;
-    }
     if (!canFundAllowance(auth, alw)) {
       sendProblem(res, "forbidden", "Principal lacks funding authority");
       return;
@@ -6065,7 +6265,7 @@ function startHost(config) {
       q,
       new Set(["resourceUid", "from", "to"]),
       `usage:${alwId}`,
-      { p: auth.principal, resourceUid: filterUid, from: filterFrom, to: filterTo },
+      { p: auth.principal, actor: auth.actor ?? null, resourceUid: filterUid, from: filterFrom, to: filterTo },
       res,
     );
     if (!pg) return;
@@ -6154,6 +6354,13 @@ function startHost(config) {
     if (!framed) return;
     const body = framed.body;
 
+    // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
+    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    if (!r || !canReadResource(auth, r)) {
+      sendProblem(res, "not-found", "Resource not found");
+      return;
+    }
+
     const replay = checkIdempotencyReplay(auth, idemKey, "POST", parsedTarget.decodedPath, parsedTarget.queryCanonical, expectedGen, body, res);
     if (replay.hit) return;
 
@@ -6185,11 +6392,6 @@ function startHost(config) {
       }
     }
 
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
-    if (!r || !canReadResource(auth, r)) {
-      sendProblem(res, "not-found", "Resource not found");
-      return;
-    }
     if (!canWriteResource(auth, r)) {
       sendProblem(res, "forbidden", "Principal lacks write permission on this Resource");
       return;
@@ -6210,6 +6412,25 @@ function startHost(config) {
       targetAlw = alw;
     }
 
+    // Check referenced body.offering.id existence (422 reference-not-found) BEFORE Expected-Generation (412) and resource-busy (409)
+    const hasExistingBinding = Boolean(r.settlement && r.settlement.offering && r.offeringSnapshot);
+    const keepingBoundOffering = hasExistingBinding && (
+      body.offering === undefined ||
+      (body.offering.id === r.settlement.offering.id && body.offering.revision === r.settlement.offering.revision)
+    );
+    let candidateCurOff = null;
+    if (!keepingBoundOffering) {
+      if (!body.offering) {
+        sendProblem(res, "invalid-request", "offering is required");
+        return;
+      }
+      candidateCurOff = findCurrentOfferingById(body.offering.id);
+      if (!candidateCurOff) {
+        sendProblem(res, "reference-not-found", "Offering not found");
+        return;
+      }
+    }
+
     if (expectedGen !== r.generation) {
       sendProblem(res, "generation-mismatch", "Expected-Generation does not match current Resource generation");
       return;
@@ -6222,26 +6443,12 @@ function startHost(config) {
       return;
     }
 
-    const hasExistingBinding = Boolean(r.settlement && r.settlement.offering && r.offeringSnapshot);
-    const keepingBoundOffering = hasExistingBinding && (
-      body.offering === undefined ||
-      (body.offering.id === r.settlement.offering.id && body.offering.revision === r.settlement.offering.revision)
-    );
-
     let off;
     if (keepingBoundOffering) {
       off = r.offeringSnapshot;
     } else {
       const reqOffering = body.offering;
-      if (!reqOffering) {
-        sendProblem(res, "invalid-request", "offering is required");
-        return;
-      }
-      const curOff = findCurrentOfferingById(reqOffering.id);
-      if (!curOff) {
-        sendProblem(res, "reference-not-found", "Offering not found");
-        return;
-      }
+      const curOff = candidateCurOff;
       if (Array.isArray(state.delistedForms) && state.delistedForms.includes(curOff.form)) {
         sendProblem(res, "offering-changed", "Offering is no longer published because its Form was delisted");
         return;
@@ -6278,7 +6485,7 @@ function startHost(config) {
         sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
         return;
       }
-      if (Array.isArray(off.acceptedMethods) && !off.acceptedMethods.includes(alw.method)) {
+      if (!resolveOfferingAcceptedMethods(off).includes(alw.method)) {
         sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
         return;
       }
@@ -6291,7 +6498,7 @@ function startHost(config) {
     }
 
     // Close prior binding segment and append new segment atomically
-    const offSnap = JSON.parse(JSON.stringify(off));
+    const offSnap = freezeOfferingSnapshot(off);
     if (!Array.isArray(r.bindingHistory)) {
       r.bindingHistory = [];
     }
@@ -6732,6 +6939,39 @@ function startHost(config) {
     return parsed.value;
   }
 
+  function subtractStoppedWindows(startMs, endMs, stoppedList) {
+    if (endMs <= startMs) return [];
+    const clipped = [];
+    for (const iv of stoppedList) {
+      const s = Math.max(startMs, iv.startMs);
+      const e = Math.min(endMs, iv.endMs);
+      if (e > s) clipped.push({ startMs: s, endMs: e });
+    }
+    if (clipped.length === 0) return [{ startMs, endMs }];
+    clipped.sort((a, b) => a.startMs - b.startMs);
+    const merged = [clipped[0]];
+    for (let i = 1; i < clipped.length; i += 1) {
+      const prev = merged[merged.length - 1];
+      if (clipped[i].startMs <= prev.endMs) {
+        if (clipped[i].endMs > prev.endMs) prev.endMs = clipped[i].endMs;
+      } else {
+        merged.push({ ...clipped[i] });
+      }
+    }
+    const active = [];
+    let cursor = startMs;
+    for (const iv of merged) {
+      if (iv.startMs > cursor) {
+        active.push({ startMs: cursor, endMs: iv.startMs });
+      }
+      cursor = Math.max(cursor, iv.endMs);
+    }
+    if (cursor < endMs) {
+      active.push({ startMs: cursor, endMs });
+    }
+    return active;
+  }
+
   function findBindingSegmentForInterval(resRec, pStartMs, pEndMs, requestedAllowanceId) {
     const history = Array.isArray(resRec.bindingHistory) && resRec.bindingHistory.length > 0
       ? resRec.bindingHistory
@@ -7010,8 +7250,16 @@ function startHost(config) {
           ? state.recordedMeasurements[measurementId]
           : null;
         if (existingMeas) {
-          const existingRec = state.usageRecords.find((u) => u.id === existingMeas.usageRecordId);
-          const sameAllowance = body.allowanceId === undefined || (existingRec && body.allowanceId === existingRec.allowanceId);
+          const measIds = Array.isArray(existingMeas.usageRecordIds) && existingMeas.usageRecordIds.length > 0
+            ? existingMeas.usageRecordIds
+            : (existingMeas.usageRecordId ? [existingMeas.usageRecordId] : []);
+          const existingRecs = measIds
+            .map((id) => state.usageRecords.find((u) => u.id === id))
+            .filter(Boolean);
+          const existingRec = existingRecs[0] || null;
+          const sameAllowance = measIds.length > 1
+            ? body.allowanceId === undefined
+            : (body.allowanceId === undefined || (existingRec && body.allowanceId === existingRec.allowanceId));
           const samePayload =
             sameAllowance &&
             existingMeas.resourceUid === body.resourceUid &&
@@ -7023,13 +7271,36 @@ function startHost(config) {
             sendProblem(res, "idempotency-conflict", "measurementId already recorded with a different payload");
             return;
           }
-          const existingAlw = existingRec && Object.hasOwn(state.allowances, existingRec.allowanceId)
-            ? state.allowances[existingRec.allowanceId]
-            : null;
-          if (existingRec && existingAlw) {
-            const { recordedAtMs: _ignored, ...wireRec } = existingRec;
-            sendJson(res, 200, { usageRecord: wireRec, allowance: formatAllowance(existingAlw, null), deduplicated: true });
-            return;
+          if (existingRecs.length > 1) {
+            const wireRecs = existingRecs.map(({ recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...w }) => w);
+            const lastRec = existingRecs[existingRecs.length - 1];
+            const lastAlw = Object.hasOwn(state.allowances, lastRec.allowanceId)
+              ? state.allowances[lastRec.allowanceId]
+              : null;
+            const touchedAlws = [];
+            for (const u of existingRecs) {
+              const a = state.allowances[u.allowanceId];
+              if (a && !touchedAlws.includes(a)) touchedAlws.push(a);
+            }
+            if (lastAlw) {
+              sendJson(res, 200, {
+                usageRecord: wireRecs[wireRecs.length - 1],
+                allowance: formatAllowance(lastAlw, null),
+                usageRecords: wireRecs,
+                allowances: touchedAlws.map((a) => formatAllowance(a, null)),
+                deduplicated: true,
+              });
+              return;
+            }
+          } else {
+            const existingAlw = existingRec && Object.hasOwn(state.allowances, existingRec.allowanceId)
+              ? state.allowances[existingRec.allowanceId]
+              : null;
+            if (existingRec && existingAlw) {
+              const { recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...wireRec } = existingRec;
+              sendJson(res, 200, { usageRecord: wireRec, allowance: formatAllowance(existingAlw, null), deduplicated: true });
+              return;
+            }
           }
         }
 
@@ -7060,7 +7331,280 @@ function startHost(config) {
           }
         }
 
-        // Attribute to binding segment & Offering snapshot active during half-open [periodStart, periodEnd)
+        const history = Array.isArray(r.bindingHistory) && r.bindingHistory.length > 0
+          ? r.bindingHistory
+          : (r.offeringSnapshot
+            ? [{ allowanceId: r.settlement?.allowanceId ?? null, offeringSnapshot: r.offeringSnapshot, startMs: 0, endMs: null }]
+            : []);
+        const overlappingBindings = [];
+        if (pEndMs > pStartMs && history.length > 0 && pStartMs >= history[0].startMs) {
+          for (const seg of history) {
+            const segEnd = seg.endMs === null ? Infinity : seg.endMs;
+            const ovStart = Math.max(pStartMs, seg.startMs);
+            const ovEnd = Math.min(pEndMs, segEnd);
+            if (ovEnd > ovStart) {
+              overlappingBindings.push({ seg, startMs: ovStart, endMs: ovEnd });
+            }
+          }
+        }
+
+        // Multi-binding single-interval allocation (settlement.md §2, §6) when allowanceId is omitted
+        // and [periodStart, periodEnd) crosses one or more /billing switch boundaries.
+        if (body.allowanceId === undefined && pEndMs > pStartMs && overlappingBindings.length > 1) {
+          const totalDurationMs = BigInt(pEndMs - pStartMs);
+          const qty = BigInt(qtyStr);
+          const activePieces = [];
+          let anyStopped = false;
+
+          for (const ov of overlappingBindings) {
+            const seg = ov.seg;
+            if (seg.allowanceId === null) {
+              // Unbound "free" segment: non-billable tariff boundary
+              continue;
+            }
+            const alw = state.allowances[seg.allowanceId];
+            if (!alw) {
+              sendProblem(res, "not-found", "Allowance not found");
+              return;
+            }
+            if (alw.status === "pending") {
+              sendProblem(res, "allowance-state-conflict", "Cannot record usage on pending Allowance");
+              return;
+            }
+            const stoppedList = [];
+            if (Array.isArray(alw.stoppedIntervals)) {
+              for (const iv of alw.stoppedIntervals) {
+                stoppedList.push({ startMs: iv.startMs, endMs: iv.endMs });
+              }
+            }
+            if (alw.stoppedAtMs !== null) {
+              stoppedList.push({ startMs: alw.stoppedAtMs, endMs: Infinity });
+            }
+            const activeSubs = subtractStoppedWindows(ov.startMs, ov.endMs, stoppedList);
+            let subDurSum = 0;
+            for (const sub of activeSubs) subDurSum += sub.endMs - sub.startMs;
+            if (subDurSum < ov.endMs - ov.startMs) {
+              anyStopped = true;
+            }
+            if (activeSubs.length === 0) {
+              continue;
+            }
+            if (alw.status === "closed") {
+              sendProblem(res, "allowance-state-conflict", "Cannot record usage on closed Allowance");
+              return;
+            }
+            const offSnap = seg.offeringSnapshot;
+            const comp = offSnap.components.find((c) => c.id === body.componentId && c.kind === "metered");
+            if (!comp) {
+              continue;
+            }
+            for (const sub of activeSubs) {
+              activePieces.push({
+                seg,
+                alw,
+                offSnap,
+                comp,
+                startMs: sub.startMs,
+                endMs: sub.endMs,
+                durMs: BigInt(sub.endMs - sub.startMs),
+                subQty: 0n,
+                rawScaled: 0n,
+              });
+            }
+          }
+
+          if (activePieces.length === 0) {
+            if (anyStopped) {
+              sendProblem(res, "allowance-state-conflict", "Metered interval falls entirely within stopped Allowance periods");
+            } else {
+              sendProblem(res, "invalid-spec", "Metered component not found on Resource Offering for that interval");
+            }
+            return;
+          }
+
+          // Partition quantity proportionally by elapsed ms, assigning remainder to the latest active segment
+          let activeDurMs = 0n;
+          for (const p of activePieces) activeDurMs += p.durMs;
+          const totalBillableQty = activeDurMs === totalDurationMs
+            ? qty
+            : (qty * activeDurMs) / totalDurationMs;
+          let allocatedQty = 0n;
+          for (let i = 0; i < activePieces.length - 1; i += 1) {
+            const sq = (qty * activePieces[i].durMs) / totalDurationMs;
+            activePieces[i].subQty = sq;
+            allocatedQty += sq;
+          }
+          activePieces[activePieces.length - 1].subQty = totalBillableQty - allocatedQty;
+
+          // Group consecutive adjacent active segments that share the exact same Offering (id, revision)
+          // into contiguous tariff runs; tariff changes or stop gaps partition into independent runs.
+          const tariffRuns = [];
+          for (const piece of activePieces) {
+            const curRun = tariffRuns[tariffRuns.length - 1];
+            const prev = curRun ? curRun[curRun.length - 1] : null;
+            if (
+              prev &&
+              prev.endMs === piece.startMs &&
+              prev.offSnap.id === piece.offSnap.id &&
+              prev.offSnap.revision === piece.offSnap.revision
+            ) {
+              curRun.push(piece);
+            } else {
+              tariffRuns.push([piece]);
+            }
+          }
+
+          for (const run of tariffRuns) {
+            const offSnap = run[0].offSnap;
+            const comp = run[0].comp;
+            const unitQty = BigInt(comp.unitQuantity);
+            const unitPriceScaled = parseDecimal(comp.unitPrice);
+            const billingPrecision = Number.isInteger(offSnap.billingPrecision) && offSnap.billingPrecision >= 0 && offSnap.billingPrecision <= 8
+              ? offSnap.billingPrecision
+              : 8;
+            const factor = 10n ** BigInt(8 - billingPrecision);
+            const denom = unitQty * factor;
+            const ceilRun = (q) => (
+              q === 0n || unitPriceScaled === 0n
+                ? 0n
+                : ((q * unitPriceScaled + denom - 1n) / denom) * factor
+            );
+
+            if (run.length === 1) {
+              const p = run[0];
+              let prevBucketQty = 0n;
+              for (const u of state.usageRecords) {
+                if (
+                  u.kind === "metered" &&
+                  u.allowanceId === p.alw.id &&
+                  u.resourceUid === r.uid &&
+                  u.componentId === comp.id &&
+                  parseRfc3339Utc(u.periodStart) === p.startMs &&
+                  parseRfc3339Utc(u.periodEnd) === p.endMs
+                ) {
+                  prevBucketQty += BigInt(u.quantity || "0");
+                }
+              }
+              const prevCeil = ceilRun(prevBucketQty);
+              const nextCeil = ceilRun(prevBucketQty + p.subQty);
+              p.rawScaled = nextCeil > prevCeil ? nextCeil - prevCeil : 0n;
+            } else {
+              // Cumulative multi-reading single-interval ceil over full run quantity,
+              // floor-at-billingPrecision for earlier bindings and exact residual to latest binding,
+              // charging ONLY the exact delta over previously recorded segment charges (zero double-rounding!)
+              let cumRunQty = 0n;
+              const segStates = run.map((p) => {
+                let prevSegQty = 0n;
+                let prevSegCharged = 0n;
+                for (const u of state.usageRecords) {
+                  if (
+                    u.kind === "metered" &&
+                    u.allowanceId === p.alw.id &&
+                    u.resourceUid === r.uid &&
+                    u.componentId === comp.id &&
+                    parseRfc3339Utc(u.periodStart) === p.startMs &&
+                    parseRfc3339Utc(u.periodEnd) === p.endMs
+                  ) {
+                    prevSegQty += BigInt(u.quantity || "0");
+                    prevSegCharged += u.preCapScaled !== undefined ? BigInt(u.preCapScaled) : parseDecimal(u.amount);
+                  }
+                }
+                const cumSegQty = prevSegQty + p.subQty;
+                cumRunQty += cumSegQty;
+                return { piece: p, prevSegQty, prevSegCharged, cumSegQty };
+              });
+
+              const cumRunCeil = ceilRun(cumRunQty);
+              const prevRunCharged = segStates.reduce((acc, st) => acc + st.prevSegCharged, 0n);
+              let runDeltaRemaining = cumRunCeil > prevRunCharged ? cumRunCeil - prevRunCharged : 0n;
+              const cumTotalUnits = cumRunCeil / factor;
+              let allocatedUnits = 0n;
+              for (let j = 0; j < segStates.length; j += 1) {
+                const st = segStates[j];
+                let targetUnits;
+                if (j < segStates.length - 1) {
+                  targetUnits = cumRunQty === 0n || cumTotalUnits === 0n
+                    ? 0n
+                    : (cumTotalUnits * st.cumSegQty) / cumRunQty;
+                  allocatedUnits += targetUnits;
+                } else {
+                  targetUnits = cumTotalUnits - allocatedUnits;
+                }
+                const cumSegTarget = targetUnits * factor;
+                if (j < segStates.length - 1) {
+                  const want = cumSegTarget > st.prevSegCharged ? cumSegTarget - st.prevSegCharged : 0n;
+                  const grant = want < runDeltaRemaining ? want : runDeltaRemaining;
+                  st.piece.rawScaled = grant;
+                  runDeltaRemaining -= grant;
+                } else {
+                  st.piece.rawScaled = runDeltaRemaining;
+                }
+              }
+            }
+          }
+
+          const createdRecs = [];
+          const touchedAllowances = [];
+          for (const p of activePieces) {
+            const alw = p.alw;
+            const avail = allowanceAvailableScaled(alw);
+            const exceeded = p.rawScaled > avail;
+            const chargeScaled = exceeded ? avail : p.rawScaled;
+            alw.chargedScaled = (BigInt(alw.chargedScaled) + chargeScaled).toString();
+            const usgId = `usg-${padSeq(state.nextUsageSeq++)}`;
+            const rec = {
+              id: usgId,
+              allowanceId: alw.id,
+              resourceUid: r.uid,
+              operationId: null,
+              offering: { id: p.offSnap.id, revision: p.offSnap.revision },
+              kind: "metered",
+              componentId: p.comp.id,
+              meter: p.comp.meter,
+              quantity: p.subQty.toString(),
+              periodStart: p.startMs === pStartMs ? body.periodStart : toIso(p.startMs),
+              periodEnd: p.endMs === pEndMs ? body.periodEnd : toIso(p.endMs),
+              asset: alw.asset,
+              amount: formatDecimal(chargeScaled),
+              preCapScaled: p.rawScaled.toString(),
+              recordedAt: nowIso(),
+              recordedAtMs: state.nowMs,
+            };
+            state.usageRecords.push(rec);
+            createdRecs.push(rec);
+            if (alw.status === "active" && p.rawScaled > 0n && exceeded && allowanceAvailableScaled(alw) === 0n) {
+              alw.status = "exhausted";
+              alw.stoppedAtMs = state.nowMs;
+              applyExitProtectionToBoundResources(alw, state.nowMs);
+            }
+            if (!touchedAllowances.includes(alw)) {
+              touchedAllowances.push(alw);
+            }
+          }
+
+          state.recordedMeasurements[measurementId] = {
+            usageRecordId: createdRecs[0].id,
+            usageRecordIds: createdRecs.map((u) => u.id),
+            resourceUid: body.resourceUid,
+            componentId: body.componentId,
+            periodStart: body.periodStart,
+            periodEnd: body.periodEnd,
+            quantity: qtyStr,
+          };
+
+          saveHostState();
+          const wireRecs = createdRecs.map(({ recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...w }) => w);
+          const lastAlw = activePieces[activePieces.length - 1].alw;
+          sendJson(res, 200, {
+            usageRecord: wireRecs[wireRecs.length - 1],
+            allowance: formatAllowance(lastAlw, null),
+            usageRecords: wireRecs,
+            allowances: touchedAllowances.map((a) => formatAllowance(a, null)),
+          });
+          return;
+        }
+
+        // Single-binding / explicit-allowanceId path: attribute to binding segment active during half-open [periodStart, periodEnd)
         const requestedAlwId = body.allowanceId !== undefined ? body.allowanceId : undefined;
         const segRes = findBindingSegmentForInterval(r, pStartMs, pEndMs, requestedAlwId);
         if (!segRes.ok) {
@@ -7157,6 +7701,7 @@ function startHost(config) {
           periodEnd: body.periodEnd,
           asset: alw.asset,
           amount: formatDecimal(chargeScaled),
+          preCapScaled: rawScaled.toString(),
           recordedAt: nowIso(),
           recordedAtMs: state.nowMs,
         };
@@ -7179,7 +7724,7 @@ function startHost(config) {
         }
 
         saveHostState();
-        const { recordedAtMs: _ignored, ...wireRec } = rec;
+        const { recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...wireRec } = rec;
         sendJson(res, 200, { usageRecord: wireRec, allowance: formatAllowance(alw, null) });
         return;
       }
@@ -7241,6 +7786,10 @@ function startHost(config) {
           ? 0n
           : (subtotal * taxRateScaled + SCALE - 1n) / SCALE;
         const total = subtotal + taxScaled;
+        if (taxScaled > MAX_DECIMAL_SCALED || total > MAX_DECIMAL_SCALED) {
+          sendProblem(res, "invalid-request", "Computed billing cycle tax or total exceeds DecimalAmount bounds");
+          return;
+        }
 
         alw.cycleSeq = (alw.cycleSeq || 0) + 1;
         const newBilledSubtotal = alreadySubtotal + subtotal;
@@ -7381,6 +7930,14 @@ function startHost(config) {
           }
           const openAmt = BigInt(att.amountScaled);
           const total = openAmt + taxScaled;
+          if (
+            openAmt > MAX_ALLOWANCE_SCALED ||
+            total > MAX_DECIMAL_SCALED ||
+            principalActiveAvailableScaled(alw.owner, alw.asset) + openAmt > MAX_DECIMAL_SCALED
+          ) {
+            sendProblem(res, "invalid-spec", "Checkout confirmation total exceeds DecimalAmount bounds");
+            return;
+          }
           att.status = "confirmed";
           extendIdempotencyRetentionForAttempt(att.attemptId);
           alw.status = "active";
@@ -7432,14 +7989,31 @@ function startHost(config) {
           }
           const addAmt = BigInt(att.amountScaled);
           const total = addAmt + taxScaled;
+          const nextMax = BigInt(alw.maxScaled) + addAmt;
+          const nextTotalTax = BigInt(alw.totalTaxScaled || "0") + taxScaled;
+          const nextSummaryAvail =
+            principalActiveAvailableScaled(alw.owner, alw.asset) +
+            (alw.status === "active" ? addAmt : allowanceAvailableScaled(alw) + addAmt);
+          if (
+            nextMax > MAX_ALLOWANCE_SCALED ||
+            total > MAX_DECIMAL_SCALED ||
+            nextTotalTax > MAX_DECIMAL_SCALED ||
+            nextMax + nextTotalTax > MAX_DECIMAL_SCALED ||
+            nextSummaryAvail > MAX_DECIMAL_SCALED
+          ) {
+            sendProblem(res, "invalid-spec", "Top-up confirmation total exceeds DecimalAmount bounds");
+            return;
+          }
           att.status = "confirmed";
           extendIdempotencyRetentionForAttempt(att.attemptId);
-          alw.maxScaled = (BigInt(alw.maxScaled) + addAmt).toString();
+          alw.maxScaled = nextMax.toString();
           alw.prepaidTaxScaled = (BigInt(alw.prepaidTaxScaled || "0") + taxScaled).toString();
-          alw.totalTaxScaled = (BigInt(alw.totalTaxScaled || "0") + taxScaled).toString();
+          alw.totalTaxScaled = nextTotalTax.toString();
           if (att.extendSeconds > 0 && alw.windowExpiresAtMs !== null) {
-            alw.windowSeconds += att.extendSeconds;
             alw.windowExpiresAtMs += att.extendSeconds * 1000;
+            alw.windowSeconds = alw.windowStartedAtMs !== null
+              ? Math.round((alw.windowExpiresAtMs - alw.windowStartedAtMs) / 1000)
+              : (alw.windowSeconds || 0) + att.extendSeconds;
           }
           alw.pendingTopUp = null;
           alw.nextAction = null;

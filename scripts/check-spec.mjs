@@ -74,9 +74,9 @@ function extractProseStatus(markdown) {
   const head = markdown.split(/\r?\n/u).slice(0, 12).join("\n");
   const m = /^Status:\s*([^\n.]+)/mu.exec(head);
   if (!m) return null;
-  const line = m[1].toLowerCase();
-  if (line.includes("draft")) return "draft";
-  if (line.includes("frozen") || line.includes("stable")) return "frozen";
+  const line = m[1].trim();
+  if (/^(?:editor's\s+)?draft\b/iu.test(line)) return "draft";
+  if (/^(?:frozen|stable)\b/iu.test(line)) return "frozen";
   return null;
 }
 
@@ -90,37 +90,60 @@ export function validateFreezeTransition(previousManifest, currentManifest) {
     if (!prev) continue;
     const prevHistory = Array.isArray(prev.history) ? prev.history : [];
     const currHistory = Array.isArray(curr.history) ? curr.history : [];
-    for (const digest of prevHistory) {
-      if (!currHistory.includes(digest)) {
-        problems.push(`${FREEZE_PATH}: entry ${curr.path} dropped historical digest ${digest}`);
+    if (currHistory.length < prevHistory.length) {
+      problems.push(
+        `${FREEZE_PATH}: entry ${curr.path} dropped historical digests (prev=${prevHistory.length}, curr=${currHistory.length})`,
+      );
+    } else {
+      for (let i = 0; i < prevHistory.length; i++) {
+        if (currHistory[i] !== prevHistory[i]) {
+          problems.push(
+            `${FREEZE_PATH}: entry ${curr.path} altered or reordered history at index ${i} (expected ${prevHistory[i]}, got ${currHistory[i]})`,
+          );
+          break;
+        }
       }
     }
     if (prev.status === "frozen") {
       if (curr.status !== "frozen") {
         problems.push(`${FREEZE_PATH}: frozen entry ${curr.path} cannot regress from "frozen" to "${curr.status}"`);
       }
-      if (prev.sha256 && curr.sha256 !== prev.sha256 && !currHistory.includes(prev.sha256)) {
-        problems.push(
-          `${FREEZE_PATH}: frozen entry ${curr.path} changed digest without recording prior digest ${prev.sha256} in history`,
-        );
+      if (prev.sha256 && curr.sha256 !== prev.sha256) {
+        const expectedIndex = prevHistory.length;
+        if (currHistory.length <= expectedIndex || currHistory[expectedIndex] !== prev.sha256) {
+          problems.push(
+            `${FREEZE_PATH}: frozen entry ${curr.path} changed digest without appending prior digest ${prev.sha256} to history`,
+          );
+        }
       }
     }
   }
   return problems;
 }
 
-function readHeadFreezeManifest(rootDir) {
-  if (!existsSync(join(rootDir, ".git"))) return null;
-  const res = spawnSync("git", ["show", `HEAD:${FREEZE_PATH}`], { cwd: rootDir, encoding: "utf8" });
-  if (res.status !== 0 || !res.stdout) return null;
+function readGitFreezeManifest(rootDir, baseRef) {
+  if (!existsSync(join(rootDir, ".git"))) {
+    return baseRef ? { error: `cannot read --base ${baseRef}: no .git directory in ${rootDir}` } : { manifest: null };
+  }
+  const ref = baseRef || "HEAD";
+  const res = spawnSync("git", ["show", `${ref}:${FREEZE_PATH}`], { cwd: rootDir, encoding: "utf8" });
+  if (res.status !== 0 || !res.stdout) {
+    if (baseRef) {
+      return { error: `cannot read ${FREEZE_PATH} at --base ${baseRef} (${(res.stderr || "").trim() || "not found"})` };
+    }
+    return { manifest: null };
+  }
   try {
-    return JSON.parse(res.stdout);
-  } catch {
-    return null;
+    return { manifest: JSON.parse(res.stdout) };
+  } catch (err) {
+    if (baseRef) {
+      return { error: `invalid JSON in ${FREEZE_PATH} at --base ${baseRef} (${err.message})` };
+    }
+    return { manifest: null };
   }
 }
 
-export function validateFreezeManifest(rootDir) {
+export function validateFreezeManifest(rootDir, { baseRef = null } = {}) {
   const problems = [];
   const fullFreezePath = join(rootDir, FREEZE_PATH);
   if (!existsSync(fullFreezePath)) {
@@ -168,7 +191,9 @@ export function validateFreezeManifest(rootDir) {
       problems.push(`${FREEZE_PATH}: digest mismatch for ${expectedPath} (manifest=${entry.sha256}, actual=${actual})`);
     }
     const proseStatus = extractProseStatus(raw.toString("utf8"));
-    if (proseStatus && VALID_FILE_STATUSES.has(entry.status) && proseStatus !== entry.status) {
+    if (!proseStatus) {
+      problems.push(`${FREEZE_PATH}: missing or unrecognized Status line in ${expectedPath}`);
+    } else if (VALID_FILE_STATUSES.has(entry.status) && proseStatus !== entry.status) {
       problems.push(`${FREEZE_PATH}: status mismatch for ${expectedPath} (manifest=${entry.status}, prose=${proseStatus})`);
     }
   }
@@ -178,9 +203,11 @@ export function validateFreezeManifest(rootDir) {
       problems.push(`${FREEZE_PATH}: settlement.md cannot be frozen while Core files remain draft (${unfrozenCore.join(", ")})`);
     }
   }
-  const headManifest = readHeadFreezeManifest(rootDir);
-  if (headManifest) {
-    problems.push(...validateFreezeTransition(headManifest, manifest));
+  const baseRead = readGitFreezeManifest(rootDir, baseRef);
+  if (baseRead.error) {
+    problems.push(`${FREEZE_PATH}: ${baseRead.error}`);
+  } else if (baseRead.manifest) {
+    problems.push(...validateFreezeTransition(baseRead.manifest, manifest));
   }
   return problems;
 }
@@ -462,10 +489,10 @@ export function checkRedirects(rootDir) {
   return problems;
 }
 
-export function runSpecChecks(rootDir) {
+export function runSpecChecks(rootDir, { baseRef = null } = {}) {
   const files = collectMarkdownFiles(rootDir);
   return [
-    ...validateFreezeManifest(rootDir),
+    ...validateFreezeManifest(rootDir, { baseRef }),
     ...checkNormativeNeutrality(rootDir),
     ...checkKeywordHygiene(rootDir),
     ...checkMarkdownLinks(rootDir, files),
@@ -476,7 +503,19 @@ export function runSpecChecks(rootDir) {
 
 if (import.meta.main) {
   const rootDir = process.cwd();
-  const problems = runSpecChecks(rootDir);
+  let baseRef = process.env.TAKOFORM_FREEZE_BASE || null;
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--base" && i + 1 < argv.length) {
+      baseRef = argv[++i];
+    } else if (argv[i].startsWith("--base=")) {
+      baseRef = argv[i].slice("--base=".length);
+    } else {
+      console.error(`check-spec: unknown argument ${argv[i]}`);
+      process.exit(2);
+    }
+  }
+  const problems = runSpecChecks(rootDir, { baseRef });
   if (problems.length > 0) {
     for (const p of problems) console.error(`check-spec: ${p}`);
     process.exit(1);

@@ -40,15 +40,19 @@ Query parameters follow standard URL query parsing compatible with
 produces `invalid-request`).
 
 A Host supporting browser Clients MAY handle CORS preflight `OPTIONS` requests
-(carrying `Origin` and `Access-Control-Request-Method`) without authentication
-and without target lookup (never disclosing whether a Resource, Operation,
-Allowance, or session exists), responding `204` for permitted origins (never
-reflecting arbitrary origins with `Access-Control-Allow-Credentials: true`),
-allowing `Authorization`, `Content-Type`, `Idempotency-Key`,
-`Expected-Generation` (and `Payment-Credential` when used), emitting
-`Vary: Origin` on cacheable public responses whenever CORS is enabled, and
-sending `Access-Control-Expose-Headers: Retry-After` along with CORS headers on
-responses (including discovery, public catalogs, `202`, and error responses).
+(carrying `Origin` and non-empty `Access-Control-Request-Method`) without
+authentication and without target lookup (never disclosing whether a Resource,
+Operation, Allowance, or session exists), responding `204` for permitted
+origins (never reflecting arbitrary origins with
+`Access-Control-Allow-Credentials: true`), allowing applicable methods (`GET`,
+`POST`, `PUT`, `DELETE`, `OPTIONS`) and required request headers
+(`Authorization`, `Content-Type`, `Idempotency-Key`, `Expected-Generation`, and
+any headers required by advertised authentication schemes or profiles such as
+`DPoP` or `Payment-Credential`), emitting `Vary: Origin` on cacheable public
+responses whenever CORS is enabled, and sending `Access-Control-Expose-Headers`
+covering `Retry-After` (plus any scheme-required response headers such as
+`DPoP-Nonce`) along with CORS headers on responses (including discovery, public
+catalogs, `202`, and error responses).
 
 ### 1.2 Routes
 
@@ -78,29 +82,44 @@ routes with `not-found` (`404`).
 Core route request and response bodies are UTF-8 JSON [RFC8259] (profile routes
 and `{root}/ext/...` extension routes follow these rules unless the profile or
 extension explicitly defines binary or streaming media types and separate size
-limits; transport/origin checks, [Section 1.4](#14-header-fields) caching rules,
-`{root}` credential scoping, and Principal isolation apply to every route under
-`{root}`). A request body is present if decoded content has at least one octet;
-empty content (`Content-Length: 0`) is treated as no body.
+limits; any extension defining non-JSON state-changing routes MUST define
+request equivalence over relevant media-type parameters and payload octets or a
+collision-resistant cryptographic digest plus replay behavior under Core
+`Idempotency-Key` scoping and visibility rules; transport/origin checks,
+[Section 1.4](#14-header-fields) caching rules, `{root}` credential scoping,
+and Principal isolation apply to every route under `{root}`). A request body is
+present if decoded content has at least one octet; empty content
+(`Content-Length: 0`) is treated as no body.
 
-- A request carrying a body MUST use `Content-Type: application/json` (optional
-  `charset=utf-8` parameter allowed, matched case-insensitively). Other media
-  types on a body-requiring route or request with a body MUST fail with HTTP
-  `415 Unsupported Media Type`.
-- Bodies exceeding `limits.maxRequestBytes` MUST fail with HTTP `413 Content Too Large`.
-- Routes that take no body MUST reject a present body with `invalid-request`.
-  Routes requiring a JSON body MUST reject an absent body with `invalid-request`.
+- Declared request lengths exceeding `limits.maxRequestBytes` MUST be rejected
+  early with HTTP `413 Content Too Large`, and streamed bodies exceeding
+  `limits.maxRequestBytes` MUST fail with `413` while streaming before JSON
+  parsing or side effects.
+- Routes that take no body MUST reject a present body with `invalid-request`
+  (`400`) ahead of media-type and content-encoding checks.
+- On body-accepting routes, an absent body on a body-requiring route MUST fail
+  with `invalid-request` (`400`) ahead of media-type checks; any present body
+  MUST use `Content-Type: application/json` (optional `charset=utf-8` parameter
+  allowed, matched case-insensitively) and supported content encoding, failing
+  with HTTP `415 Unsupported Media Type` otherwise.
 - After authentication ([Section 10.2](#102-order-of-evaluation)), a Host MUST
-  reject malformed UTF-8 JSON or a non-object JSON root with `invalid-request`.
+  reject malformed UTF-8 JSON, a non-object JSON root, or duplicate decoded
+  object member names at any nesting depth with `invalid-request` (`400`).
   Validation, authorization, execution, and idempotency MUST use the same
   parsed JSON object.
-- A Host MUST reject unknown top-level members in request objects with
-  `invalid-request` (extension members live inside `extensions`; enabled
-  profile members live inside that profile's top-level `<profile>` object).
-  Unknown or repeated query parameters MUST fail with `invalid-request`.
+- A Host MUST reject unknown top-level members in request objects (including
+  members for disabled profiles such as `settlement` when
+  `Discovery.settlement` is absent) and missing or syntactically malformed Core
+  envelope members (such as missing `name`, non-`ExactUrl` `form`, non-object
+  `spec`, or non-boolean `force`) with `invalid-request` (`400`); Form-defined
+  `spec` and `privateInputs` content violations fail with `invalid-spec`
+  (`422`). Extension members live inside `extensions`; enabled profile members
+  live inside that profile's top-level `<profile>` object. Unknown or repeated
+  query parameters MUST fail with `invalid-request`.
 - Successful responses with a body MUST use `Content-Type: application/json`.
   Error responses MUST use `Content-Type: application/problem+json`
-  ([Section 10](#10-errors)).
+  ([Section 10](#10-errors)). Responses to `HEAD` omit message bodies per
+  [RFC9110].
 
 ### 1.4 Header fields
 
@@ -110,7 +129,7 @@ empty content (`Content-Length: 0`) is treated as no body.
 | `Expected-Generation` | [Section 5.4](#54-update) | Required on Resource `PUT`, `DELETE`, and profile routes that require it |
 | `Retry-After` | [RFC9110], [RFC6585] | Required (`delay-seconds`) on `202` and `429`; optional on `503` |
 | `Cache-Control` | [RFC9111] | `no-store` on all non-public responses |
-| `Authorization`, `WWW-Authenticate` | [RFC9110], [Section 3](#3-authentication-identity-and-direct-login) | Principal authentication (standard schemes such as `Bearer`, `DPoP`, or `Signature` [RFC9421]) |
+| `Authorization`, `WWW-Authenticate` | [RFC9110], [Section 3](#3-authentication-identity-and-direct-login) | Principal authentication (standard schemes such as `Bearer` or `DPoP`; HTTP Message Signatures [RFC9421] use separate `Signature` and `Signature-Input` headers alongside any named scheme) |
 | `Allow` | [RFC9110] | Required on `405` responses |
 
 A Host MUST send `Cache-Control: no-store` on every response except
@@ -364,8 +383,10 @@ Routes when `Discovery.login` is `true` (every response MUST include
 Credential hygiene and recovery:
 
 - Every `credential.token` MUST have at least 256 bits of cryptographic
-  entropy; the Host MUST store only a cryptographic hash or keyed digest (never
-  plaintext) and MUST NOT log `pollSecret` or `credential.token`.
+  entropy and use Bearer-safe token characters (`^[A-Za-z0-9._~+/-]+=*$`,
+  minimum 32 characters, no whitespace or control characters); the Host MUST
+  store only a cryptographic hash or keyed digest (never plaintext) and MUST
+  NOT log `pollSecret` or `credential.token`.
 - Revoking one or all sessions MUST NOT delete or alter the Principal's
   Resources or Settlement records. If a Client loses a token or revokes its
   session, it recovers access to the same Principal via `POST {root}/login`.
@@ -464,7 +485,7 @@ type CreateResource = {
   clientReference?: string;
   spec: Record<string, unknown>;
   privateInputs?: Record<string, string>;
-  settlement?: Record<string, unknown>;
+  // profile members (such as `settlement`) are accepted only when enabled in Discovery
   extensions?: Record<ExactUrl, unknown>;
 };
 ```
@@ -529,7 +550,7 @@ type UpdateResource = {
   spec: Record<string, unknown>;
   privateInputs?: Record<string, string>;
   force?: boolean;
-  settlement?: Record<string, unknown>;
+  // profile members (such as `settlement`) are accepted only when enabled in Discovery
   extensions?: Record<ExactUrl, unknown>;
 };
 ```
@@ -537,7 +558,12 @@ type UpdateResource = {
 `Expected-Generation` MUST match `^[1-9][0-9]{0,14}$` (missing or malformed
 produces `invalid-request` `400`; mismatch against `Resource.generation`
 produces `generation-mismatch` `412`). Routes that do not require
-`Expected-Generation` MUST ignore it.
+`Expected-Generation` MUST ignore it. After target visibility/authorization,
+body-reference visibility, and registered `Idempotency-Key` handling
+([Section 10.2](#102-order-of-evaluation)), the Host MUST evaluate
+`Expected-Generation` (`412 generation-mismatch`) before profile preconditions
+such as Settlement `expectedOffering` (`409 offering-changed`), and evaluate
+both before safe no-op `204` detection.
 
 - `Resource.form` is immutable. If `FormSupport.update` is `false`, or if any
   immutable `spec` member differs from `confirmed.spec` (or `Resource.spec`
@@ -602,16 +628,18 @@ nested, or array-item paths; extra members inside a reference object produce
 
 A live Resource's live references include all references in `confirmed.spec`
 (when non-null), all references in `Resource.spec` while `phase` is `"pending"`
-or `"deleting"`, and any unresolved references from a prior failed action
-(`phase: "error"` with `effect: "partial"` or `"unknown"`) until target
-reconciliation or a subsequent succeeded action establishes that the execution
-target no longer uses them. When `phase` is `"error"` with `effect: "none"`
-and all execution is fenced, unconfirmed references in `Resource.spec` MUST NOT
-remain locked as live references. Live references prevent deleting the target
-(`dependency-conflict`) and bind to `uid`, never redirecting if a released
-`name` is reused. Hosts MUST serialize reference acceptance against concurrent
-deletion and reference updates within the Principal's namespace so the
-committed reference graph stays acyclic.
+or `"deleting"`, and any unresolved references tracked from prior failed
+actions (`phase: "error"` with `effect: "partial"` or `"unknown"`) until target
+reconciliation or a subsequent succeeded action positively establishes that the
+execution target no longer uses them. Hosts MUST track unresolved references
+per action: when a fenced action fails with `effect: "none"`, it MUST release
+only unconfirmed references introduced solely by that action and MUST NOT
+release any earlier unresolved `"partial"` or `"unknown"` claim even if the
+retried action requested the same target. Live references prevent deleting the
+target (`dependency-conflict`) and bind to `uid`, never redirecting if a
+released `name` is reused. Hosts MUST serialize reference acceptance against
+concurrent deletion and reference updates within the Principal's namespace so
+the committed reference graph stays acyclic.
 
 ## 6. Operations
 
@@ -693,28 +721,38 @@ plain ASCII token matching `^[A-Za-z0-9._:-]{16,128}$` (`invalid-request`
 otherwise). Non-state-changing routes and `/login*` MUST ignore
 `Idempotency-Key`.
 
-Keys are scoped to `(Host, Principal)` across all routes. Two requests are the
-same request iff HTTP method, decoded route path, query parameter set,
-`Expected-Generation` (where required), parsed JSON body excluding
-`privateInputs`, and `privateInputs` presence/value all match.
+Keys are scoped to `(Host, Principal)` across all routes. For JSON routes, two
+requests are the same request iff HTTP method, decoded route path, query
+parameter set, `Expected-Generation` (where required), parsed JSON body
+excluding `privateInputs`, and `privateInputs` presence/value all match;
+non-JSON `{root}/ext/...` routes follow their extension's defined equivalence
+rules under the same key scope and visibility rules.
 
 When a request carries an in-flight or registered key for the Principal:
 
+- if the URI target does not exist (except for a registered `DELETE` key whose
+  resulting Operation remains readable by the calling Principal) or is no
+  longer readable by the calling Principal, respond `not-found` (`404`) before
+  revealing key-specific conflict or replay state;
 - if still in flight, either serialize or respond `idempotency-conflict` (`409`);
 - if registered and the calling Principal is no longer permitted to read the
   stored result, respond `not-found` (`404`) before checking body equality;
 - if any comparison element differs, or if `privateInputs` comparison material
   cannot be verified, respond `idempotency-conflict` (`409`, including
   `operationId` when readable) with no new effect;
-- if identical, replay the current outcome (`Operation` with `200`/`202` +
-  `Retry-After`, `204` for no-op `PUT`, or profile-defined replay) with no new
-  effect.
+- if identical, replay is a read of the stored outcome under the caller's
+  current read permissions (applying current field redactions such as profile
+  `nextAction: null` without requiring mutation permission for a replay, while
+  still requiring current mutation permission to initiate a new effect),
+  returning the current outcome (`Operation` with `200`/`202` + `Retry-After`,
+  `204` for no-op `PUT`, or profile-defined replay) with no new effect.
 
 Key registration and request acceptance MUST occur in one durable transaction.
 Rejected requests MUST NOT register their key. Registered keys and resulting
-Operations MUST be retained for at least `limits.replayWindowSeconds` after the
-later of acceptance and Operation completion (never discarding an active
-Operation's key).
+Operations (or profile asynchronous funding and close attempts) MUST be
+retained for at least `limits.replayWindowSeconds` after the later of
+acceptance and terminal completion (never discarding a key while an Operation
+or profile asynchronous attempt remains pending or closing).
 
 ## 8. Private inputs
 
@@ -723,8 +761,13 @@ Operation's key).
 - Any request carrying `privateInputs` (including `{}`) or requiring one via
   `spec` requires both `Discovery.privateInputs` and
   `FormSupport.privateInputs` to be `true` (otherwise `invalid-spec` `422`).
-- Non-string member values produce `invalid-request`; unknown or missing
-  required Form secret names produce `invalid-spec`.
+- Non-string member values produce `invalid-request`; unknown secret names or
+  missing required Form secret names produce `invalid-spec`. On `PUT`, required
+  secret presence MUST be validated against the effective secret set after
+  inheriting existing confirmed (or prior staged unconfirmed) secrets when
+  `privateInputs` is omitted, or after full replacement when `privateInputs` is
+  present, while preserving the raw omitted-versus-present distinction for
+  idempotency comparison.
 - Hosts MUST NOT return or log `privateInputs` in Resources, Operations,
   errors, or logs. For idempotency comparison, Hosts MUST distinguish omitted
   `privateInputs` from `{}` and store only a keyed comparison digest
@@ -737,8 +780,11 @@ Every list route returns `200` with `{ "items": T[], "nextCursor": string | null
 
 - Optional `limit` matches `^[1-9][0-9]{0,15}$` in `1..limits.maxPageSize`
   (defaults to `maxPageSize`; invalid produces `invalid-request`).
-- Optional `cursor` is opaque to Clients. Malformed, mismatched, or expired
-  cursors MUST produce `invalid-request`.
+- Optional `cursor` is opaque to Clients and MUST bind to route, visibility
+  context, sort order, and the normalized filter parameters. Clients MUST repeat
+  the same filter parameters alongside `cursor` on subsequent pages and MAY
+  change `limit`; malformed, expired, or filter-mismatched cursors MUST produce
+  `invalid-request` (`400`).
 - Filter query values that violate their declared type or enumeration MUST
   produce `invalid-request` (`400`).
 - Queries are live keyset traversals (not point-in-time snapshots), MUST filter
@@ -751,7 +797,8 @@ Every list route returns `200` with `{ "items": T[], "nextCursor": string | null
 
 ### 10.1 Problem responses
 
-Every error response uses [RFC9457] `Content-Type: application/problem+json`:
+Every error response uses [RFC9457] `Content-Type: application/problem+json`
+(with no message body on responses to `HEAD` per [RFC9110]):
 
 ```typescript
 type Problem = {
@@ -780,19 +827,23 @@ MUST NOT assume rejection; it retries with the same `Idempotency-Key` within
 
 A Host MUST preserve these four ordering invariants:
 
-1. Transport protection (`Host`/`Origin`) and `maxRequestBytes` (`413`) run
-   before reading or parsing request bodies.
+1. Transport protection (`Host`/`Origin`) and declared `maxRequestBytes`
+   (`413`) run before reading request bodies; streamed bodies exceeding
+   `maxRequestBytes` fail with `413` while reading before JSON parsing or side
+   effects.
 2. Authentication (`401 unauthenticated`) on protected routes (excluding
    optional CORS preflight `OPTIONS` per [Section 1.1](#11-http)) runs before
    JSON parsing, idempotency lookup, or target lookup.
-3. Syntactic framing checks (such as malformed `Idempotency-Key` or malformed
-   `Expected-Generation` where required) run before idempotency lookup, and
-   registered `Idempotency-Key` handling (`404` if unreadable, `409
-   idempotency-conflict`, or replay) runs before checking mutable target state
-   (`412 generation-mismatch`, `409 resource-busy`).
-4. Target visibility and authorization (`404 not-found`, `403 forbidden`,
-   `422 reference-not-found`) run before target-dependent state errors (`412
-   generation-mismatch`, `409 resource-busy`, `409 dependency-conflict`), and
+3. Syntactic framing checks (bodyless rejection `400`, media type `415`, JSON
+   and duplicate-key parsing `400`, malformed `Idempotency-Key` or malformed
+   `Expected-Generation` where required) run before idempotency lookup; URI
+   target visibility (`404`) runs before exposing key-specific conflict or
+   replay state, and registered `Idempotency-Key` handling runs before checking
+   mutable target state (`412 generation-mismatch`, `409 resource-busy`).
+4. Target visibility and authorization (`404 not-found`, `403 forbidden`) and
+   body-reference visibility (`422 reference-not-found`, `403 forbidden`) run
+   before target-dependent mutable state errors (`412 generation-mismatch`,
+   `409 resource-busy`, `409 dependency-conflict`, `409 offering-changed`), and
    rejected requests perform no business side effects and register no key.
 
 ## 11. Conformance test areas

@@ -36,4 +36,13 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Run the complete portable gate
-        run: bun run check
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$PR_BASE_SHA" ]; then
+            export TAKOFORM_FREEZE_BASE="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            export TAKOFORM_FREEZE_BASE="$PUSH_BEFORE_SHA"
+          fi
+          bun run check

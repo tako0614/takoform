@@ -185,7 +185,7 @@
       "id": "CORE-EXT-01",
       "class": "core",
       "section": "README.md#6-extensibility",
-      "text": "Discovery.extensions maps ExactUrl keys to objects, and requests naming an unadvertised extension in extensions are rejected with 422 invalid-spec."
+      "text": "Discovery.extensions maps ExactUrl keys to objects, extension-defined HTTP routes live under {root}/ext/... enforcing authentication and Principal isolation, requests naming an unadvertised extension in extensions are rejected with 422 invalid-spec, and PUT treats changed extensions as non-no-op."
     },
     {
       "id": "SETT-MON-01",
@@ -281,7 +281,7 @@
       "id": "SETT-EXIT-01",
       "class": "settlement",
       "section": "settlement.md#7-exit-protection",
-      "text": "Confirmed Resources (and creates accepted before stoppedAt that subsequently confirm) on exhausted/closing/closed Allowances expose Resource.settlement.exitDeadline >= max(stoppedAt, firstConfirmedAt) + exitGraceSeconds extended across blocking Operations, remain readable (?refresh=true), movable (/billing), and freely deletable until exitDeadline, resume paused compute automatically on /fund or /billing, and unconfirmed Resources receive zero exit grace past stoppedAt."
+      "text": "Confirmed Resources (and creates or recovery PUT updates accepted before stoppedAt that subsequently confirm) on exhausted/closing/closed Allowances expose Resource.settlement.exitDeadline >= max(stoppedAt, firstConfirmedAt) + exitGraceSeconds extended across blocking Operations and Host-imposed unavailability or throttled export delays, remain readable (?refresh=true), movable (/billing), and freely deletable until exitDeadline, resume paused compute automatically on /fund, hold-release reactivation, or /billing, and unconfirmed Resources receive zero exit grace past stoppedAt."
     }
   ]
 }

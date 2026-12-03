@@ -46,6 +46,7 @@ Host: cloud.example
 Authorization: Bearer tok_example
 Content-Type: application/json
 Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000001
+Content-Length: 182
 
 {
   "form": "https://forms.publisher.example/key-value-entry/1.0.0",
@@ -60,6 +61,7 @@ Operation record (or `202` with `Retry-After` if still `pending`):
 
 ```http
 HTTP/1.1 200 OK
+Date: Thu, 03 Dec 2026 12:01:01 GMT
 Content-Type: application/json
 Cache-Control: no-store
 
@@ -77,8 +79,10 @@ Cache-Control: no-store
 ```
 
 Updates carry a plain `Expected-Generation: 1` header; sending an unchanged
-normalized `spec` on an `idle` Resource returns `204 No Content` with zero new
-generation and zero charge (pass `force: true` for drift repair).
+normalized `spec` on an `idle` confirmed Resource whose Form supports updates,
+with no `privateInputs`, `force: true`, extension change, or profile change
+requested, returns `204 No Content` with zero new generation and zero charge
+(pass `force: true` for drift repair).
 
 ## Specification
 
