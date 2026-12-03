@@ -41,6 +41,7 @@ const IFACE_KV = "https://interfaces.publisher.example/kv-entry-reader/1.0.0";
 const IFACE_LINK = "https://interfaces.publisher.example/link-node/1.0.0";
 
 const METER_STORAGE = "https://meters.publisher.example/storage/byte-seconds/1.0.0";
+const EXT_RESOURCE_TAG = "https://extensions.publisher.example/resource-tag/1.0.0";
 
 const METHOD_CARD_CHECKOUT = "https://payment-methods.example/card-checkout/1.0.0";
 const METHOD_SHARED_CREDIT = "https://payment-methods.example/shared-credit/1.0.0";
@@ -193,6 +194,24 @@ const OFFERING_TEMPLATES = [
     ],
   },
   {
+    id: "kv-cent-metered",
+    form: FORM_KV,
+    pricing: "metered",
+    asset: "USD",
+    taxMode: "exclusive",
+    billingPrecision: 2,
+    exitGraceSeconds: 86400,
+    components: [
+      {
+        id: "storage",
+        kind: "metered",
+        meter: METER_STORAGE,
+        unitQuantity: "1000",
+        unitPrice: "0.007",
+      },
+    ],
+  },
+  {
     id: "kv-metered-only",
     form: FORM_KV,
     pricing: "metered",
@@ -291,6 +310,8 @@ function parseArgs(argv) {
     operationTimeoutSeconds: 600,
     execDelayMs: 50,
     tokensSpec: "tok-a=principal-a,tok-b=principal-b,tok-ro=principal-a:member-ro",
+    corsOriginsSpec: "",
+    enableFixtureExtension: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -345,6 +366,12 @@ function parseArgs(argv) {
       case "--tokens":
         opts.tokensSpec = val;
         break;
+      case "--cors-origins":
+        opts.corsOriginsSpec = val;
+        break;
+      case "--enable-fixture-extension":
+        opts.enableFixtureExtension = parseBoolFlag(flag, val);
+        break;
       default:
         throw new Error(`Unknown flag: ${flag}`);
     }
@@ -377,6 +404,25 @@ function parseArgs(argv) {
     }
   }
 
+  const corsOrigins = new Set();
+  if (opts.corsOriginsSpec.trim() !== "") {
+    for (const rawOrigin of opts.corsOriginsSpec.split(",")) {
+      const origin = rawOrigin.trim();
+      if (origin === "") continue;
+      let parsedOrigin;
+      try {
+        const u = new URL(origin);
+        parsedOrigin = u.origin;
+        if ((u.protocol !== "https:" && u.protocol !== "http:") || parsedOrigin !== origin) {
+          throw new Error("Origin mismatch");
+        }
+      } catch {
+        throw new Error(`Invalid --cors-origins entry: ${origin}`);
+      }
+      corsOrigins.add(parsedOrigin);
+    }
+  }
+
   const unauthenticated = tokens.size === 0;
   const login = opts.login === null ? !unauthenticated : opts.login;
   if (unauthenticated && login) {
@@ -386,6 +432,7 @@ function parseArgs(argv) {
   return {
     ...opts,
     tokens,
+    corsOrigins,
     unauthenticated,
     login,
   };
@@ -577,7 +624,60 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
-// Strict RFC 8259 JSON validator rejecting BOM, duplicate keys, and nesting > MAX_JSON_DEPTH
+const PARSED_JSON_META = new WeakMap();
+
+function parseExactJsonNumberLexeme(lex) {
+  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(lex);
+  if (!m) {
+    return { isExactNonNegSafeInt: false, canonical: lex };
+  }
+  const sign = m[1];
+  const intPart = m[2];
+  const fracPart = m[3] || "";
+  const expBig = m[4] ? BigInt(m[4]) : 0n;
+
+  const combined = intPart + fracPart;
+  let firstNonZero = 0;
+  while (firstNonZero < combined.length && combined.charCodeAt(firstNonZero) === 0x30) {
+    firstNonZero += 1;
+  }
+  if (firstNonZero === combined.length) {
+    return {
+      isExactNonNegSafeInt: sign === "",
+      canonical: "0",
+    };
+  }
+
+  let lastNonZero = combined.length - 1;
+  while (lastNonZero > firstNonZero && combined.charCodeAt(lastNonZero) === 0x30) {
+    lastNonZero -= 1;
+  }
+  const sig = combined.slice(firstNonZero, lastNonZero + 1);
+  const trailingZerosRemoved = BigInt(combined.length - 1 - lastNonZero);
+  const decimalShift = expBig - BigInt(fracPart.length) + trailingZerosRemoved;
+
+  const canonical = decimalShift >= 0n && BigInt(sig.length) + decimalShift <= 20n
+    ? `${sign}${sig}${"0".repeat(Number(decimalShift))}`
+    : `${sign}${sig}e${decimalShift.toString()}`;
+  let isExactNonNegSafeInt = false;
+  if (sign === "" && decimalShift >= 0n && BigInt(sig.length) + decimalShift <= 16n) {
+    const val = BigInt(sig) * (10n ** decimalShift);
+    if (val >= 0n && val <= 9007199254740991n) {
+      isExactNonNegSafeInt = true;
+    }
+  }
+  return { isExactNonNegSafeInt, canonical };
+}
+
+function isExactSpecIntegerField(obj, fieldName) {
+  if (!isPlainObject(obj) || !isSpecInteger(obj[fieldName])) return false;
+  const meta = PARSED_JSON_META.get(obj);
+  if (meta && meta.nonIntegerPaths.has(`/${fieldName}`)) return false;
+  return true;
+}
+
+// Strict RFC 8259 JSON validator rejecting BOM, duplicate keys, and nesting > MAX_JSON_DEPTH,
+// while tracking exact non-integer JSON number lexemes and exact mathematical canonical form.
 function parseStrictJsonObject(rawBuf) {
   if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) {
     return { ok: false, reason: "UTF-8 BOM is not allowed" };
@@ -591,6 +691,8 @@ function parseStrictJsonObject(rawBuf) {
 
   let i = 0;
   const n = text.length;
+  const nonIntegerPaths = new Set();
+  let topLevelCanonicalEntries = null;
 
   function skipWs() {
     while (i < n) {
@@ -640,7 +742,7 @@ function parseStrictJsonObject(rawBuf) {
     throw new Error("Unterminated string");
   }
 
-  function scanValue(depth) {
+  function scanValue(depth, ptr) {
     if (depth > MAX_JSON_DEPTH) {
       throw new Error("JSON nesting depth exceeded");
     }
@@ -651,9 +753,11 @@ function parseStrictJsonObject(rawBuf) {
       i += 1;
       skipWs();
       const keys = new Set();
+      const entries = [];
       if (i < n && text.charCodeAt(i) === 0x7d) {
         i += 1;
-        return;
+        if (depth === 0) topLevelCanonicalEntries = entries;
+        return "{}";
       }
       while (true) {
         skipWs();
@@ -665,13 +769,17 @@ function parseStrictJsonObject(rawBuf) {
         skipWs();
         if (i >= n || text.charCodeAt(i) !== 0x3a) throw new Error("Expected colon");
         i += 1;
-        scanValue(depth + 1);
+        const childPtr = `${ptr}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+        const valCanon = scanValue(depth + 1, childPtr);
+        entries.push([key, valCanon]);
         skipWs();
         if (i >= n) throw new Error("Unterminated object");
         const sep = text.charCodeAt(i);
         if (sep === 0x7d) {
           i += 1;
-          return;
+          entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          if (depth === 0) topLevelCanonicalEntries = entries;
+          return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${v}`).join(",")}}`;
         }
         if (sep !== 0x2c) throw new Error("Expected comma or closing brace");
         i += 1;
@@ -679,37 +787,49 @@ function parseStrictJsonObject(rawBuf) {
     } else if (c === 0x5b) {
       i += 1;
       skipWs();
+      const items = [];
       if (i < n && text.charCodeAt(i) === 0x5d) {
         i += 1;
-        return;
+        return "[]";
       }
+      let idx = 0;
       while (true) {
-        scanValue(depth + 1);
+        items.push(scanValue(depth + 1, `${ptr}/${idx}`));
+        idx += 1;
         skipWs();
         if (i >= n) throw new Error("Unterminated array");
         const sep = text.charCodeAt(i);
         if (sep === 0x5d) {
           i += 1;
-          return;
+          return `[${items.join(",")}]`;
         }
         if (sep !== 0x2c) throw new Error("Expected comma or closing bracket");
         i += 1;
       }
     } else if (c === 0x22) {
-      scanString();
+      return JSON.stringify(scanString());
     } else if (c === 0x74) {
       if (text.slice(i, i + 4) !== "true") throw new Error("Invalid literal");
       i += 4;
+      return "true";
     } else if (c === 0x66) {
       if (text.slice(i, i + 5) !== "false") throw new Error("Invalid literal");
       i += 5;
+      return "false";
     } else if (c === 0x6e) {
       if (text.slice(i, i + 4) !== "null") throw new Error("Invalid literal");
       i += 4;
+      return "null";
     } else {
       const m = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
       if (!m) throw new Error("Invalid JSON token");
-      i += m[0].length;
+      const lex = m[0];
+      i += lex.length;
+      const numInfo = parseExactJsonNumberLexeme(lex);
+      if (!numInfo.isExactNonNegSafeInt) {
+        nonIntegerPaths.add(ptr);
+      }
+      return numInfo.canonical;
     }
   }
 
@@ -718,7 +838,7 @@ function parseStrictJsonObject(rawBuf) {
     if (i >= n || text.charCodeAt(i) !== 0x7b) {
       return { ok: false, reason: "JSON root must be an object" };
     }
-    scanValue(0);
+    const exactCanonical = scanValue(0, "");
     skipWs();
     if (i !== n) {
       return { ok: false, reason: "Trailing characters after JSON object" };
@@ -727,6 +847,11 @@ function parseStrictJsonObject(rawBuf) {
     if (!isPlainObject(parsed)) {
       return { ok: false, reason: "JSON root must be an object" };
     }
+    const exactCanonicalNoPrivate = `{${(topLevelCanonicalEntries || [])
+      .filter(([k]) => k !== "privateInputs")
+      .map(([k, v]) => `${JSON.stringify(k)}:${v}`)
+      .join(",")}}`;
+    PARSED_JSON_META.set(parsed, { nonIntegerPaths, exactCanonical, exactCanonicalNoPrivate });
     return { ok: true, value: parsed };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : "Invalid JSON" };
@@ -801,7 +926,7 @@ function parseRequestTarget(rawUrl) {
     }
     for (const part of rawQuery.split("&")) {
       if (part === "") {
-        return { ok: false, reason: "Empty query parameter" };
+        continue;
       }
       const eq = part.indexOf("=");
       const rawKey = eq === -1 ? part : part.slice(0, eq);
@@ -907,11 +1032,12 @@ function buildOfferingObject(tpl, revNum) {
     pricing: tpl.pricing,
     asset: tpl.asset,
     taxMode: tpl.taxMode,
+    billingPrecision: tpl.billingPrecision ?? 8,
     components: tpl.components.map((c) => ({ ...c })),
     exitGraceSeconds: tpl.exitGraceSeconds,
     termsUrl: `https://terms.host.example/v1/offerings/${tpl.id}`,
   };
-  if (tpl.acceptedMethods) {
+  if (tpl.acceptedMethods !== undefined) {
     obj.acceptedMethods = [...tpl.acceptedMethods];
   }
   return obj;
@@ -928,6 +1054,7 @@ function createInitialHostState() {
 
   return {
     version: 3,
+    stateVersion: 2,
     nowMs: Date.now(),
     nextUidSeq: 1,
     nextOpSeq: 1,
@@ -945,6 +1072,8 @@ function createInitialHostState() {
     permissions: [],
     entitlements: {},
     faults: {},
+    exportUnavailable: {},
+    delistedForms: [],
     offeringRevisions,
     offeringHistory,
     allowances: {},
@@ -954,6 +1083,71 @@ function createInitialHostState() {
     billedEvents: [],
     receipts: [],
   };
+}
+
+function migrateOrValidateHostState(state, stateDir) {
+  if (state.stateVersion === 2) {
+    if (!isPlainObject(state.exportUnavailable)) state.exportUnavailable = {};
+    if (!Array.isArray(state.delistedForms)) state.delistedForms = [];
+    return state;
+  }
+  if (state.stateVersion !== undefined) {
+    throw new Error(`Unsupported host-state.json stateVersion: ${state.stateVersion}`);
+  }
+
+  // Legacy host-state.json without stateVersion: fail fast if unrecoverable incompatible data exists,
+  // otherwise migrate deterministically using durable evidence!
+  if (Object.keys(state.idempotency || {}).length > 0) {
+    throw new Error("Incompatible legacy host-state.json: retained idempotency records use pre-v2 bodyHash canonicalization");
+  }
+  for (const [uid, dr] of Object.entries(state.deletedResources || {})) {
+    if (!isPlainObject(dr) || !Object.hasOwn(dr, "clientReference")) {
+      throw new Error(`Incompatible legacy host-state.json: deleted resource ${uid} missing clientReference`);
+    }
+  }
+  for (const [opId, op] of Object.entries(state.operations || {})) {
+    if (!isPlainObject(op)) continue;
+    if (!Object.hasOwn(op, "clientReference")) {
+      const liveR = state.resources?.[op.resourceUid];
+      const delR = state.deletedResources?.[op.resourceUid];
+      if (liveR && Object.hasOwn(liveR, "clientReference")) {
+        op.clientReference = liveR.clientReference;
+      } else if (delR && Object.hasOwn(delR, "clientReference")) {
+        op.clientReference = delR.clientReference;
+      } else {
+        throw new Error(`Incompatible legacy host-state.json: operation ${opId} missing determinable clientReference`);
+      }
+    }
+  }
+  for (const rcpt of state.receipts || []) {
+    if (!rcpt.kind) {
+      const alw = state.allowances?.[rcpt.allowanceId];
+      if (!alw) {
+        throw new Error(`Incompatible legacy host-state.json: receipt ${rcpt.id} references unknown allowance and lacks kind`);
+      }
+      if (alw.settlement && alw.settlement.receiptUrl && alw.settlement.receiptUrl === rcpt.url) {
+        rcpt.kind = "invoice";
+      } else if (alw.billingModel === "postpaid") {
+        rcpt.kind = "invoice";
+      } else if (alw.billingModel === "prepaid") {
+        rcpt.kind = "funding";
+      } else {
+        throw new Error(`Incompatible legacy host-state.json: cannot deterministically classify legacy receipt ${rcpt.id}`);
+      }
+    }
+  }
+  const tplMap = new Map(OFFERING_TEMPLATES.map((t) => [t.id, t]));
+  for (const off of Object.values(state.offeringHistory || {})) {
+    if (off && typeof off.billingPrecision !== "number") {
+      const tpl = tplMap.get(off.id);
+      off.billingPrecision = tpl?.billingPrecision ?? 8;
+    }
+  }
+  if (!isPlainObject(state.exportUnavailable)) state.exportUnavailable = {};
+  if (!Array.isArray(state.delistedForms)) state.delistedForms = [];
+  state.stateVersion = 2;
+  persistJsonAtomic(stateDir, "host-state.json", state);
+  return state;
 }
 
 function createInitialTargetState() {
@@ -993,7 +1187,7 @@ function loadOrCreateStores(stateDir) {
   const hostPath = path.join(stateDir, "host-state.json");
   let state;
   if (existsSync(hostPath)) {
-    state = JSON.parse(readFileSync(hostPath, "utf8"));
+    state = migrateOrValidateHostState(JSON.parse(readFileSync(hostPath, "utf8")), stateDir);
   } else {
     state = createInitialHostState();
     persistJsonAtomic(stateDir, "host-state.json", state);
@@ -1043,6 +1237,10 @@ function parseCookies(req) {
 function startHost(config) {
   const { state, targetState, railState, hmacKey } = loadOrCreateStores(config.stateDir);
   state.recordedMeasurements = Object.assign(Object.create(null), state.recordedMeasurements || {});
+  if (!Array.isArray(state.delistedForms)) state.delistedForms = [];
+  for (const off of Object.values(state.offeringHistory || {})) {
+    if (off && typeof off.billingPrecision !== "number") off.billingPrecision = 8;
+  }
 
   // Startup profile lifecycle guard (http.md §2): forbid disabling Settlement while bound live Resources,
   // open Allowances, closed Allowances still within mandatory retention, or unresolved rail/late-refund intents remain!
@@ -1101,7 +1299,8 @@ function startHost(config) {
   // Forms Catalog
   // -------------------------------------------------------------------------
 
-  function getFormsCatalog() {
+  function getAllFormsCatalog() {
+    const compareCodePoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
     return [
       {
         form: FORM_NOTE,
@@ -1113,13 +1312,13 @@ function startHost(config) {
         form: FORM_KV,
         update: true,
         privateInputs: false,
-        interfaces: [IFACE_KV],
+        interfaces: [IFACE_KV].sort(compareCodePoint),
       },
       {
         form: FORM_LINK,
         update: true,
         privateInputs: false,
-        interfaces: [IFACE_LINK],
+        interfaces: [IFACE_LINK].sort(compareCodePoint),
       },
       {
         form: FORM_GREETING,
@@ -1127,7 +1326,16 @@ function startHost(config) {
         privateInputs: config.privateInputs,
         interfaces: [],
       },
-    ].sort((a, b) => (a.form < b.form ? -1 : a.form > b.form ? 1 : 0));
+    ].sort((a, b) => compareCodePoint(a.form, b.form));
+  }
+
+  function getImplementedFormSupport(formUrl) {
+    return getAllFormsCatalog().find((f) => f.form === formUrl) || null;
+  }
+
+  function getFormsCatalog() {
+    const delisted = new Set(Array.isArray(state.delistedForms) ? state.delistedForms : []);
+    return getAllFormsCatalog().filter((f) => !delisted.has(f.form));
   }
 
   function getFormSupport(formUrl) {
@@ -1135,7 +1343,7 @@ function startHost(config) {
   }
 
   function formProvidesInterface(formUrl, ifaceUrl) {
-    const f = getFormSupport(formUrl);
+    const f = getImplementedFormSupport(formUrl);
     return f ? f.interfaces.includes(ifaceUrl) : false;
   }
 
@@ -1374,6 +1582,19 @@ function startHost(config) {
     return true;
   }
 
+  function commitIntentFundingReceipt(alw, intent) {
+    if (!intent.fundingReceipt) return;
+    const fr = intent.fundingReceipt;
+    const liveUrl = config.login ? `${hostOrigin}/receipts/${fr.id}` : null;
+    if (!state.receipts.some((r) => r.id === fr.id)) {
+      state.receipts.push({
+        ...fr,
+        url: liveUrl,
+      });
+    }
+    alw.receiptUrl = liveUrl;
+  }
+
   function executePendingRailIntents(alw) {
     if (!alw.pendingRailIntents || alw.pendingRailIntents.length === 0) return;
     for (const intent of alw.pendingRailIntents) {
@@ -1381,6 +1602,7 @@ function startHost(config) {
       if (wroteNew && consumeFault("crash-after-rail-effect")) {
         process.kill(process.pid, "SIGKILL");
       }
+      commitIntentFundingReceipt(alw, intent);
     }
     alw.pendingRailIntents = [];
     saveHostState();
@@ -1415,7 +1637,7 @@ function startHost(config) {
         set.add(r.uid);
       }
     }
-    if (!res.failedNoneUnconfirmed) {
+    if (res.phase === "pending" || res.phase === "deleting") {
       for (const r of extractSpecReferences(res.form, res.spec)) {
         set.add(r.uid);
       }
@@ -1663,6 +1885,9 @@ function startHost(config) {
         paused: res.settlement.paused,
       };
     }
+    if (res.extensions && isPlainObject(res.extensions) && Object.keys(res.extensions).length > 0) {
+      out.extensions = JSON.parse(JSON.stringify(res.extensions));
+    }
     return out;
   }
 
@@ -1719,9 +1944,11 @@ function startHost(config) {
       windowExpiresAt: alw.windowExpiresAtMs !== null ? toIso(alw.windowExpiresAtMs) : null,
       stoppedAt: alw.stoppedAtMs !== null ? toIso(alw.stoppedAtMs) : null,
       nextAction: canFund && alw.nextAction ? { ...alw.nextAction } : null,
-      receiptUrl: alw.receiptUrl,
+      receiptUrl: config.login ? alw.receiptUrl : null,
       failureMessage: alw.failureMessage,
-      settlement: alw.settlement ? { ...alw.settlement } : null,
+      settlement: alw.settlement
+        ? { ...alw.settlement, receiptUrl: config.login ? alw.settlement.receiptUrl : null }
+        : null,
       createdAt: alw.createdAt,
     };
   }
@@ -1770,6 +1997,23 @@ function startHost(config) {
     }
   }
 
+  function advanceExportBlockExtension(res, nowMs) {
+    if (!res.settlement || !res.settlement.exitDeadline) {
+      res.exportBlockedSinceMs = null;
+      res.exportBlockLastAccountedMs = null;
+      return;
+    }
+    if (res.exportBlockedSinceMs === null || res.exportBlockedSinceMs === undefined) return;
+    const lastMs = res.exportBlockLastAccountedMs ?? res.exportBlockedSinceMs;
+    const delta = Math.max(0, nowMs - lastMs);
+    if (delta > 0) {
+      const curDl = Date.parse(res.settlement.exitDeadline);
+      res.settlement.exitDeadline = toIso(curDl + delta);
+      res.exportBlockExtensionMs = (res.exportBlockExtensionMs || 0) + delta;
+      res.exportBlockLastAccountedMs = nowMs;
+    }
+  }
+
   function applyExitProtectionToBoundResources(alw, stopMs) {
     for (const res of Object.values(state.resources)) {
       if (!res.settlement || res.settlement.allowanceId !== alw.id) continue;
@@ -1803,14 +2047,18 @@ function startHost(config) {
       if (!res.settlement || res.settlement.allowanceId !== alw.id) continue;
       res.settlement.exitDeadline = null;
       res.settlement.paused = false;
+      res.exportBlockedSinceMs = null;
+      res.exportBlockLastAccountedMs = null;
+      res.exportBlockExtensionMs = 0;
     }
   }
 
-  function createReceipt(owner, allowanceId, asset, subtotalScaled, taxScaled, totalScaled) {
+  function createReceipt(owner, allowanceId, asset, kind, subtotalScaled, taxScaled, totalScaled) {
     const id = `rcpt-${padSeq(state.nextReceiptSeq++)}`;
-    const url = `${hostOrigin}/receipts/${id}`;
+    const url = config.login ? `${hostOrigin}/receipts/${id}` : null;
     const rec = {
       id,
+      kind,
       owner,
       allowanceId,
       issuedAt: nowIso(),
@@ -1877,17 +2125,43 @@ function startHost(config) {
     return !needsMeteringDrain(alw);
   }
 
+  function extendIdempotencyRetentionForAttempt(attemptId) {
+    if (!attemptId) return;
+    const minExp = state.nowMs + config.replayWindowSeconds * 1000;
+    for (const rec of Object.values(state.idempotency)) {
+      if ((rec.kind === "allowance-open" || rec.kind === "allowance-fund") && rec.extra?.attemptId === attemptId) {
+        rec.expiresAtMs = Math.max(rec.expiresAtMs || 0, minExp);
+      }
+    }
+  }
+
+  function isPendingIdempotencyRecord(rec) {
+    if (rec.kind === "operation") {
+      const op = state.operations[rec.targetId];
+      return Boolean(op && op.status === "pending");
+    }
+    if (rec.kind === "allowance-open" || rec.kind === "allowance-fund") {
+      const attemptId = rec.extra?.attemptId || null;
+      if (attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)) {
+        return state.checkoutAttempts[attemptId].status === "pending";
+      }
+    }
+    return false;
+  }
+
   function cancelPendingCheckoutAttempts(alw) {
     if (alw.activeAttemptId) {
       const att = state.checkoutAttempts[alw.activeAttemptId];
       if (att && att.status === "pending") {
         att.status = "cancelled";
+        extendIdempotencyRetentionForAttempt(att.attemptId);
       }
     }
     if (alw.pendingTopUp && alw.pendingTopUp.attemptId) {
       const att = state.checkoutAttempts[alw.pendingTopUp.attemptId];
       if (att && att.status === "pending") {
         att.status = "cancelled";
+        extendIdempotencyRetentionForAttempt(att.attemptId);
       }
     }
   }
@@ -1928,6 +2202,7 @@ function startHost(config) {
 
     // Phase 1: Compute close amounts & persist pendingRailIntents WHILE status is still "closing"
     let refundedPrincipalScaled = 0n;
+    let taxRefundScaled = 0n;
     let finalTaxScaled = BigInt(alw.totalTaxScaled || "0");
     let closingReceiptSubtotal = finalScaled;
     let closingReceiptTax = 0n;
@@ -1992,7 +2267,7 @@ function startHost(config) {
       }
 
       const prepaidTax = BigInt(alw.prepaidTaxScaled || "0");
-      let taxRefundScaled = 0n;
+      taxRefundScaled = 0n;
       if (prepaidTax > 0n && maxScaled > 0n) {
         if (policy === "none") {
           finalTaxScaled = prepaidTax;
@@ -2060,10 +2335,22 @@ function startHost(config) {
       alw.owner,
       alw.id,
       alw.asset,
+      "invoice",
       closingReceiptSubtotal,
       closingReceiptTax,
       closingReceiptSubtotal + closingReceiptTax,
     );
+    if (alw.billingModel === "prepaid" && (refundedPrincipalScaled > 0n || taxRefundScaled > 0n)) {
+      createReceipt(
+        alw.owner,
+        alw.id,
+        alw.asset,
+        "credit_note",
+        refundedPrincipalScaled,
+        taxRefundScaled,
+        refundedPrincipalScaled + taxRefundScaled,
+      );
+    }
     const receiptUrl = rcpt.url;
     alw.receiptUrl = receiptUrl;
 
@@ -2326,6 +2613,7 @@ function startHost(config) {
         owner: res.owner,
         form: res.form,
         name: res.name,
+        clientReference: res.clientReference ?? null,
         deletedAtMs: state.nowMs,
         billingStoppedAtMs: res.billingStoppedAtMs,
         stoppedIntervals: res.stoppedIntervals ? [...res.stoppedIntervals] : [],
@@ -2363,6 +2651,13 @@ function startHost(config) {
         res.stagedPrivateInputs = null;
       }
 
+      if (op.stagedExtensions !== undefined && op.stagedExtensions !== null) {
+        if (!isPlainObject(res.extensions)) res.extensions = {};
+        for (const [extKey, extVal] of Object.entries(op.stagedExtensions)) {
+          res.extensions[extKey] = JSON.parse(JSON.stringify(extVal));
+        }
+      }
+
       // Exit protection if create/update finishes on a stopped Allowance (preserving full grace from unblock!)
       if (config.settlement && res.settlement && res.settlement.allowanceId) {
         const alw = state.allowances[res.settlement.allowanceId];
@@ -2372,8 +2667,9 @@ function startHost(config) {
       }
     }
 
-    captureOperationHold(op, res);
+    // Extend retention BEFORE capturing Hold (capture may enter finalizeAllowanceClose -> SIGKILL!)
     updateRetentionForOperation(op);
+    captureOperationHold(op, res);
     saveHostState();
   }
 
@@ -2421,8 +2717,9 @@ function startHost(config) {
       }
     }
 
-    releaseOperationHold(op);
+    // Extend retention BEFORE releasing Hold (release may enter finalizeAllowanceClose -> SIGKILL!)
     updateRetentionForOperation(op);
+    releaseOperationHold(op);
     saveHostState();
   }
 
@@ -2596,11 +2893,13 @@ function startHost(config) {
         }
       }
 
-      // 2b. Extend exitDeadline across exhausted/closing/closed whenever an in-flight non-delete Op blocks /billing or ?refresh
+      // 2b. Extend exitDeadline across exhausted/closing/closed whenever an in-flight non-delete Op blocks /billing or ?refresh,
+      //     and whenever Host-imposed export unavailability blocks authorized ?refresh=true!
       //     Skip Allowances that just transitioned active/exhausted -> closing on this tick (their pending Resources already got now + exitGraceSeconds!)
       if (advanceMs > 0) {
         for (const res of Object.values(state.resources)) {
           if (!res.settlement || !res.settlement.allowanceId || !res.settlement.exitDeadline) continue;
+          advanceExportBlockExtension(res, now);
           if (transitionedThisTick.has(res.settlement.allowanceId)) continue;
           if (res.phase !== "pending") continue;
           const alw = state.allowances[res.settlement.allowanceId];
@@ -2642,6 +2941,7 @@ function startHost(config) {
             if (att && att.status === "pending") {
               att.status = "expired_locally";
               att.failureMessage = "Checkout expired";
+              extendIdempotencyRetentionForAttempt(att.attemptId);
             }
           }
           alw.pendingOpenAmountScaled = "0";
@@ -2657,6 +2957,7 @@ function startHost(config) {
           if (att && att.status === "pending") {
             att.status = "expired_locally";
             att.failureMessage = "Top-up checkout expired";
+            extendIdempotencyRetentionForAttempt(att.attemptId);
           }
           alw.pendingTopUp = null;
           alw.nextAction = null;
@@ -2710,10 +3011,7 @@ function startHost(config) {
 
     // 5. Prune expired idempotency records and expired terminal Operations
     for (const [k, rec] of Object.entries(state.idempotency)) {
-      if (rec.kind === "operation") {
-        const op = state.operations[rec.targetId];
-        if (op && op.status === "pending") continue;
-      }
+      if (isPendingIdempotencyRecord(rec)) continue;
       if (now > rec.expiresAtMs) {
         delete state.idempotency[k];
       }
@@ -2736,10 +3034,14 @@ function startHost(config) {
   function sendJson(res, status, body, extraHeaders = {}, isPublic = false) {
     const payload = Buffer.from(JSON.stringify(body), "utf8");
     const headers = {
+      ...(res._corsHeaders || {}),
       "Content-Type": "application/json",
       "Content-Length": String(payload.length),
       ...extraHeaders,
     };
+    if (isPublic && res._varyOriginOnPublic && !headers.Vary) {
+      headers.Vary = "Origin";
+    }
     if (!isPublic) {
       headers["Cache-Control"] = "no-store";
     }
@@ -2750,6 +3052,7 @@ function startHost(config) {
   function sendHtml(res, status, html, extraHeaders = {}) {
     const payload = Buffer.from(html, "utf8");
     res.writeHead(status, {
+      ...(res._corsHeaders || {}),
       "Content-Type": "text/html; charset=utf-8",
       "Content-Length": String(payload.length),
       "Cache-Control": "no-store",
@@ -2760,6 +3063,7 @@ function startHost(config) {
 
   function sendNoContent(res, extraHeaders = {}) {
     res.writeHead(204, {
+      ...(res._corsHeaders || {}),
       "Cache-Control": "no-store",
       ...extraHeaders,
     });
@@ -2780,6 +3084,7 @@ function startHost(config) {
     };
     const payload = Buffer.from(JSON.stringify(body), "utf8");
     const headers = {
+      ...(res._corsHeaders || {}),
       "Content-Type": "application/problem+json",
       "Content-Length": String(payload.length),
       "Cache-Control": "no-store",
@@ -2804,6 +3109,7 @@ function startHost(config) {
     };
     const payload = Buffer.from(JSON.stringify(body), "utf8");
     res.writeHead(status, {
+      ...(res._corsHeaders || {}),
       "Content-Type": "application/problem+json",
       "Content-Length": String(payload.length),
       "Cache-Control": "no-store",
@@ -2812,7 +3118,7 @@ function startHost(config) {
     res.end(payload);
   }
 
-  function checkTransportSecurity(req, res, expectedHost, allowedOrigin) {
+  function checkTransportSecurity(req, res, expectedHost, allowedOrigin, extraCorsOrigins = null) {
     const hostHdr = getSingleHeader(req, "host");
     if (hostHdr.count !== 1 || hostHdr.value !== expectedHost) {
       sendProblem(res, "invalid-request", "Host header does not match configured authority");
@@ -2820,11 +3126,12 @@ function startHost(config) {
     }
 
     const originHdr = getSingleHeader(req, "origin");
-    if (originHdr.count > 1) {
-      sendProblem(res, "forbidden", "Multiple Origin headers are not allowed");
+    if (originHdr.count > 1 || (originHdr.count === 1 && (originHdr.value.includes(",") || /\s/.test(originHdr.value)))) {
+      sendProblem(res, "forbidden", "Multiple or combined Origin headers are not allowed");
       return false;
     }
-    const originAllowlisted = originHdr.count === 1 && originHdr.value === allowedOrigin;
+    const isCorsOrigin = originHdr.count === 1 && extraCorsOrigins !== null && extraCorsOrigins.has(originHdr.value);
+    const originAllowlisted = originHdr.count === 1 && (originHdr.value === allowedOrigin || isCorsOrigin);
     if (originHdr.count === 1 && !originAllowlisted) {
       sendProblem(res, "forbidden", "Cross-origin requests are not allowed");
       return false;
@@ -2838,6 +3145,18 @@ function startHost(config) {
     if (secFetchSite.count === 1 && secFetchSite.value.trim().toLowerCase() === "cross-site" && !originAllowlisted) {
       sendProblem(res, "forbidden", "Cross-site requests are not allowed");
       return false;
+    }
+
+    if (extraCorsOrigins !== null && extraCorsOrigins.size > 0) {
+      res._varyOriginOnPublic = true;
+    }
+
+    if (isCorsOrigin) {
+      res._corsHeaders = {
+        "Access-Control-Allow-Origin": originHdr.value,
+        Vary: "Origin",
+        "Access-Control-Expose-Headers": "Retry-After",
+      };
     }
 
     return true;
@@ -3037,7 +3356,7 @@ function startHost(config) {
     return Number(hdr.value);
   }
 
-  function validateExtensionsField(body, res) {
+  function validateExtensionsField(body, res, allowResourceTag = false) {
     if (body.extensions === undefined) return true;
     if (!isPlainObject(body.extensions)) {
       sendProblem(res, "invalid-request", "extensions must be a JSON object");
@@ -3047,6 +3366,19 @@ function startHost(config) {
       if (!isValidExactUrl(key)) {
         sendProblem(res, "invalid-request", `Invalid extension ExactUrl: ${key}`);
         return false;
+      }
+      if (config.enableFixtureExtension && allowResourceTag && key === EXT_RESOURCE_TAG) {
+        const val = body.extensions[key];
+        if (!isPlainObject(val)) {
+          sendProblem(res, "invalid-spec", "resource-tag extension value must be a JSON object");
+          return false;
+        }
+        const valKeys = Object.keys(val);
+        if (valKeys.length !== 1 || valKeys[0] !== "tag" || !isValidScalarString(val.tag, 0, 64)) {
+          sendProblem(res, "invalid-spec", "resource-tag extension must be { tag: string (0..64 scalar chars) }");
+          return false;
+        }
+        continue;
       }
       sendProblem(res, "invalid-spec", `Unadvertised extension: ${key}`);
       return false;
@@ -3060,6 +3392,10 @@ function startHost(config) {
 
   function computeBodyHashWithoutPrivateInputs(body) {
     if (body === null) return sha256Hex("null");
+    const meta = PARSED_JSON_META.get(body);
+    if (meta && typeof meta.exactCanonicalNoPrivate === "string") {
+      return sha256Hex(meta.exactCanonicalNoPrivate);
+    }
     const copy = {};
     for (const [k, v] of Object.entries(body)) {
       if (k === "privateInputs") continue;
@@ -3119,8 +3455,7 @@ function startHost(config) {
     const rec = state.idempotency[mapKey];
     if (!rec) return { hit: false };
 
-    const isPendingOp = rec.kind === "operation" && state.operations[rec.targetId]?.status === "pending";
-    if (!isPendingOp && state.nowMs > rec.expiresAtMs) {
+    if (!isPendingIdempotencyRecord(rec) && state.nowMs > rec.expiresAtMs) {
       delete state.idempotency[mapKey];
       saveHostState();
       return { hit: false };
@@ -3187,9 +3522,22 @@ function startHost(config) {
     if (rec.kind === "allowance-fund") {
       const alw = state.allowances[rec.targetId];
       const attemptId = rec.extra?.attemptId || null;
-      const att = attemptId ? state.checkoutAttempts[attemptId] : null;
-      if (att && att.status === "pending") {
-        sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
+      const att = attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)
+        ? state.checkoutAttempts[attemptId]
+        : null;
+      if (att) {
+        if (att.status === "pending") {
+          sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
+        } else if (att.status === "confirmed") {
+          sendJson(res, 200, formatAllowance(alw, auth));
+        } else {
+          const detail = att.failureMessage || (
+            att.status === "expired_locally"
+              ? "Top-up checkout expired"
+              : (att.status === "cancelled" ? "Top-up checkout cancelled" : "Top-up payment failed")
+          );
+          sendProblem(res, "payment-failed", detail);
+        }
       } else {
         sendJson(res, 200, formatAllowance(alw, auth));
       }
@@ -3324,7 +3672,9 @@ function startHost(config) {
       publicForms: config.publicForms,
       login: config.login,
       privateInputs: config.privateInputs,
-      extensions: {},
+      extensions: config.enableFixtureExtension
+        ? { [EXT_RESOURCE_TAG]: { route: `${baseUrl}/ext/resource-tag/ping` } }
+        : {},
       limits: {
         maxRequestBytes: config.maxRequestBytes,
         maxPageSize: config.maxPageSize,
@@ -3471,9 +3821,52 @@ function startHost(config) {
     );
   }
 
+  function handleGetReceipt(req, res, parsedTarget, receiptId) {
+    if (parsedTarget.query.size > 0) {
+      sendProblem(res, "invalid-request", "GET /receipts/{id} accepts no query parameters");
+      return;
+    }
+    // Require a valid authenticated browser session cookie (NEVER accept API Bearer tokens outside {root}!)
+    const bsWrap = getBrowserSessionFromRequest(req);
+    if (!bsWrap) {
+      sendProblem(res, "unauthenticated", "Browser session cookie required");
+      return;
+    }
+    if (!isValidIdentifier(receiptId)) {
+      sendProblem(res, "not-found", "Receipt not found");
+      return;
+    }
+    const owner = defaultOwnerForPrincipal(bsWrap.session.principal);
+    const browserAuth = {
+      principal: bsWrap.session.principal,
+      actor: bsWrap.session.actor ?? null,
+    };
+    if (!canReadOwner(browserAuth, owner)) {
+      sendProblem(res, "forbidden", "Principal lacks permission to view receipts");
+      return;
+    }
+    const rec = state.receipts.find((r) => r.id === receiptId && r.owner === owner) || null;
+    if (!rec) {
+      sendProblem(res, "not-found", "Receipt not found");
+      return;
+    }
+    sendJson(res, 200, {
+      id: rec.id,
+      kind: rec.kind || "invoice",
+      allowanceId: rec.allowanceId,
+      principal: rec.owner,
+      issuedAt: rec.issuedAt,
+      asset: rec.asset,
+      subtotal: rec.subtotal,
+      taxAmount: rec.taxAmount,
+      total: rec.total,
+      url: rec.url,
+    });
+  }
+
   function handleGetLoginConfirm(req, res, parsedTarget) {
     for (const k of parsedTarget.query.keys()) {
-      if (k !== "id") {
+      if (k !== "code" && k !== "id") {
         sendProblem(res, "invalid-request", `Unknown query parameter: ${k}`);
         return;
       }
@@ -3486,11 +3879,64 @@ function startHost(config) {
       return;
     }
 
+    const now = state.nowMs;
+    const rawCode = parsedTarget.query.get("code");
     const rawId = parsedTarget.query.get("id") || null;
-    const login = rawId && isValidIdentifier(rawId) ? state.logins[rawId] : null;
-    const pendingLogin = login && login.status === "pending" && state.nowMs < login.expiresAtMs ? login : null;
+    let pendingLogin = null;
 
-    // Issue single-use CSRF token bound to THIS browser session (never auto-approves on GET!)
+    if (typeof rawCode === "string" && rawCode.trim().length > 0) {
+      while (userCodeFailures.length > 0 && now - userCodeFailures[0] >= POLL_WINDOW_MS) {
+        userCodeFailures.shift();
+      }
+      if (userCodeFailures.length >= USER_CODE_FAIL_RATE) {
+        sendProblem(res, "rate-limited", "Too many failed userCode attempts", {}, { "Retry-After": "5" });
+        return;
+      }
+      const candidateBuf = sha256Buf(rawCode.trim().toUpperCase());
+      for (const login of Object.values(state.logins)) {
+        if (login.status !== "pending" || now >= login.expiresAtMs) continue;
+        if (rawId && login.id !== rawId) continue;
+        const expectedBuf = sha256Buf(login.userCode.toUpperCase());
+        if (timingSafeEqual(candidateBuf, expectedBuf)) {
+          pendingLogin = login;
+        }
+      }
+      if (!pendingLogin) {
+        userCodeFailures.push(now);
+      }
+    }
+
+    const accept = (getSingleHeader(req, "accept").value || "").toLowerCase();
+
+    // If ?code= is absent or did not match a pending attempt: render code entry with NO approval csrfToken!
+    if (!pendingLogin) {
+      if (accept.includes("application/json")) {
+        sendJson(res, 200, {
+          csrfToken: null,
+          loginId: null,
+          clientName: null,
+          pendingAttempt: null,
+          principal: bsWrap.session.principal,
+          actor: bsWrap.session.actor,
+        });
+        return;
+      }
+      const html = [
+        "<!doctype html>",
+        "<html><head><meta charset=\"utf-8\"><title>Takoform Login Confirmation</title></head>",
+        "<body>",
+        "<h1>Enter Device Login Code</h1>",
+        "<form method=\"GET\" action=\"/login-confirm\">",
+        "<input type=\"text\" name=\"code\" required>",
+        "<button type=\"submit\">Continue</button>",
+        "</form>",
+        "</body></html>",
+      ].join("\n");
+      sendHtml(res, 200, html);
+      return;
+    }
+
+    // Issue single-use CSRF token bound strictly to (browserSessionId, pendingLogin.id) (never auto-approves on GET!)
     if (csrfTokens.size >= MAX_CSRF_TOKENS) {
       const oldestKey = csrfTokens.keys().next().value;
       csrfTokens.delete(oldestKey);
@@ -3498,23 +3944,28 @@ function startHost(config) {
     const csrfToken = randomBytes(32).toString("hex");
     csrfTokens.set(csrfToken, {
       browserSessionId: bsWrap.cookieId,
-      loginId: pendingLogin ? pendingLogin.id : null,
+      loginId: pendingLogin.id,
       expiresAtMs: state.nowMs + CSRF_TTL_SECONDS * 1000,
     });
 
-    const accept = (getSingleHeader(req, "accept").value || "").toLowerCase();
     if (accept.includes("application/json")) {
       sendJson(res, 200, {
         csrfToken,
-        loginId: pendingLogin ? pendingLogin.id : null,
-        clientName: pendingLogin ? pendingLogin.clientName : null,
+        loginId: pendingLogin.id,
+        clientName: pendingLogin.clientName,
+        pendingAttempt: {
+          id: pendingLogin.id,
+          clientName: pendingLogin.clientName,
+          userCode: pendingLogin.userCode,
+          expiresAt: toIso(pendingLogin.expiresAtMs),
+        },
         principal: bsWrap.session.principal,
         actor: bsWrap.session.actor,
       });
       return;
     }
 
-    const displayClient = pendingLogin && pendingLogin.clientName ? escapeHtml(pendingLogin.clientName) : "Unknown client";
+    const displayClient = pendingLogin.clientName ? escapeHtml(pendingLogin.clientName) : "(unnamed client)";
     const html = [
       "<!doctype html>",
       "<html><head><meta charset=\"utf-8\"><title>Takoform Login Confirmation</title></head>",
@@ -3523,7 +3974,7 @@ function startHost(config) {
       `<p>Client: <span id="client-name">${displayClient}</span></p>`,
       `<form method="POST" action="/login-confirm" data-csrf-token="${csrfToken}">`,
       `<input type="hidden" name="csrfToken" value="${csrfToken}">`,
-      `<input type="text" name="userCode" required>`,
+      `<input type="text" name="userCode" value="${escapeHtml(pendingLogin.userCode)}" required>`,
       "<button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>",
       "<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>",
       "</form>",
@@ -3578,13 +4029,15 @@ function startHost(config) {
       return;
     }
 
-    // 1. Validate single-use CSRF token bound to THIS browser session
+    // 1. Validate single-use CSRF token bound strictly to (browserSessionId, loginId)
     const csrfVal = typeof body.csrfToken === "string" ? body.csrfToken : "";
     const csrfEntry = csrfVal ? csrfTokens.get(csrfVal) : null;
     if (
       !csrfEntry ||
       state.nowMs >= csrfEntry.expiresAtMs ||
-      csrfEntry.browserSessionId !== bsWrap.cookieId
+      csrfEntry.browserSessionId !== bsWrap.cookieId ||
+      typeof csrfEntry.loginId !== "string" ||
+      csrfEntry.loginId.length === 0
     ) {
       if (csrfEntry && state.nowMs >= csrfEntry.expiresAtMs) csrfTokens.delete(csrfVal);
       sendProblem(res, "forbidden", "Invalid, mismatched, or expired CSRF token");
@@ -3612,13 +4065,11 @@ function startHost(config) {
       return;
     }
 
-    // 4. Find matching pending unexpired login by userCode (and optional loginId)
-    const targetId = typeof body.loginId === "string" && body.loginId.length > 0 ? body.loginId : csrfEntry.loginId;
+    // 4. Resolve matching pending unexpired login by userCode and verify exact CSRF loginId binding!
     const candidateBuf = sha256Buf(body.userCode.trim().toUpperCase());
     let matchedLogin = null;
     for (const login of Object.values(state.logins)) {
       if (login.status !== "pending" || now >= login.expiresAtMs) continue;
-      if (targetId && login.id !== targetId) continue;
       const expectedBuf = sha256Buf(login.userCode.toUpperCase());
       if (timingSafeEqual(candidateBuf, expectedBuf)) {
         matchedLogin = login;
@@ -3628,6 +4079,15 @@ function startHost(config) {
     if (!matchedLogin) {
       userCodeFailures.push(now);
       sendProblem(res, "not-found", "Matching pending login attempt not found");
+      return;
+    }
+
+    if (
+      matchedLogin.id !== csrfEntry.loginId ||
+      (typeof body.loginId === "string" && body.loginId.length > 0 && body.loginId !== matchedLogin.id)
+    ) {
+      userCodeFailures.push(now);
+      sendProblem(res, "forbidden", "CSRF token is not bound to the resolved login attempt");
       return;
     }
 
@@ -3746,7 +4206,7 @@ function startHost(config) {
       {
         id,
         status: "pending",
-        verificationUrl: `${hostOrigin}/login-confirm?id=${id}`,
+        verificationUrl: `${hostOrigin}/login-confirm`,
         userCode,
         pollSecret,
         expiresAt: toIso(expiresAtMs),
@@ -3993,7 +4453,7 @@ function startHost(config) {
       }
     }
 
-    if (!validateExtensionsField(body, res)) return;
+    if (!validateExtensionsField(body, res, true)) return;
 
     if (typeof body.form !== "string" || !isValidExactUrl(body.form)) {
       sendProblem(res, "invalid-request", "form must be a valid ExactUrl");
@@ -4143,7 +4603,7 @@ function startHost(config) {
           sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
           return;
         }
-        if (off.acceptedMethods && !off.acceptedMethods.includes(alw.method)) {
+        if (Array.isArray(off.acceptedMethods) && !off.acceptedMethods.includes(alw.method)) {
           sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
           return;
         }
@@ -4186,6 +4646,10 @@ function startHost(config) {
       billingStoppedAtMs: null,
       stoppedIntervals: [],
       bindingHistory: [],
+      extensions: {},
+      exportBlockedSinceMs: null,
+      exportBlockLastAccountedMs: null,
+      exportBlockExtensionMs: 0,
     };
 
     if (config.settlement && chosenOffering) {
@@ -4213,6 +4677,7 @@ function startHost(config) {
       id: opId,
       owner,
       resourceUid: uid,
+      clientReference,
       action: "create",
       billedAction: "create",
       generation: 1,
@@ -4227,6 +4692,7 @@ function startHost(config) {
       expiresAtMs: state.nowMs + config.replayWindowSeconds * 1000,
       executing: false,
       stagedPrivateInputsPresent: body.privateInputs !== undefined,
+      stagedExtensions: body.extensions && Object.keys(body.extensions).length > 0 ? JSON.parse(JSON.stringify(body.extensions)) : null,
       holdReleased: false,
     };
 
@@ -4288,6 +4754,10 @@ function startHost(config) {
     );
     if (!pg) return;
 
+    if (filterName !== null && !isValidIdentifier(filterName)) {
+      sendProblem(res, "invalid-request", "Invalid name Identifier filter");
+      return;
+    }
     if (filterClientRef !== null && !isValidScalarString(filterClientRef, 0, 128)) {
       sendProblem(res, "invalid-request", "clientReference filter exceeds 128 scalar values");
       return;
@@ -4383,9 +4853,28 @@ function startHost(config) {
         sendProblem(res, "resource-busy", "Cannot refresh while an Operation is in progress", extra);
         return;
       }
-      if (consumeFault("target-unreachable")) {
+      const isExportUnavail = Boolean(state.exportUnavailable && Object.hasOwn(state.exportUnavailable, r.uid) && state.exportUnavailable[r.uid]);
+      if (isExportUnavail || consumeFault("target-unreachable")) {
+        if (r.confirmed !== null && r.settlement && r.settlement.exitDeadline) {
+          const curDlMs = Date.parse(r.settlement.exitDeadline);
+          if (state.nowMs < curDlMs) {
+            if (r.exportBlockedSinceMs === null || r.exportBlockedSinceMs === undefined) {
+              r.exportBlockedSinceMs = state.nowMs;
+              r.exportBlockLastAccountedMs = state.nowMs;
+              saveHostState();
+            } else {
+              advanceExportBlockExtension(r, state.nowMs);
+              saveHostState();
+            }
+          }
+        }
         sendProblem(res, "temporarily-unavailable", "Execution target is currently unreachable");
         return;
+      }
+      if (r.exportBlockedSinceMs !== null && r.exportBlockedSinceMs !== undefined) {
+        advanceExportBlockExtension(r, state.nowMs);
+        r.exportBlockedSinceMs = null;
+        r.exportBlockLastAccountedMs = null;
       }
       const live = computeObservedAndOutputFromTarget(r);
       const prevObsMs = r.observedAt ? Date.parse(r.observedAt) : 0;
@@ -4431,7 +4920,7 @@ function startHost(config) {
         return;
       }
     }
-    if (!validateExtensionsField(body, res)) return;
+    if (!validateExtensionsField(body, res, true)) return;
     if (!isPlainObject(body.spec)) {
       sendProblem(res, "invalid-request", "spec must be a JSON object");
       return;
@@ -4502,7 +4991,7 @@ function startHost(config) {
       return;
     }
 
-    const formDef = getFormSupport(r.form);
+    const formDef = getImplementedFormSupport(r.form);
     if (!formDef || !formDef.update) {
       sendProblem(res, "invalid-spec", "This Form does not support update");
       return;
@@ -4541,13 +5030,24 @@ function startHost(config) {
       }
     }
 
-    // Safe no-op 204 check
+    // Safe no-op 204 check (only when extensions is absent or requests no change relative to stored r.extensions)
+    let hasExtensionChange = false;
+    if (body.extensions !== undefined && Object.keys(body.extensions).length > 0) {
+      const currentExts = isPlainObject(r.extensions) ? r.extensions : {};
+      for (const [extKey, extVal] of Object.entries(body.extensions)) {
+        if (!Object.hasOwn(currentExts, extKey) || !deepEqual(extVal, currentExts[extKey])) {
+          hasExtensionChange = true;
+          break;
+        }
+      }
+    }
     if (
       r.phase === "idle" &&
       r.confirmed !== null &&
       deepEqual(normalizedSpec, r.confirmed.spec) &&
       body.privateInputs === undefined &&
-      body.force !== true
+      body.force !== true &&
+      !hasExtensionChange
     ) {
       registerIdempotency(auth, idemKey, "PUT", parsedTarget.decodedPath, parsedTarget.queryCanonical, expectedGen, body, "noop-update", r.uid);
       saveHostState();
@@ -4559,6 +5059,10 @@ function startHost(config) {
     const billedAction = r.confirmed === null ? "create" : "update";
     let boundAllowance = null;
     let holdScaled = 0n;
+    if (config.settlement && r.offeringSnapshot?.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
+      sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
+      return;
+    }
     if (config.settlement && r.settlement && r.settlement.allowanceId !== null) {
       const alw = state.allowances[r.settlement.allowanceId];
       if (!alw || !canReadAllowance(auth, alw)) {
@@ -4599,6 +5103,7 @@ function startHost(config) {
       id: opId,
       owner: r.owner,
       resourceUid: r.uid,
+      clientReference: r.clientReference ?? null,
       action: "update",
       billedAction,
       generation: r.generation,
@@ -4613,6 +5118,7 @@ function startHost(config) {
       expiresAtMs: state.nowMs + config.replayWindowSeconds * 1000,
       executing: false,
       stagedPrivateInputsPresent: body.privateInputs !== undefined,
+      stagedExtensions: body.extensions && Object.keys(body.extensions).length > 0 ? JSON.parse(JSON.stringify(body.extensions)) : null,
       holdReleased: false,
     };
 
@@ -4704,6 +5210,7 @@ function startHost(config) {
       id: opId,
       owner: r.owner,
       resourceUid: r.uid,
+      clientReference: r.clientReference ?? null,
       action: "delete",
       billedAction: "delete",
       generation: r.generation,
@@ -4744,12 +5251,13 @@ function startHost(config) {
     const q = parsedTarget.query;
     const filterUid = q.has("resourceUid") ? q.get("resourceUid") : null;
     const filterStatus = q.has("status") ? q.get("status") : null;
+    const filterClientRef = q.has("clientReference") ? q.get("clientReference") : null;
 
     const pg = parsePagination(
       q,
-      new Set(["resourceUid", "status"]),
+      new Set(["resourceUid", "status", "clientReference"]),
       "operations",
-      { p: auth.principal, resourceUid: filterUid, status: filterStatus },
+      { p: auth.principal, resourceUid: filterUid, status: filterStatus, clientReference: filterClientRef },
       res,
     );
     if (!pg) return;
@@ -4762,6 +5270,10 @@ function startHost(config) {
       sendProblem(res, "invalid-request", "Invalid status filter");
       return;
     }
+    if (filterClientRef !== null && !isValidScalarString(filterClientRef, 0, 128)) {
+      sendProblem(res, "invalid-request", "clientReference filter must be 0..128 Unicode scalar values");
+      return;
+    }
 
     let items = Object.values(state.operations).filter((op) => {
       if (op.status !== "pending" && op.expiresAtMs && state.nowMs > op.expiresAtMs) return false;
@@ -4769,6 +5281,14 @@ function startHost(config) {
     });
     if (filterUid !== null) items = items.filter((op) => op.resourceUid === filterUid);
     if (filterStatus !== null) items = items.filter((op) => op.status === filterStatus);
+    if (filterClientRef !== null) {
+      items = items.filter((op) => {
+        const ref = op.clientReference !== undefined
+          ? op.clientReference
+          : (state.resources[op.resourceUid]?.clientReference ?? state.deletedResources[op.resourceUid]?.clientReference ?? null);
+        return ref === filterClientRef;
+      });
+    }
 
     items.sort((a, b) => {
       if (a.createdAtMs !== b.createdAtMs) return b.createdAtMs - a.createdAtMs;
@@ -4839,7 +5359,8 @@ function startHost(config) {
       return;
     }
 
-    let items = getCurrentOfferings();
+    const delisted = new Set(Array.isArray(state.delistedForms) ? state.delistedForms : []);
+    let items = getCurrentOfferings().filter((o) => !delisted.has(o.form));
     if (filterForm !== null) items = items.filter((o) => o.form === filterForm);
     if (filterIface !== null) items = items.filter((o) => formProvidesInterface(o.form, filterIface));
     if (filterAsset !== null) items = items.filter((o) => o.asset === filterAsset);
@@ -4847,6 +5368,26 @@ function startHost(config) {
 
     const page = paginateSorted(items, (o) => o.id, pg, false);
     sendJson(res, 200, page, {}, config.publicOfferings);
+  }
+
+  function handleGetOfferingRevision(req, res, parsedTarget, offeringId, revision) {
+    if (parsedTarget.query.size > 0) {
+      sendProblem(res, "invalid-request", "GET /offerings/{id}/revisions/{revision} accepts no query parameters");
+      return;
+    }
+    if (!isValidIdentifier(offeringId) || !isValidIdentifier(revision)) {
+      sendProblem(res, "not-found", "Offering revision not found");
+      return;
+    }
+    // Ensure current offerings are populated in offeringHistory
+    getCurrentOfferings();
+    const key = `${offeringId}@${revision}`;
+    const off = Object.hasOwn(state.offeringHistory, key) ? state.offeringHistory[key] : null;
+    if (!off) {
+      sendProblem(res, "not-found", "Offering revision not found");
+      return;
+    }
+    sendJson(res, 200, { ...off, billingPrecision: off.billingPrecision ?? 8 }, {}, config.publicOfferings);
   }
 
   function handleBillingSummary(req, res, parsedTarget, auth) {
@@ -4928,12 +5469,13 @@ function startHost(config) {
       .slice(0, 20)
       .map((r) => ({
         id: r.id,
+        kind: r.kind || "invoice",
         issuedAt: r.issuedAt,
         asset: r.asset,
         subtotal: r.subtotal,
         taxAmount: r.taxAmount,
         total: r.total,
-        url: r.url,
+        url: config.login ? r.url : null,
       }));
 
     sendJson(res, 200, {
@@ -4991,7 +5533,7 @@ function startHost(config) {
 
     let windowSeconds = null;
     if (body.windowSeconds !== undefined && body.windowSeconds !== null) {
-      if (!isSpecInteger(body.windowSeconds)) {
+      if (!isExactSpecIntegerField(body, "windowSeconds")) {
         sendProblem(res, "invalid-request", "windowSeconds must be a non-negative integer or null");
         return;
       }
@@ -5139,8 +5681,22 @@ function startHost(config) {
         asset: alw.asset,
       };
       if (methodDef.method === METHOD_SHARED_CREDIT) {
+        const rcptId = `rcpt-${padSeq(state.nextReceiptSeq++)}`;
         openIntent.walletOwner = owner;
         openIntent.walletDeltaScaled = (-maxScaled).toString();
+        openIntent.fundingReceipt = {
+          id: rcptId,
+          kind: "funding",
+          owner,
+          allowanceId: alwId,
+          issuedAt: createdAt,
+          issuedAtMs: state.nowMs,
+          asset: alw.asset,
+          subtotal: formatDecimal(maxScaled),
+          taxAmount: "0",
+          total: formatDecimal(maxScaled),
+          url: config.login ? `${hostOrigin}/receipts/${rcptId}` : null,
+        };
       }
       alw.pendingRailIntents.push(openIntent);
     }
@@ -5249,7 +5805,7 @@ function startHost(config) {
 
     let extendSeconds = 0;
     if (body.extendSeconds !== undefined) {
-      if (!isSpecInteger(body.extendSeconds)) {
+      if (!isExactSpecIntegerField(body, "extendSeconds")) {
         sendProblem(res, "invalid-request", "extendSeconds must be a non-negative integer");
         return;
       }
@@ -5392,8 +5948,22 @@ function startHost(config) {
           asset: alw.asset,
         };
         if (methodDef && methodDef.method === METHOD_SHARED_CREDIT) {
+          const rcptId = `rcpt-${padSeq(state.nextReceiptSeq++)}`;
           fundIntent.walletOwner = alw.owner;
           fundIntent.walletDeltaScaled = (-addScaled).toString();
+          fundIntent.fundingReceipt = {
+            id: rcptId,
+            kind: "funding",
+            owner: alw.owner,
+            allowanceId: alw.id,
+            issuedAt: nowIso(),
+            issuedAtMs: state.nowMs,
+            asset: alw.asset,
+            subtotal: formatDecimal(addScaled),
+            taxAmount: "0",
+            total: formatDecimal(addScaled),
+            url: config.login ? `${hostOrigin}/receipts/${rcptId}` : null,
+          };
         }
         alw.pendingRailIntents.push(fundIntent);
       }
@@ -5488,18 +6058,40 @@ function startHost(config) {
   function handleListUsage(req, res, parsedTarget, auth, alwId) {
     const q = parsedTarget.query;
     const filterUid = q.has("resourceUid") ? q.get("resourceUid") : null;
+    const filterFrom = q.has("from") ? q.get("from") : null;
+    const filterTo = q.has("to") ? q.get("to") : null;
 
     const pg = parsePagination(
       q,
-      new Set(["resourceUid"]),
+      new Set(["resourceUid", "from", "to"]),
       `usage:${alwId}`,
-      { p: auth.principal, resourceUid: filterUid },
+      { p: auth.principal, resourceUid: filterUid, from: filterFrom, to: filterTo },
       res,
     );
     if (!pg) return;
 
     if (filterUid !== null && !isValidIdentifier(filterUid)) {
       sendProblem(res, "invalid-request", "Invalid resourceUid filter");
+      return;
+    }
+    let fromMs = null;
+    if (filterFrom !== null) {
+      fromMs = parseRfc3339Utc(filterFrom);
+      if (fromMs === null) {
+        sendProblem(res, "invalid-request", "Invalid from Timestamp filter");
+        return;
+      }
+    }
+    let toMs = null;
+    if (filterTo !== null) {
+      toMs = parseRfc3339Utc(filterTo);
+      if (toMs === null) {
+        sendProblem(res, "invalid-request", "Invalid to Timestamp filter");
+        return;
+      }
+    }
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      sendProblem(res, "invalid-request", "from must not be later than to");
       return;
     }
 
@@ -5512,6 +6104,12 @@ function startHost(config) {
     let items = state.usageRecords.filter((u) => u.allowanceId === alw.id);
     if (filterUid !== null) {
       items = items.filter((u) => u.resourceUid === filterUid);
+    }
+    if (fromMs !== null) {
+      items = items.filter((u) => u.recordedAtMs >= fromMs);
+    }
+    if (toMs !== null) {
+      items = items.filter((u) => u.recordedAtMs < toMs);
     }
 
     items.sort((a, b) => {
@@ -5597,6 +6195,21 @@ function startHost(config) {
       return;
     }
 
+    // Check referenced body allowanceId visibility (422) & charge permission (403) BEFORE Expected-Generation (412) per http.md §10.2!
+    let targetAlw = null;
+    if (body.allowanceId !== undefined && body.allowanceId !== null) {
+      const alw = Object.hasOwn(state.allowances, body.allowanceId) ? state.allowances[body.allowanceId] : null;
+      if (!alw || !canReadAllowance(auth, alw)) {
+        sendProblem(res, "reference-not-found", "Allowance not found");
+        return;
+      }
+      if (!canFundAllowance(auth, alw)) {
+        sendProblem(res, "forbidden", "Principal lacks charge permission on Allowance");
+        return;
+      }
+      targetAlw = alw;
+    }
+
     if (expectedGen !== r.generation) {
       sendProblem(res, "generation-mismatch", "Expected-Generation does not match current Resource generation");
       return;
@@ -5609,23 +6222,39 @@ function startHost(config) {
       return;
     }
 
-    const reqOffering = body.offering || (r.settlement ? r.settlement.offering : null);
-    if (!reqOffering) {
-      sendProblem(res, "invalid-request", "offering is required");
-      return;
-    }
-    const off = findCurrentOfferingById(reqOffering.id);
-    if (!off) {
-      sendProblem(res, "reference-not-found", "Offering not found");
-      return;
-    }
-    if (off.revision !== reqOffering.revision) {
-      sendProblem(res, "offering-changed", "Offering revision is no longer current");
-      return;
-    }
-    if (off.form !== r.form) {
-      sendProblem(res, "invalid-spec", "Offering does not apply to this Resource form");
-      return;
+    const hasExistingBinding = Boolean(r.settlement && r.settlement.offering && r.offeringSnapshot);
+    const keepingBoundOffering = hasExistingBinding && (
+      body.offering === undefined ||
+      (body.offering.id === r.settlement.offering.id && body.offering.revision === r.settlement.offering.revision)
+    );
+
+    let off;
+    if (keepingBoundOffering) {
+      off = r.offeringSnapshot;
+    } else {
+      const reqOffering = body.offering;
+      if (!reqOffering) {
+        sendProblem(res, "invalid-request", "offering is required");
+        return;
+      }
+      const curOff = findCurrentOfferingById(reqOffering.id);
+      if (!curOff) {
+        sendProblem(res, "reference-not-found", "Offering not found");
+        return;
+      }
+      if (Array.isArray(state.delistedForms) && state.delistedForms.includes(curOff.form)) {
+        sendProblem(res, "offering-changed", "Offering is no longer published because its Form was delisted");
+        return;
+      }
+      if (curOff.revision !== reqOffering.revision) {
+        sendProblem(res, "offering-changed", "Offering revision is no longer current");
+        return;
+      }
+      if (curOff.form !== r.form) {
+        sendProblem(res, "invalid-spec", "Offering does not apply to this Resource form");
+        return;
+      }
+      off = curOff;
     }
     if (off.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
       sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
@@ -5633,22 +6262,14 @@ function startHost(config) {
     }
 
     let newAllowanceId = null;
-    if (body.allowanceId === undefined || body.allowanceId === null) {
+    if (targetAlw === null) {
       if (off.pricing !== "free") {
         sendProblem(res, "invalid-spec", "allowanceId is required unless target offering.pricing is free");
         return;
       }
       newAllowanceId = null;
     } else {
-      const alw = state.allowances[body.allowanceId];
-      if (!alw || !canReadAllowance(auth, alw)) {
-        sendProblem(res, "reference-not-found", "Allowance not found");
-        return;
-      }
-      if (!canFundAllowance(auth, alw)) {
-        sendProblem(res, "forbidden", "Principal lacks charge permission on Allowance");
-        return;
-      }
+      const alw = targetAlw;
       if (alw.status !== "active") {
         sendProblem(res, "allowance-state-conflict", "Allowance is not active");
         return;
@@ -5657,7 +6278,7 @@ function startHost(config) {
         sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
         return;
       }
-      if (off.acceptedMethods && !off.acceptedMethods.includes(alw.method)) {
+      if (Array.isArray(off.acceptedMethods) && !off.acceptedMethods.includes(alw.method)) {
         sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
         return;
       }
@@ -5692,6 +6313,9 @@ function startHost(config) {
       exitDeadline: null,
       paused: false,
     };
+    r.exportBlockedSinceMs = null;
+    r.exportBlockLastAccountedMs = null;
+    r.exportBlockExtensionMs = 0;
     r.offeringSnapshot = offSnap;
     r.generation += 1;
 
@@ -5706,7 +6330,7 @@ function startHost(config) {
 
   async function handleProtocolRequest(req, res) {
     try {
-      if (!checkTransportSecurity(req, res, expectedHostHeader, hostOrigin)) return;
+      if (!checkTransportSecurity(req, res, expectedHostHeader, hostOrigin, config.corsOrigins)) return;
       if (!checkContentLengthBeforeRead(req, res, config.maxRequestBytes)) return;
 
       const parsed = parseRequestTarget(req.url || "/");
@@ -5718,6 +6342,26 @@ function startHost(config) {
       const method = req.method || "GET";
       const segs = parsed.decodedSegs;
       const rawPath = parsed.rawPath;
+
+      // Optional CORS preflight OPTIONS (before authentication and without target lookup!)
+      const originHdr = getSingleHeader(req, "origin");
+      const acrmHdr = getSingleHeader(req, "access-control-request-method");
+      const isReceiptPath = segs.length === 2 && segs[0] === "receipts";
+      if (method === "OPTIONS" && originHdr.count === 1 && acrmHdr.count === 1 && acrmHdr.value.trim().length > 0) {
+        if ((rawPath === "/login-session" || rawPath === "/login-confirm" || isReceiptPath) && originHdr.value !== hostOrigin) {
+          delete res._corsHeaders;
+          sendProblem(res, "forbidden", "Cross-origin requests are not allowed on browser session routes");
+          return;
+        }
+        sendNoContent(res, {
+          "Access-Control-Allow-Origin": originHdr.value,
+          Vary: "Origin",
+          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, Expected-Generation, Payment-Credential",
+          "Access-Control-Expose-Headers": "Retry-After",
+        });
+        return;
+      }
 
       // Discovery: GET /.well-known/takoform
       if (rawPath === "/.well-known/takoform") {
@@ -5731,7 +6375,26 @@ function startHost(config) {
         return;
       }
 
-      // Browser direct-login session & confirmation routes on baseUrl's origin (when --login true)
+      // Browser direct-login session, confirmation, and receipt routes on host origin (strictly same-origin, cookie-auth only!)
+      if ((config.login && (rawPath === "/login-session" || rawPath === "/login-confirm")) || isReceiptPath) {
+        delete res._corsHeaders;
+        if (originHdr.count === 1 && originHdr.value !== hostOrigin) {
+          sendProblem(res, "forbidden", "Cross-origin requests are not allowed on browser session routes");
+          return;
+        }
+      }
+
+      if (isReceiptPath) {
+        if (method !== "GET") {
+          sendBlankProblem(res, 405, "Method Not Allowed", "Only GET is supported", { Allow: "GET" });
+          return;
+        }
+        const framed = await parseJsonFraming(req, res, "none");
+        if (!framed) return;
+        handleGetReceipt(req, res, parsed, segs[1]);
+        return;
+      }
+
       if (config.login && rawPath === "/login-session") {
         if (method !== "POST") {
           sendBlankProblem(res, 405, "Method Not Allowed", "Only POST is supported", { Allow: "POST" });
@@ -5764,6 +6427,24 @@ function startHost(config) {
       const sub = segs.slice(2);
       if (sub.some((s) => s === "")) {
         sendProblem(res, "not-found", "Route not found");
+        return;
+      }
+
+      // Optional fixture extension route: GET {root}/ext/resource-tag/ping
+      if (config.enableFixtureExtension && sub.length === 3 && sub[0] === "ext" && sub[1] === "resource-tag" && sub[2] === "ping") {
+        if (method !== "GET") {
+          sendBlankProblem(res, 405, "Method Not Allowed", "Only GET is supported", { Allow: "GET" });
+          return;
+        }
+        const auth = authenticateRequest(req, res);
+        if (!auth) return;
+        const framed = await parseJsonFraming(req, res, "none");
+        if (!framed) return;
+        if (parsed.query.size > 0) {
+          sendProblem(res, "invalid-request", "GET /ext/resource-tag/ping accepts no query parameters");
+          return;
+        }
+        sendJson(res, 200, { principal: auth.principal, tagSupported: true });
         return;
       }
 
@@ -5929,6 +6610,21 @@ function startHost(config) {
           const framed = await parseJsonFraming(req, res, "none");
           if (!framed) return;
           handleListOfferings(req, res, parsed);
+          return;
+        }
+
+        if (sub.length === 4 && sub[0] === "offerings" && sub[2] === "revisions") {
+          if (method !== "GET") {
+            sendBlankProblem(res, 405, "Method Not Allowed", "Only GET is supported", { Allow: "GET" });
+            return;
+          }
+          if (!config.publicOfferings) {
+            const auth = authenticateRequest(req, res);
+            if (!auth) return;
+          }
+          const framed = await parseJsonFraming(req, res, "none");
+          if (!framed) return;
+          handleGetOfferingRevision(req, res, parsed, sub[1], sub[3]);
           return;
         }
 
@@ -6132,7 +6828,7 @@ function startHost(config) {
           return;
         }
         const count = body.count === undefined ? 1 : body.count;
-        if (!Number.isSafeInteger(count) || count < 0) {
+        if (body.count !== undefined && !isExactSpecIntegerField(body, "count")) {
           sendProblem(res, "invalid-request", "count must be a non-negative integer");
           return;
         }
@@ -6192,6 +6888,90 @@ function startHost(config) {
         return;
       }
 
+      // POST /target/remove (out-of-band target entity removal without mutating host-state.json)
+      if (pathname === "/target/remove" && method === "POST") {
+        const body = await readAdminJson(req, res);
+        if (!body) return;
+        if (typeof body.resourceUid !== "string" || body.resourceUid.length === 0) {
+          sendProblem(res, "invalid-request", "resourceUid is required and must be a non-empty string");
+          return;
+        }
+        const uid = body.resourceUid;
+        let removed = false;
+        if (Object.hasOwn(targetState.kvEntries, uid)) {
+          delete targetState.kvEntries[uid];
+          removed = true;
+        }
+        if (Object.hasOwn(targetState.notes, uid)) {
+          delete targetState.notes[uid];
+          removed = true;
+        }
+        if (Object.hasOwn(targetState.greetings, uid)) {
+          delete targetState.greetings[uid];
+          removed = true;
+        }
+        if (Object.hasOwn(targetState.linkNodes, uid)) {
+          delete targetState.linkNodes[uid];
+          removed = true;
+        }
+        if (removed) {
+          saveTargetState();
+        }
+        sendJson(res, 200, { resourceUid: uid, removed });
+        return;
+      }
+
+      // POST /target/export-unavailable (toggle Host-imposed 503 unavailability on GET /resources/{uid}?refresh=true)
+      if (pathname === "/target/export-unavailable" && method === "POST") {
+        const body = await readAdminJson(req, res);
+        if (!body) return;
+        if (typeof body.resourceUid !== "string" || body.resourceUid.length === 0) {
+          sendProblem(res, "invalid-request", "resourceUid is required and must be a non-empty string");
+          return;
+        }
+        if (typeof body.unavailable !== "boolean") {
+          sendProblem(res, "invalid-request", "unavailable must be a boolean");
+          return;
+        }
+        if (!isPlainObject(state.exportUnavailable)) state.exportUnavailable = {};
+        const uid = body.resourceUid;
+        if (body.unavailable) {
+          state.exportUnavailable[uid] = true;
+        } else {
+          delete state.exportUnavailable[uid];
+          const r = Object.hasOwn(state.resources, uid) ? state.resources[uid] : null;
+          if (r && r.exportBlockedSinceMs !== null && r.exportBlockedSinceMs !== undefined) {
+            advanceExportBlockExtension(r, state.nowMs);
+            r.exportBlockedSinceMs = null;
+            r.exportBlockLastAccountedMs = null;
+          }
+        }
+        saveHostState();
+        sendJson(res, 200, { resourceUid: uid, unavailable: body.unavailable });
+        return;
+      }
+
+      // POST /forms/delist (delist Form from GET /forms & new POST /resources while preserving existing live Resources)
+      if (pathname === "/forms/delist" && method === "POST") {
+        const body = await readAdminJson(req, res);
+        if (!body) return;
+        if (typeof body.form !== "string" || !isValidExactUrl(body.form)) {
+          sendProblem(res, "invalid-request", "form must be a valid ExactUrl");
+          return;
+        }
+        if (!getImplementedFormSupport(body.form)) {
+          sendProblem(res, "not-found", "Form not found");
+          return;
+        }
+        if (!Array.isArray(state.delistedForms)) state.delistedForms = [];
+        if (!state.delistedForms.includes(body.form)) {
+          state.delistedForms.push(body.form);
+          saveHostState();
+        }
+        sendJson(res, 200, { form: body.form, delisted: true });
+        return;
+      }
+
       // POST /usage
       if (pathname === "/usage" && method === "POST") {
         const body = await readAdminJson(req, res);
@@ -6204,7 +6984,7 @@ function startHost(config) {
         }
         const measurementId = body.measurementId;
 
-        const qtyStr = typeof body.quantity === "number" && Number.isSafeInteger(body.quantity) && body.quantity >= 0
+        const qtyStr = typeof body.quantity === "number" && isExactSpecIntegerField(body, "quantity")
           ? String(body.quantity)
           : body.quantity;
         if (typeof qtyStr !== "string" || !NON_NEG_INT_STR_RE.test(qtyStr)) {
@@ -6324,11 +7104,38 @@ function startHost(config) {
           return;
         }
 
-        // Exact decimal ceil calculation
+        // Per-bucket cumulative aggregation over (allowanceId, resourceUid, componentId, periodStart, periodEnd)
+        // BEFORE ceil rounding to the bound Offering's billingPrecision (0..8)
         const qty = BigInt(qtyStr);
         const unitQty = BigInt(comp.unitQuantity);
         const unitPriceScaled = parseDecimal(comp.unitPrice);
-        const rawScaled = qty === 0n ? 0n : (qty * unitPriceScaled + unitQty - 1n) / unitQty;
+        const billingPrecision = Number.isInteger(offSnap.billingPrecision) && offSnap.billingPrecision >= 0 && offSnap.billingPrecision <= 8
+          ? offSnap.billingPrecision
+          : 8;
+        const factor = 10n ** BigInt(8 - billingPrecision);
+        const denom = unitQty * factor;
+        const ceilBucket = (totalQty) => (
+          totalQty === 0n || unitPriceScaled === 0n
+            ? 0n
+            : ((totalQty * unitPriceScaled + denom - 1n) / denom) * factor
+        );
+
+        let prevBucketQty = 0n;
+        for (const u of state.usageRecords) {
+          if (
+            u.kind === "metered" &&
+            u.allowanceId === alw.id &&
+            u.resourceUid === r.uid &&
+            u.componentId === comp.id &&
+            parseRfc3339Utc(u.periodStart) === pStartMs &&
+            parseRfc3339Utc(u.periodEnd) === pEndMs
+          ) {
+            prevBucketQty += BigInt(u.quantity || "0");
+          }
+        }
+        const prevBucketCeil = ceilBucket(prevBucketQty);
+        const newBucketCeil = ceilBucket(prevBucketQty + qty);
+        const rawScaled = newBucketCeil > prevBucketCeil ? newBucketCeil - prevBucketCeil : 0n;
 
         const avail = allowanceAvailableScaled(alw);
         const exceeded = rawScaled > avail;
@@ -6442,7 +7249,7 @@ function startHost(config) {
         alw.totalTaxScaled = (BigInt(alw.totalTaxScaled || "0") + taxScaled).toString();
         recordBilledEvent(alw.owner, alw.id, alw.asset, subtotal);
 
-        const rcpt = createReceipt(alw.owner, alw.id, alw.asset, subtotal, taxScaled, total);
+        const rcpt = createReceipt(alw.owner, alw.id, alw.asset, "invoice", subtotal, taxScaled, total);
         alw.receiptUrl = rcpt.url;
 
         if (total > 0n) {
@@ -6575,6 +7382,7 @@ function startHost(config) {
           const openAmt = BigInt(att.amountScaled);
           const total = openAmt + taxScaled;
           att.status = "confirmed";
+          extendIdempotencyRetentionForAttempt(att.attemptId);
           alw.status = "active";
           alw.wasEverActivated = true;
           alw.maxScaled = openAmt.toString();
@@ -6588,7 +7396,7 @@ function startHost(config) {
             alw.windowStartedAtMs = state.nowMs;
             alw.windowExpiresAtMs = state.nowMs + alw.windowSeconds * 1000;
           }
-          const rcpt = createReceipt(alw.owner, alw.id, alw.asset, openAmt, taxScaled, total);
+          const rcpt = createReceipt(alw.owner, alw.id, alw.asset, "funding", openAmt, taxScaled, total);
           alw.receiptUrl = rcpt.url;
           if (total > 0n) {
             alw.pendingRailIntents.push({
@@ -6625,6 +7433,7 @@ function startHost(config) {
           const addAmt = BigInt(att.amountScaled);
           const total = addAmt + taxScaled;
           att.status = "confirmed";
+          extendIdempotencyRetentionForAttempt(att.attemptId);
           alw.maxScaled = (BigInt(alw.maxScaled) + addAmt).toString();
           alw.prepaidTaxScaled = (BigInt(alw.prepaidTaxScaled || "0") + taxScaled).toString();
           alw.totalTaxScaled = (BigInt(alw.totalTaxScaled || "0") + taxScaled).toString();
@@ -6638,7 +7447,7 @@ function startHost(config) {
           if (addAmt > 0n) {
             maybeReactivateExhaustedAllowance(alw);
           }
-          const rcpt = createReceipt(alw.owner, alw.id, alw.asset, addAmt, taxScaled, total);
+          const rcpt = createReceipt(alw.owner, alw.id, alw.asset, "funding", addAmt, taxScaled, total);
           alw.receiptUrl = rcpt.url;
           if (total > 0n) {
             alw.pendingRailIntents.push({
@@ -6692,6 +7501,7 @@ function startHost(config) {
           }
           att.status = "failed";
           att.failureMessage = msg;
+          extendIdempotencyRetentionForAttempt(att.attemptId);
           alw.pendingOpenAmountScaled = "0";
           alw.pendingOpenExpiresAtMs = null;
           alw.nextAction = null;
@@ -6714,6 +7524,7 @@ function startHost(config) {
           }
           att.status = "failed";
           att.failureMessage = msg;
+          extendIdempotencyRetentionForAttempt(att.attemptId);
           alw.pendingTopUp = null;
           alw.nextAction = null;
           alw.failureMessage = msg;
@@ -6781,12 +7592,27 @@ function startHost(config) {
           sendProblem(res, "not-found", "Offering not found");
           return;
         }
-        const nextRev = (state.offeringRevisions[tpl.id] || 1) + 1;
+        if (body.unitPrice !== undefined && parseDecimal(body.unitPrice) === null) {
+          sendProblem(res, "invalid-request", "unitPrice must be a valid DecimalAmount");
+          return;
+        }
+        const curRev = state.offeringRevisions[tpl.id] || 1;
+        const curOff = state.offeringHistory[`${tpl.id}@r${curRev}`] || buildOfferingObject(tpl, curRev);
+        const nextRev = curRev + 1;
         state.offeringRevisions[tpl.id] = nextRev;
         const off = buildOfferingObject(tpl, nextRev);
+        off.components = JSON.parse(JSON.stringify(curOff.components));
+        if (body.unitPrice !== undefined && off.components.length > 0) {
+          const targetComp = off.components.find((c) => c.kind === "metered") || off.components[0];
+          if (targetComp.kind === "metered") {
+            targetComp.unitPrice = body.unitPrice;
+          } else {
+            targetComp.price = body.unitPrice;
+          }
+        }
         state.offeringHistory[`${off.id}@${off.revision}`] = off;
         saveHostState();
-        sendJson(res, 200, { offeringId: tpl.id, revision: off.revision });
+        sendJson(res, 200, { offeringId: tpl.id, revision: off.revision, offering: off });
         return;
       }
 

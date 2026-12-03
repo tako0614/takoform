@@ -40,6 +40,8 @@ bun conformance/v1/reference-host.mjs --port 8701 --admin-port 8702 --state /tmp
 | `--operation-timeout N` | `600` | `limits.operationTimeoutSeconds` |
 | `--exec-delay-ms N` | `50` | Milliseconds an Operation stays `pending` before completing (`0` completes synchronously) |
 | `--tokens SPEC` | `tok-a=principal-a,tok-b=principal-b,tok-ro=principal-a:member-ro` | Comma-separated `token=principal[:actor]` pairs; empty string `""` enables unauthenticated loopback mode (`authentication.schemes: []`) |
+| `--cors-origins SPEC` | `""` | Optional comma-separated allowlisted browser origins enabling CORS preflight `OPTIONS` (`204` without auth or target lookup), `Vary: Origin` on cacheable public responses, and `Access-Control-Expose-Headers: Retry-After` |
+| `--enable-fixture-extension true\|false` | `false` | When `true`, advertises fixture extension `https://extensions.publisher.example/resource-tag/1.0.0` (`{ "route": "<baseUrl>/ext/resource-tag/ping" }`), serves authenticated `GET {root}/ext/resource-tag/ping`, and accepts `UpdateResource.extensions["https://extensions.publisher.example/resource-tag/1.0.0"] = { "tag": string }` on `PUT /resources/{uid}` |
 
 The Host binds only to `127.0.0.1`, sets `baseUrl` to
 `http://127.0.0.1:<actualPort>/takoform/v1`, enforces `Host: 127.0.0.1:<actualPort>`
@@ -81,14 +83,25 @@ accepting API `Bearer` tokens outside `{root}`):
   `Set-Cookie: takoform_browser_session=<id>; HttpOnly; SameSite=Lax; Path=/`.
 - `GET /login-confirm` requires a valid `takoform_browser_session` cookie
   (`401` otherwise) and returns `200` (`text/html` rendered form or
-  `application/json` when `Accept: application/json`) with a fresh single-use
-  `csrfToken` bound to that browser session, never auto-approving on `GET`.
+  `application/json` when `Accept: application/json`), never auto-approving on
+  `GET`. When `?code=<userCode>` resolves to a pending login attempt, the
+  response displays that attempt's actual `clientName` and issues a fresh
+  single-use `csrfToken` bound strictly to `(browserSessionId, loginId)`. When
+  `?code=` is absent or does not match a pending attempt, the response renders
+  code entry with no approval `csrfToken` (`null`).
 - `POST /login-confirm` requires the matching `takoform_browser_session` cookie
-  and single-use `csrfToken`, accepts `application/x-www-form-urlencoded` (from
-  the HTML form) or `application/json` with `userCode` and
-  `decision: "approve" | "deny"`, rate-limits `userCode` guesses separately
-  from `/poll`, and approves or denies the matching pending login attempt for
-  that browser session's Principal.
+  and single-use `csrfToken` bound to the resolved pending attempt's `loginId`,
+  accepts `application/x-www-form-urlencoded` (from the HTML form) or
+  `application/json` with `userCode` and `decision: "approve" | "deny"`,
+  rate-limits `userCode` guesses separately from `/poll`, and approves or denies
+  the matching pending login attempt for that browser session's Principal.
+- `GET /receipts/{id}` (human receipt document route outside `{root}`) requires
+  a valid `takoform_browser_session` cookie (`401` otherwise, never accepting
+  API `Bearer` tokens outside `{root}`), enforces the same current billing-read
+  permission check as `GET {root}/billing/summary`, returns `200`
+  (`application/json`) for an authorized receipt belonging to that browser
+  session's Principal, and `404` otherwise. When `--login false`, receipts
+  advertise `url: null`.
 
 ## 3. Forms
 
@@ -123,12 +136,13 @@ When `--settlement true`, `Discovery.settlement` publishes:
 | `https://payment-methods.example/corporate-invoice/1.0.0` | `postpaid` | `"0"` | `true` | `null` | `true` | `"none"` | `true` | Confirms synchronously (`200 active`), supports `$0` zero-cap & standing ongoing periodic billing via admin `POST /billing/cycle`. |
 | `https://payment-methods.example/card-hold/1.0.0` | `authorize_capture` | `"1.00"` | `false` | `432000` | `false` | `"full"` | `true` | Finite 5-day authorization hold; confirms synchronously (`200 active`), rejects standing (`windowSeconds: null`) and top-ups (`addAmount > 0`) with `422 invalid-spec`. |
 
-Published Offerings (starting at `revision: "r1"`, `asset: "USD"`, `taxMode: "exclusive"`, metered billing precision `8` decimal places per submitted interval, `termsUrl: "https://terms.host.example/v1/offerings/<id>"`):
+Published Offerings (starting at `revision: "r1"`, `asset: "USD"`, `taxMode: "exclusive"`, `billingPrecision: 8` unless noted, `termsUrl: "https://terms.host.example/v1/offerings/<id>"`):
 
 | `id` | Form | `pricing` | `exitGraceSeconds` | Components |
 | --- | --- | --- | --- | --- |
 | `kv-standard` | `key-value-entry/1.0.0` | `"metered"` | `86400` | `create-fee`: create `"0.01"`; `update-fee`: update `"0.005"`; `storage`: metered `byte-seconds/1.0.0` `unitQuantity: "1000"` `unitPrice: "0.000007"` |
 | `kv-metered-only` | `key-value-entry/1.0.0` | `"metered"` | `86400` | `storage`: metered `byte-seconds/1.0.0` `unitQuantity: "1000"` `unitPrice: "0.000007"` |
+| `kv-cent-metered` | `key-value-entry/1.0.0` | `"metered"` | `86400` | `billingPrecision: 2`; `storage`: metered `byte-seconds/1.0.0` `unitQuantity: "1000"` `unitPrice: "0.007"` |
 | `note-standard` | `immutable-note/1.0.0` | `"metered"` | `86400` | `create-fee`: create `"0.01"` |
 | `note-free` | `immutable-note/1.0.0` | `"free"` | `86400` | `[]` (no Allowance required on `POST /resources` or `POST /resources/{uid}/billing`) |
 | `note-included` | `immutable-note/1.0.0` | `"included"` | `86400` | `[]` (zero-priced entitlement bound to `$0` `corporate-invoice` Allowance; requires `includedEntitlement: true`, `403 forbidden` otherwise) |
@@ -144,14 +158,17 @@ Listens unauthenticated on `127.0.0.1:<adminPort>` (JSON):
 | `POST /faults` | `{ "point": string, "count"?: number }`. Arms fault (`crash-after-accept`, `crash-during-execution`, `crash-after-target-effect`, `crash-after-rail-effect`, `execution-uncertain`, `execution-fail-none`, `execution-fail-partial`, `private-inputs-expired`, `payment-decline`, `target-unreachable`, `rate-limited`, `metering-drain-pending`). All `crash-*` faults MUST terminate abruptly with `SIGKILL` (`process.kill(process.pid, "SIGKILL")`). |
 | `POST /clock` / `GET /clock` | `{ "advanceSeconds": number }` / returns `{ "now": Timestamp }`. Runs due periodic checks (window expiry, hold `reconcileLimitSeconds`, operation timeout, metering drain `usageDelayLimitSeconds`, exhausted auto-close, pending checkout expiry, login expiry). |
 | `POST /target/resolve` | `{ "operationId": string, "outcome": "complete" \| "none" \| "partial" }`. Resolves a `reconciling: true` Operation; when `target-state.json` already recorded the applied effect for `operationId` (e.g. after `crash-after-target-effect`), reconciles directly from `target-state.json` without re-applying. |
-| `POST /usage` | `{ "allowanceId"?: string, "resourceUid": string, "componentId": string, "quantity": string, "periodStart": Timestamp, "periodEnd": Timestamp, "measurementId": string }`. `measurementId` is REQUIRED (`400` if absent; identical replay returns `200` idempotently; conflicting payload returns `409`). Enforces binding start time, half-open `[start, end)` attribution (point readings at an exact `/billing` switch timestamp belong to the new binding), Allowance stopped-interval history (even after reactivation), earliest `DELETE` cutoff, exact 8-decimal `ceil` rounding, and exhaustion on positive overflow leaving `availableAmount == "0"`. |
+| `POST /target/remove` | `{ "resourceUid": string }`. Removes the underlying managed entity out-of-band directly from `target-state.json` without mutating `host-state.json` (for testing `?refresh=true` out-of-band absence and absent-target `DELETE` convergence). |
+| `POST /target/export-unavailable` | `{ "resourceUid": string, "unavailable": boolean }`. Toggles Host-imposed refresh/export unavailability (`503`) on `GET /resources/{uid}?refresh=true`; when an authorized `?refresh=true` hits `503` during active exit grace, tracks the blocked window and extends `Resource.settlement.exitDeadline` until unavailability ends. |
+| `POST /forms/delist` | `{ "form": ExactUrl }`. Delists a Form from `GET /forms` and omits its Offerings from `GET /offerings` (rejecting new `POST /resources` with `422 invalid-spec` while preserving `GET /offerings/{id}/revisions/{revision}` history and lifecycle operations on existing live Resources). |
+| `POST /usage` | `{ "allowanceId"?: string, "resourceUid": string, "componentId": string, "quantity": string, "periodStart": Timestamp, "periodEnd": Timestamp, "measurementId": string }`. `measurementId` is REQUIRED (`400` if absent; identical replay returns `200` idempotently; conflicting payload returns `409`). Enforces binding start time, half-open `[start, end)` attribution (point readings at an exact `/billing` switch timestamp belong to the new binding), Allowance stopped-interval history (even after reactivation), earliest `DELETE` cutoff, exact per-bucket aggregation before `ceil` rounding to the bound Offering's `billingPrecision` (so split submissions for the same `(resourceUid, componentId, periodStart, periodEnd)` bucket bill the same cumulative total as a single aggregated reading), and exhaustion on positive overflow leaving `availableAmount == "0"`. |
 | `POST /usage/drain` | `{ "allowanceId": string }`. Confirms final pre-`stoppedAt` metering drain on a `"closing"` Allowance (rejecting non-`"closing"` Allowances with `409` and binding the acknowledgement to the current `stoppedAt` timestamp) so it can finalize to `"closed"` once holds are zero. Note: any Allowance with active or historical metered bindings enters `"closing"` (`202`) on close until `POST /usage/drain` is called or `usageDelayLimitSeconds` elapses after `stoppedAt`. |
 | `POST /billing/cycle` | `{ "allowanceId": string, "taxRate"?: string }`. Runs a periodic interim billing cycle on an active standing `postpaid` Allowance without closing it, remembering `taxRate` for final unbilled close invoicing and updating `billedAmount`, `receiptUrl`, and `GET /billing/summary`. |
 | `POST /checkout/confirm` | `{ "allowanceId": string, "attemptId": string, "taxAmount"?: string }`. `attemptId` is REQUIRED (`400` if absent). Confirms the exact pending `card-checkout` attempt; if the attempt was locally expired or cancelled/closed, records a one-time late-arrival refund/credit movement without resurrecting a closed Allowance or mutating another attempt. |
 | `POST /checkout/fail` | `{ "allowanceId": string, "attemptId": string, "message"?: string }`. `attemptId` is REQUIRED (`400` if absent). Fails only the matching pending `card-checkout` attempt. |
 | `POST /wallet` | `{ "principal": string, "balance": DecimalAmount }` (or `GET /wallet?principal=<id>`). Reads or sets a Principal's `shared-credit` wallet balance. |
 | `GET /rail/movements` | Returns `{ "items": [{ "key", "kind", "method", "amount", "asset", "at" }] }` from independent `rail-state.json` for verifying zero double-charge / zero double-refund across crashes. |
-| `POST /offering/bump` | `{ "offeringId": string }`. Increments Offering revision (`r1` -> `r2`). |
+| `POST /offering/bump` | `{ "offeringId": string, "unitPrice"?: DecimalAmount }`. Increments Offering revision (`r1` -> `r2`) and optionally updates the first component's `unitPrice` on the new revision (while preserving prior revisions unchanged in `GET /offerings/{id}/revisions/{revision}`). |
 | `POST /permissions` | `{ "principal": string, "actor"?: string, "owner"?: string, "resourceUid"?: string, "read"?: boolean, "write"?: boolean, "fund"?: boolean, "reference"?: boolean, "includedEntitlement"?: boolean }`. Actor rules are keyed by `(principal, actor)` so identically named actors across different Principals never collide. |
 | `POST /login/approve` | `{ "loginId": string, "principal": string, "actor"?: string, "label"?: string, "expiresInSeconds"?: number \| null }`. |
 | `POST /login/deny` | `{ "loginId": string }`. Marks a pending login `"denied"`. |

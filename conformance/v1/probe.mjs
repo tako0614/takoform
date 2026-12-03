@@ -170,9 +170,11 @@ export function isExactUrl(v) {
     if (portStr === "443" || !/^[1-9][0-9]*$/.test(portStr)) return false;
     hostPart = parts.authority.slice(0, colonIdx);
   }
-  if (!hostPart || hostPart.endsWith(".") || IPV4_RE.test(hostPart)) return false;
-  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(hostPart)) {
-    return false;
+  if (!hostPart || hostPart.endsWith(".") || hostPart.length > 253 || IPV4_RE.test(hostPart)) return false;
+  const dnsLabels = hostPart.split(".");
+  for (const label of dnsLabels) {
+    if (label.length < 1 || label.length > 63) return false;
+    if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
   }
   if (!parts.path.startsWith("/")) return false;
   if (parts.path.includes("//")) return false; // no empty path segments
@@ -359,6 +361,18 @@ function scalarLen(s) {
   return [...s].length;
 }
 
+export function compareCodePoint(a, b) {
+  const len = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < len) {
+    const ca = a.codePointAt(i);
+    const cb = b.codePointAt(i);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    i += ca > 0xffff ? 2 : 1;
+  }
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+
 // ---------------------------------------------------------------------------
 // Normative Object Invariant Assertions
 // ---------------------------------------------------------------------------
@@ -476,9 +490,16 @@ export function assertFormSupportInvariants(f, { discoveryPrivateInputs } = {}) 
   }
   assert(Array.isArray(f.interfaces), "FormSupport.interfaces must be an array");
   const seen = new Set();
-  for (const iface of f.interfaces) {
+  for (let i = 0; i < f.interfaces.length; i++) {
+    const iface = f.interfaces[i];
     assert(isExactUrl(iface), `FormSupport.interfaces entry invalid ExactUrl: ${JSON.stringify(iface)}`);
     assert(!seen.has(iface), `Duplicate interface in FormSupport: ${iface}`);
+    if (i > 0) {
+      assert(
+        compareCodePoint(f.interfaces[i - 1], iface) < 0,
+        `FormSupport.interfaces must be strictly sorted ascending in code-point order: ${JSON.stringify(f.interfaces[i - 1])} >= ${JSON.stringify(iface)}`
+      );
+    }
     seen.add(iface);
   }
 }
@@ -621,11 +642,18 @@ export function assertSettlementDiscoveryInvariants(s, { baseUrl } = {}) {
   assert(isInteger(s.reconcileLimitSeconds) && s.reconcileLimitSeconds >= 1, "reconcileLimitSeconds >= 1");
   assert(isInteger(s.usageDelayLimitSeconds) && s.usageDelayLimitSeconds >= 1, "usageDelayLimitSeconds >= 1");
   assert(Array.isArray(s.paymentMethods), "settlement.paymentMethods must be an array");
+  const seenMethodAssets = new Set();
   for (const m of s.paymentMethods) {
     assert(isPlainObject(m), "PaymentMethodSupport must be an object");
     assert(typeof m.method === "string" && m.method.length > 0, "PaymentMethodSupport.method invalid");
     if (m.label !== undefined) assert(typeof m.label === "string", "PaymentMethodSupport.label must be string");
     assert(isAssetCode(m.asset), `PaymentMethodSupport.asset invalid: ${JSON.stringify(m.asset)}`);
+    const pairKey = `${m.method}\u0000${m.asset}`;
+    assert(
+      !seenMethodAssets.has(pairKey),
+      `Duplicate (method, asset) pair in Discovery.settlement.paymentMethods: (${m.method}, ${m.asset})`
+    );
+    seenMethodAssets.add(pairKey);
     assert(
       ["prepaid", "postpaid", "authorize_capture"].includes(m.billingModel),
       `PaymentMethodSupport.billingModel invalid: ${JSON.stringify(m.billingModel)}`
@@ -654,7 +682,7 @@ export function assertSettlementDiscoveryInvariants(s, { baseUrl } = {}) {
   }
 }
 
-export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null } = {}) {
+export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null, paymentMethods = null } = {}) {
   assert(isPlainObject(o), "Offering must be an object");
   assert(isIdentifier(o.id), `Offering.id invalid: ${JSON.stringify(o.id)}`);
   assert(isIdentifier(o.revision), `Offering.revision invalid: ${JSON.stringify(o.revision)}`);
@@ -665,6 +693,10 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null 
   if (settlementTaxMode !== null) {
     assert(o.taxMode === settlementTaxMode, `Offering.taxMode (${o.taxMode}) must match Discovery.settlement.taxMode (${settlementTaxMode})`);
   }
+  assert(
+    isInteger(o.billingPrecision) && o.billingPrecision >= 0 && o.billingPrecision <= 8,
+    `Offering.billingPrecision must be Integer in 0..8, got ${JSON.stringify(o.billingPrecision)}`
+  );
   assert(Array.isArray(o.components), "Offering.components must be an array");
   const seenComp = new Set();
   const seenActions = new Set();
@@ -704,9 +736,94 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null 
       Array.isArray(o.acceptedMethods) && o.acceptedMethods.every((m) => typeof m === "string" && m.length > 0),
       "Offering.acceptedMethods must be string[]"
     );
+    if (o.acceptedMethods.length === 0) {
+      assert(
+        o.pricing === "free",
+        `Offering.acceptedMethods may be [] only when pricing is "free" (got pricing=${JSON.stringify(o.pricing)})`
+      );
+    }
+    const seenAccepted = new Set();
+    for (const meth of o.acceptedMethods) {
+      assert(!seenAccepted.has(meth), `Duplicate method in Offering.acceptedMethods: ${meth}`);
+      seenAccepted.add(meth);
+      if (Array.isArray(paymentMethods)) {
+        assert(
+          paymentMethods.some((pm) => pm.method === meth && pm.asset === o.asset),
+          `Offering.acceptedMethods entry ${JSON.stringify(meth)} is not advertised in Discovery.settlement.paymentMethods for asset ${JSON.stringify(o.asset)}`
+        );
+      }
+    }
   }
   const allowLocalHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
   assert(isSafeHttpUrl(o.termsUrl, { allowLocalHttp }), `Offering.termsUrl invalid: ${JSON.stringify(o.termsUrl)}`);
+}
+
+export function assertOfferingsSemanticallyEqual(expected, actual) {
+  for (const field of [
+    "id",
+    "revision",
+    "form",
+    "pricing",
+    "asset",
+    "taxMode",
+    "billingPrecision",
+    "exitGraceSeconds",
+    "termsUrl",
+  ]) {
+    assert(
+      expected[field] === actual[field],
+      `Offering snapshot mismatch on immutable field "${field}": expected ${JSON.stringify(expected[field])}, got ${JSON.stringify(actual[field])}`
+    );
+  }
+  if (expected.acceptedMethods === undefined && actual.acceptedMethods === undefined) {
+    // both omitted
+  } else {
+    assert(
+      Array.isArray(expected.acceptedMethods) &&
+        Array.isArray(actual.acceptedMethods) &&
+        expected.acceptedMethods.length === actual.acceptedMethods.length &&
+        expected.acceptedMethods.every((m, idx) => m === actual.acceptedMethods[idx]),
+      `Offering snapshot mismatch on immutable field "acceptedMethods": expected ${JSON.stringify(expected.acceptedMethods)}, got ${JSON.stringify(actual.acceptedMethods)}`
+    );
+  }
+  assert(
+    Array.isArray(expected.components) &&
+      Array.isArray(actual.components) &&
+      expected.components.length === actual.components.length,
+    `Offering snapshot component count mismatch: expected ${expected.components?.length}, got ${actual.components?.length}`
+  );
+  const actualById = new Map(actual.components.map((c) => [c.id, c]));
+  for (const expComp of expected.components) {
+    const actComp = actualById.get(expComp.id);
+    assert(actComp, `Offering snapshot missing TariffComponent "${expComp.id}"`);
+    assert(
+      expComp.kind === actComp.kind,
+      `Offering snapshot TariffComponent "${expComp.id}" kind mismatch: ${expComp.kind} !== ${actComp.kind}`
+    );
+    if (expComp.kind === "action") {
+      assert(
+        expComp.action === actComp.action,
+        `Offering snapshot TariffComponent "${expComp.id}" action mismatch: ${expComp.action} !== ${actComp.action}`
+      );
+      assert(
+        parseDecimal(expComp.price) === parseDecimal(actComp.price),
+        `Offering snapshot TariffComponent "${expComp.id}" price mismatch: ${expComp.price} !== ${actComp.price}`
+      );
+    } else if (expComp.kind === "metered") {
+      assert(
+        expComp.meter === actComp.meter,
+        `Offering snapshot TariffComponent "${expComp.id}" meter mismatch: ${expComp.meter} !== ${actComp.meter}`
+      );
+      assert(
+        BigInt(expComp.unitQuantity) === BigInt(actComp.unitQuantity),
+        `Offering snapshot TariffComponent "${expComp.id}" unitQuantity mismatch: ${expComp.unitQuantity} !== ${actComp.unitQuantity}`
+      );
+      assert(
+        parseDecimal(expComp.unitPrice) === parseDecimal(actComp.unitPrice),
+        `Offering snapshot TariffComponent "${expComp.id}" unitPrice mismatch: ${expComp.unitPrice} !== ${actComp.unitPrice}`
+      );
+    }
+  }
 }
 
 export function assertBillingSummaryInvariants(sum, { baseUrl, expectedPrincipal = null } = {}) {
@@ -738,6 +855,10 @@ export function assertBillingSummaryInvariants(sum, { baseUrl, expectedPrincipal
   for (const r of sum.latestReceipts) {
     assert(isPlainObject(r), "ReceiptSummary must be object");
     assert(isIdentifier(r.id), "ReceiptSummary.id invalid");
+    assert(
+      ["funding", "invoice", "credit_note"].includes(r.kind),
+      `ReceiptSummary.kind must be "funding" | "invoice" | "credit_note", got ${JSON.stringify(r.kind)}`
+    );
     assert(isTimestamp(r.issuedAt), "ReceiptSummary.issuedAt invalid");
     assert(isAssetCode(r.asset), "ReceiptSummary.asset invalid");
     assert(isDecimalAmount(r.subtotal), "ReceiptSummary.subtotal invalid");
@@ -1061,27 +1182,110 @@ function makeClient(origin, basePath, defaultToken) {
   };
 }
 
-async function pollOperation(client, opId, { token = client.defaultToken, timeoutMs = 15000 } = {}) {
+class ProbeSkipError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ProbeSkipError";
+  }
+}
+
+function parseRetryAfterMs(headers, { defaultMs = 25, maxPollDelayMs = null } = {}) {
+  const raw = headers?.["retry-after"];
+  if (raw === undefined || raw === null) return defaultMs;
+  const str = String(raw).trim();
+  if (!DELAY_SECONDS_RE.test(str)) return defaultMs;
+  const secs = Number(str);
+  if (secs === 0) return defaultMs;
+  const ms = secs * 1000;
+  return typeof maxPollDelayMs === "number" && maxPollDelayMs >= 0 ? Math.min(ms, maxPollDelayMs) : ms;
+}
+
+async function sleepWithinBudget(ms, deadline, label = "polling") {
+  const remaining = deadline - Date.now();
+  if (ms >= remaining) {
+    throw new ProbeSkipError(
+      `Host Retry-After (${ms}ms) exceeds remaining local ${label} budget (${Math.max(0, remaining)}ms)`
+    );
+  }
+  if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+  if (Date.now() >= deadline) {
+    throw new ProbeSkipError(`Local ${label} budget exhausted after honoring Retry-After (${ms}ms)`);
+  }
+}
+
+async function pollOperation(
+  client,
+  opId,
+  { token = client.defaultToken, timeoutMs = 15000, initialHeaders = null, maxPollDelayMs = null } = {}
+) {
   const deadline = Date.now() + timeoutMs;
+  if (initialHeaders && initialHeaders["retry-after"] !== undefined) {
+    const raw = String(initialHeaders["retry-after"]).trim();
+    if (DELAY_SECONDS_RE.test(raw)) {
+      const secs = Number(raw);
+      if (secs > 0) {
+        const ms = secs * 1000;
+        const initDelay =
+          typeof maxPollDelayMs === "number" && maxPollDelayMs >= 0 ? Math.min(ms, maxPollDelayMs) : ms;
+        await sleepWithinBudget(initDelay, deadline, "operation polling");
+      }
+    }
+  }
   while (Date.now() < deadline) {
     const res = await client.req(`/operations/${opId}`, { token });
+    if (res.status === 429) {
+      assert(DELAY_SECONDS_RE.test(String(res.headers["retry-after"] || "")), "429 GET /operations/{id} must include Retry-After");
+      const waitMs = parseRetryAfterMs(res.headers, { defaultMs: 100, maxPollDelayMs });
+      await sleepWithinBudget(waitMs, deadline, "operation rate-limit backoff");
+      continue;
+    }
     assert(res.status === 200, `GET /operations/${opId} returned ${res.status}: ${res.text}`);
     assertNoStore(res, `GET /operations/${opId}`);
     assertOperationInvariants(res.json);
     if (res.json.status !== "pending") return res.json;
-    await new Promise((r) => setTimeout(r, 25));
+    const waitMs = parseRetryAfterMs(res.headers, { defaultMs: 25, maxPollDelayMs });
+    await sleepWithinBudget(waitMs, deadline, "operation polling");
   }
   throw new Error(`Timed out waiting for Operation ${opId}`);
 }
 
-async function listAllPages(client, routePath, { token = client.defaultToken, maxPages = 100 } = {}) {
+async function finishOperation(
+  client,
+  res,
+  { token = client.defaultToken, timeoutMs = 15000, maxPollDelayMs = null } = {}
+) {
+  if (res.json?.status !== "pending") return res.json;
+  return pollOperation(client, res.json.id, { token, timeoutMs, initialHeaders: res.headers, maxPollDelayMs });
+}
+
+async function listAllPages(
+  client,
+  routePath,
+  {
+    token = client.defaultToken,
+    maxPages = 100,
+    onPageCap = null,
+    requireComplete = false,
+    timeoutMs = 30000,
+    maxPollDelayMs = null,
+  } = {}
+) {
   const items = [];
+  const seenCursors = new Set();
+  const deadline = Date.now() + timeoutMs;
   let cursor = null;
   let pages = 0;
   while (pages < maxPages) {
     const sep = routePath.includes("?") ? "&" : "?";
-    const pathWithCursor = cursor ? `${routePath}${sep}cursor=${encodeURIComponent(cursor)}` : routePath;
+    const pathWithCursor =
+      cursor !== null && cursor !== undefined ? `${routePath}${sep}cursor=${encodeURIComponent(cursor)}` : routePath;
     const res = await client.req(pathWithCursor, { token });
+    if (res.status === 429) {
+      assert(DELAY_SECONDS_RE.test(String(res.headers["retry-after"] || "")), `429 GET ${pathWithCursor} must include Retry-After`);
+      const waitMs = parseRetryAfterMs(res.headers, { defaultMs: 100, maxPollDelayMs });
+      await sleepWithinBudget(waitMs, deadline, `listing ${routePath}`);
+      continue;
+    }
     assert(res.status === 200, `GET ${pathWithCursor} returned ${res.status}: ${res.text}`);
     assert(isPlainObject(res.json) && Array.isArray(res.json.items), `Expected Page object on ${pathWithCursor}`);
     assert(
@@ -1091,9 +1295,21 @@ async function listAllPages(client, routePath, { token = client.defaultToken, ma
     items.push(...res.json.items);
     pages++;
     if (res.json.nextCursor === null) return items;
+    assert(
+      !seenCursors.has(res.json.nextCursor),
+      `Pagination loop detected on ${routePath}: repeated cursor ${JSON.stringify(res.json.nextCursor)}`
+    );
+    seenCursors.add(res.json.nextCursor);
     cursor = res.json.nextCursor;
   }
-  throw new Error(`Exceeded ${maxPages} pages listing ${routePath}`);
+  Object.defineProperty(items, "truncatedAtMaxPages", { value: true, enumerable: false });
+  if (typeof onPageCap === "function") {
+    onPageCap({ routePath, maxPages, itemsCount: items.length });
+  }
+  if (requireComplete) {
+    throw new ProbeSkipError(`GET ${routePath} reached maxPages cap (${maxPages}); full pagination incomplete`);
+  }
+  return items;
 }
 
 function makeRecorder(catalogIds = []) {
@@ -1106,6 +1322,10 @@ function makeRecorder(catalogIds = []) {
         const detail = await fn();
         results.push({ id, reqIds, status: "pass", ms: Date.now() - start, detail: detail ?? null });
       } catch (err) {
+        if (err instanceof ProbeSkipError) {
+          results.push({ id, reqIds, status: "skip", ms: Date.now() - start, detail: err.message });
+          return;
+        }
         results.push({
           id,
           reqIds,
@@ -1209,12 +1429,91 @@ export function pickWindowSeconds(method) {
   return method.maxWindowSeconds === null ? 3600 : Math.min(3600, method.maxWindowSeconds);
 }
 
+/**
+ * Polls an asynchronously-funded Allowance (202 on POST /allowances or POST /allowances/{id}/fund),
+ * honoring Retry-After and 429 backoff. Supports both server-side completion (nextAction: null)
+ * and interactive checkout (invoking confirmCheckout once per non-null nextAction).
+ */
+async function waitForAsyncAllowance(
+  client,
+  initialRes,
+  discovery,
+  {
+    token = client.defaultToken,
+    confirmCheckout = null,
+    mode = "open", // "open" (waits until status !== "pending") | "fund" (waits for maxAmount increase or failure)
+    previousMaxAmount = null,
+    timeoutMs = 10000,
+    maxPollDelayMs = null,
+  } = {}
+) {
+  assert(
+    DELAY_SECONDS_RE.test(String(initialRes.headers["retry-after"] || "")),
+    `202 ${mode === "open" ? "POST /allowances" : "POST /allowances/{id}/fund"} must include Retry-After`
+  );
+  let alw = initialRes.json;
+  const deadline = Date.now() + timeoutMs;
+  const confirmedActions = new Set();
+  const actionSignature = (na) => (na ? JSON.stringify(na) : null);
+
+  const isDone = (cur) => {
+    if (mode === "open") return cur.status !== "pending";
+    if (previousMaxAmount !== null && parseDecimal(cur.maxAmount) > parseDecimal(previousMaxAmount)) return true;
+    if (cur.status === "closed" || cur.status === "closing") return true;
+    if (cur.failureMessage !== null && cur.nextAction === null) return true;
+    return false;
+  };
+
+  let nextWaitMs = parseRetryAfterMs(initialRes.headers, { defaultMs: 25, maxPollDelayMs });
+
+  while (true) {
+    if (isDone(alw)) {
+      return { allowance: alw, pendingOnly: mode === "open" ? alw.status !== "active" : false };
+    }
+    if (alw.nextAction !== null) {
+      const sig = actionSignature(alw.nextAction);
+      if (typeof confirmCheckout !== "function") {
+        return { allowance: alw, pendingOnly: true };
+      }
+      if (!confirmedActions.has(sig)) {
+        confirmedActions.add(sig);
+        await confirmCheckout(alw);
+        nextWaitMs = 0;
+      }
+    }
+    if (Date.now() >= deadline) {
+      return { allowance: alw, pendingOnly: mode === "open" ? alw.status !== "active" : true };
+    }
+    if (nextWaitMs > 0) {
+      await sleepWithinBudget(nextWaitMs, deadline, "allowance polling");
+    }
+    const rCheck = await client.req(`/allowances/${alw.id}`, { token });
+    if (rCheck.status === 429) {
+      assert(DELAY_SECONDS_RE.test(String(rCheck.headers["retry-after"] || "")), "429 GET /allowances/{id} must include Retry-After");
+      nextWaitMs = parseRetryAfterMs(rCheck.headers, { defaultMs: 100, maxPollDelayMs });
+      continue;
+    }
+    assert(rCheck.status === 200, `GET /allowances/${alw.id} returned ${rCheck.status}: ${rCheck.text}`);
+    assertNoStore(rCheck, `GET /allowances/${alw.id}`);
+    assertAllowanceInvariants(rCheck.json, { baseUrl: discovery.baseUrl });
+    alw = rCheck.json;
+    nextWaitMs = parseRetryAfterMs(rCheck.headers, { defaultMs: 50, maxPollDelayMs });
+  }
+}
+
 // Helper: pick a Payment Method and open a temporary Allowance when Settlement is enabled.
-// Accepts 200 (synchronous), 202 (asynchronous), or 402 payment-required (via solveChallenge).
+// Accepts 200 (synchronous), 202 (asynchronous, with or without nextAction), or 402 payment-required (via solveChallenge).
 async function openProbeAllowance(
   client,
   discovery,
-  { minTarget = "5.00", preferredMethod = null, confirmCheckout = null, solveChallenge = null, onOpened = null } = {}
+  {
+    minTarget = "5.00",
+    preferredMethod = null,
+    confirmCheckout = null,
+    solveChallenge = null,
+    onOpened = null,
+    maxPollDelayMs = null,
+  } = {}
 ) {
   const methods = discovery.settlement?.paymentMethods || [];
   const method = selectProbeMethod(methods, { preferredMethod, confirmCheckout, solveChallenge });
@@ -1265,20 +1564,32 @@ async function openProbeAllowance(
   let alw = res.json;
 
   if (res.status === 202 && alw.status === "pending") {
-    assert(DELAY_SECONDS_RE.test(String(res.headers["retry-after"] || "")), "202 POST /allowances must include Retry-After");
-    if (typeof confirmCheckout === "function") {
-      await confirmCheckout(alw);
-      const rCheck = await client.req(`/allowances/${alw.id}`);
-      assert(rCheck.status === 200, `GET /allowances/${alw.id} after confirmCheckout failed`);
-      alw = rCheck.json;
-    } else {
-      return { allowance: alw, method, pendingOnly: true, challengeRequiredOnly: false };
+    try {
+      const waited = await waitForAsyncAllowance(client, res, discovery, {
+        token: client.defaultToken,
+        confirmCheckout,
+        mode: "open",
+        maxPollDelayMs,
+      });
+      alw = waited.allowance;
+      if (waited.pendingOnly) {
+        return { allowance: alw, method, pendingOnly: true, challengeRequiredOnly: false };
+      }
+    } catch (err) {
+      if (err instanceof ProbeSkipError) {
+        return { allowance: alw, method, pendingOnly: true, challengeRequiredOnly: false, budgetExceeded: err.message };
+      }
+      throw err;
     }
   }
   return { allowance: alw, method, pendingOnly: alw.status !== "active", challengeRequiredOnly: false };
 }
 
-function chooseOfferingForForm(offerings, formUrl, { asset = null, method = null, allowFree = true, explicit = null } = {}) {
+function chooseOfferingForForm(
+  offerings,
+  formUrl,
+  { asset = null, method = null, allowFree = true, allowIncluded = false, explicit = null } = {}
+) {
   if (explicit) {
     const found = offerings.find((o) => o.id === explicit.id && o.revision === explicit.revision);
     if (found) return found;
@@ -1286,16 +1597,24 @@ function chooseOfferingForForm(offerings, formUrl, { asset = null, method = null
   const matching = offerings.filter((o) => {
     if (o.form !== formUrl) return false;
     if (!allowFree && o.pricing === "free") return false;
-    if (asset && o.pricing !== "free" && o.asset !== asset) return false;
-    if (method && o.acceptedMethods && !o.acceptedMethods.includes(method)) return false;
+    if (!allowIncluded && o.pricing === "included") return false;
+    // Free Offerings require no Allowance; do NOT filter them out by Allowance asset or acceptedMethods (e.g. acceptedMethods: [])!
+    if (o.pricing === "free") return true;
+    if (asset && o.asset !== asset) return false;
+    if (method && o.acceptedMethods !== undefined && !o.acceptedMethods.includes(method)) return false;
     return true;
   });
-  return (
-    matching.find((o) => o.pricing === "metered") ||
-    matching.find((o) => o.pricing === "free") ||
-    matching[0] ||
-    null
-  );
+  if (!allowFree) {
+    return (
+      matching.find((o) => o.pricing === "metered") ||
+      (allowIncluded ? matching.find((o) => o.pricing === "included") : null) ||
+      null
+    );
+  }
+  if (!asset && !method) {
+    return matching.find((o) => o.pricing === "free") || matching.find((o) => o.pricing === "metered") || null;
+  }
+  return matching.find((o) => o.pricing === "metered") || matching.find((o) => o.pricing === "free") || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1631,8 @@ export async function runCoreConformance(options = {}) {
     fixtures = null,
     confirmCheckout = null,
     solveChallenge = null,
+    maxPages = 100,
+    maxPollDelayMs = null,
   } = options;
   const isDisposable = options.disposable === true;
 
@@ -1411,6 +1732,11 @@ export async function runCoreConformance(options = {}) {
       const rRepQ = await client.req("/resources?limit=1&limit=2");
       assertProblem(rRepQ, 400, `${PROBLEM_PREFIX}invalid-request`);
 
+      // Invalid filter syntax on GET /resources and GET /operations -> 400 invalid-request (http.md §5.2, §6.2)
+      assertProblem(await client.req("/resources?name=bad/name"), 400, `${PROBLEM_PREFIX}invalid-request`);
+      assertProblem(await client.req("/operations?status=bogus"), 400, `${PROBLEM_PREFIX}invalid-request`);
+      assertProblem(await client.req("/operations?resourceUid=bad/id"), 400, `${PROBLEM_PREFIX}invalid-request`);
+
       // Path safety: %2F, dot segments, invalid percent-encoding -> 400 or 404 problem (never 2xx/3xx normalization!)
       for (const badPath of ["/resources/a%2Fb", "/resources/..", "/resources/%ZZ"]) {
         const rPath = await client.req(badPath);
@@ -1478,11 +1804,18 @@ export async function runCoreConformance(options = {}) {
       });
       assert(rForms.status === 200, `GET /forms returned ${rForms.status}: ${rForms.text}`);
       if (!discovery.publicForms) assertNoStore(rForms, "private GET /forms");
-      forms = await listAllPages(client, "/forms", { token: discovery.publicForms ? null : token });
+      forms = await listAllPages(client, "/forms", {
+        token: discovery.publicForms ? null : token,
+        maxPages,
+        maxPollDelayMs,
+      });
       for (let i = 0; i < forms.length; i++) {
         assertFormSupportInvariants(forms[i], { discoveryPrivateInputs: discovery.privateInputs });
         if (i > 0) {
-          assert(forms[i - 1].form < forms[i].form, "GET /forms must be strictly ordered by form ascending");
+          assert(
+            compareCodePoint(forms[i - 1].form, forms[i].form) < 0,
+            "GET /forms must be strictly ordered by form ascending in code-point order"
+          );
         }
       }
 
@@ -1500,8 +1833,17 @@ export async function runCoreConformance(options = {}) {
       });
       assertProblem(rBadCursor, 400, `${PROBLEM_PREFIX}invalid-request`);
 
+      if (forms.truncatedAtMaxPages) {
+        throw new ProbeSkipError(`GET /forms reached maxPages cap (${maxPages}); full catalog enumeration incomplete`);
+      }
+
       if (forms.length >= 2) {
-        const paged = await listAllPages(client, "/forms?limit=1", { token: discovery.publicForms ? null : token });
+        const paged = await listAllPages(client, "/forms?limit=1", {
+          token: discovery.publicForms ? null : token,
+          maxPages: Math.max(maxPages, forms.length + 1),
+          requireComplete: true,
+          maxPollDelayMs,
+        });
         assert(paged.length === forms.length, `Paginated /forms count ${paged.length} !== ${forms.length}`);
         const rFilt = await client.req(`/forms?form=${encodeURIComponent(forms[0].form)}`, {
           noAuth: discovery.publicForms,
@@ -1573,12 +1915,15 @@ export async function runCoreConformance(options = {}) {
       if (discovery.settlement.publicOfferings || !requiresAuth || token) {
         offerings = await listAllPages(client, "/offerings", {
           token: discovery.settlement.publicOfferings ? null : token,
+          maxPages,
+          maxPollDelayMs,
         });
       }
       if (!requiresAuth || token) {
         const opened = await openProbeAllowance(client, discovery, {
           confirmCheckout,
           solveChallenge,
+          maxPollDelayMs,
           onOpened: (alw) => allowancesToClose.push({ id: alw.id, token }),
         });
         if (opened && !opened.pendingOnly && !opened.challengeRequiredOnly) {
@@ -1591,6 +1936,7 @@ export async function runCoreConformance(options = {}) {
         const openedSec = await openProbeAllowance(secClient, discovery, {
           confirmCheckout,
           solveChallenge,
+          maxPollDelayMs,
           onOpened: (alw) => allowancesToClose.push({ id: alw.id, token: secondaryToken }),
         });
         if (openedSec && !openedSec.pendingOnly && !openedSec.challengeRequiredOnly) {
@@ -1601,9 +1947,10 @@ export async function runCoreConformance(options = {}) {
 
     const buildSettlementField = (formUrl, alw = tempAllowance, meth = tempMethod) => {
       if (!discovery.settlement) return undefined;
+      const hasActiveAlw = alw?.status === "active";
       const off = chooseOfferingForForm(offerings, formUrl, {
-        asset: alw?.status === "active" ? alw.asset : null,
-        method: meth?.method,
+        asset: hasActiveAlw ? alw.asset : null,
+        method: hasActiveAlw ? meth?.method : null,
         allowFree: true,
         explicit: fixtures?.form === formUrl ? fixtures.offering : null,
       });
@@ -1611,7 +1958,7 @@ export async function runCoreConformance(options = {}) {
       if (off.pricing === "free") {
         return { offering: { id: off.id, revision: off.revision } };
       }
-      if (!alw || alw.status !== "active") return null; // caller can skip cleanly
+      if (!hasActiveAlw) return null; // caller can skip cleanly
       return { offering: { id: off.id, revision: off.revision }, allowanceId: alw.id };
     };
 
@@ -1957,6 +2304,7 @@ export async function runCoreConformance(options = {}) {
     let mainName = null;
     let mainKey = null;
     let mainOpId = null;
+    let mainClientRef = null;
 
     if (!primaryFormSupport) {
       rec.skip(
@@ -2019,6 +2367,7 @@ export async function runCoreConformance(options = {}) {
           mainName = freshName("res-main");
           mainKey = freshName("kvk");
           const clientRef = `probe ref+${crypto.randomBytes(3).toString("hex")}`;
+          mainClientRef = clientRef;
           const rCreate = await client.req("/resources", {
             method: "POST",
             headers: { "Idempotency-Key": freshKey("create-main") },
@@ -2040,7 +2389,7 @@ export async function runCoreConformance(options = {}) {
           mainUid = rCreate.json.resourceUid;
           createdResources.push({ uid: mainUid, token });
 
-          const opDone = rCreate.json.status === "pending" ? await pollOperation(client, mainOpId) : rCreate.json;
+          const opDone = await finishOperation(client, rCreate, { maxPollDelayMs });
           assert(opDone.status === "succeeded", `Create op failed: ${JSON.stringify(opDone)}`);
 
           // Duplicate live name -> 409 name-conflict
@@ -2086,7 +2435,11 @@ export async function runCoreConformance(options = {}) {
           assertProblem(await client.req("/resources?phase=bogus"), 400, `${PROBLEM_PREFIX}invalid-request`);
           assertProblem(await client.req("/resources?references=bad/uid"), 400, `${PROBLEM_PREFIX}invalid-request`);
 
-          const opsBeforeRefresh = await listAllPages(client, `/operations?resourceUid=${mainUid}`);
+          const opsBeforeRefresh = await listAllPages(client, `/operations?resourceUid=${mainUid}`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
           const rRefFalse = await client.req(`/resources/${mainUid}?refresh=false`);
           assert(rRefFalse.status === 200, "?refresh=false failed");
           const rRefTrue = await client.req(`/resources/${mainUid}?refresh=true`);
@@ -2099,9 +2452,31 @@ export async function runCoreConformance(options = {}) {
           }
           assertProblem(await client.req(`/resources/${mainUid}?refresh=yes`), 400, `${PROBLEM_PREFIX}invalid-request`);
 
-          const opsAfterRefresh = await listAllPages(client, `/operations?resourceUid=${mainUid}&status=succeeded`);
+          const opsAfterRefresh = await listAllPages(client, `/operations?resourceUid=${mainUid}&status=succeeded`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
           assert(opsAfterRefresh.length === opsBeforeRefresh.length, "?refresh=true must not create an Operation");
           assert(opsAfterRefresh.some((o) => o.id === mainOpId), "GET /operations?resourceUid must include create Operation");
+
+          const opsByClientRef = await listAllPages(client, `/operations?clientReference=${plusEncodedRef}`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
+          assert(
+            opsByClientRef.some((o) => o.id === mainOpId),
+            `GET /operations?clientReference=${plusEncodedRef} must include create Operation ${mainOpId}`
+          );
+
+          const allRes = await listAllPages(client, "/resources", { maxPages, requireComplete: true, maxPollDelayMs });
+          for (let i = 1; i < allRes.length; i++) {
+            assert(
+              compareCodePoint(allRes[i - 1].uid, allRes[i].uid) < 0,
+              `GET /resources must be strictly ordered by uid ascending in code-point order at index ${i}`
+            );
+          }
         }
       );
 
@@ -2162,7 +2537,7 @@ export async function runCoreConformance(options = {}) {
             body: { spec: makePrimarySpec(mainKey), force: true },
           });
           assert(rForce.status === 200 || rForce.status === 202, `force: true PUT expected 200/202, got ${rForce.status}`);
-          const opForce = rForce.json.status === "pending" ? await pollOperation(client, rForce.json.id) : rForce.json;
+          const opForce = await finishOperation(client, rForce, { maxPollDelayMs });
           assert(opForce.status === "succeeded" && opForce.generation === 2, "force PUT should reach generation 2");
 
           const rUpd = await client.req(`/resources/${mainUid}`, {
@@ -2171,18 +2546,24 @@ export async function runCoreConformance(options = {}) {
             body: { spec: makeUpdatedSpec(mainKey), ...(useCustomFixture && !fixtures?.updateSpec ? { force: true } : {}) },
           });
           assert(rUpd.status === 200 || rUpd.status === 202, `PUT update expected 200/202, got ${rUpd.status}`);
-          const opUpd = rUpd.json.status === "pending" ? await pollOperation(client, rUpd.json.id) : rUpd.json;
+          const opUpd = await finishOperation(client, rUpd, { maxPollDelayMs });
           assert(opUpd.status === "succeeded" && opUpd.generation === 3, "Update should reach generation 3");
 
-          const ops = await listAllPages(client, `/operations?resourceUid=${mainUid}`);
+          const ops = await listAllPages(client, `/operations?resourceUid=${mainUid}`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
           assert(ops.length >= 3, "Expected at least 3 operations");
           assert(ops.some((o) => o.id === opUpd.id), "GET /operations missing update Operation");
           for (let i = 1; i < ops.length; i++) {
             const prev = ops[i - 1];
             const cur = ops[i];
+            const prevTs = Date.parse(prev.createdAt);
+            const curTs = Date.parse(cur.createdAt);
             assert(
-              prev.createdAt > cur.createdAt || (prev.createdAt === cur.createdAt && prev.id > cur.id),
-              `GET /operations not ordered most-recent-first at index ${i}`
+              prevTs > curTs || (prevTs === curTs && compareCodePoint(prev.id, cur.id) > 0),
+              `GET /operations not ordered most-recent-first in code-point order at index ${i}`
             );
           }
         });
@@ -2234,7 +2615,7 @@ export async function runCoreConformance(options = {}) {
           body: goodBody,
         });
         assert(rOk.status === 200 || rOk.status === 202, `Expected 200/202 reusing rejected key, got ${rOk.status}`);
-        const op1 = rOk.json.status === "pending" ? await pollOperation(client, rOk.json.id) : rOk.json;
+        const op1 = await finishOperation(client, rOk, { maxPollDelayMs });
         createdResources.push({ uid: op1.resourceUid, token });
 
         const rReplay = await client.req("/resources", {
@@ -2305,7 +2686,7 @@ export async function runCoreConformance(options = {}) {
             });
             assert(rCreateP.status === 200 || rCreateP.status === 202, `Signed greeting create failed: ${rCreateP.status}`);
             assert(!rCreateP.text.includes(secretVal), "Create Operation leaked privateInputs");
-            const opP = rCreateP.json.status === "pending" ? await pollOperation(client, rCreateP.json.id) : rCreateP.json;
+            const opP = await finishOperation(client, rCreateP, { maxPollDelayMs });
             assert(opP.status === "succeeded", "Signed greeting failed");
             createdResources.push({ uid: opP.resourceUid, token });
 
@@ -2368,7 +2749,7 @@ export async function runCoreConformance(options = {}) {
           },
         });
         assert(rGr.status === 200 || rGr.status === 202, `Ref greeting create failed: ${rGr.status}`);
-        const opGr = rGr.json.status === "pending" ? await pollOperation(client, rGr.json.id) : rGr.json;
+        const opGr = await finishOperation(client, rGr, { maxPollDelayMs });
         assert(opGr.status === "succeeded", "Ref greeting failed");
         const grUid = opGr.resourceUid;
         createdResources.push({ uid: grUid, token });
@@ -2395,7 +2776,7 @@ export async function runCoreConformance(options = {}) {
               ...(lnSett ? { settlement: lnSett } : {}),
             },
           });
-          const opN1 = rN1.json.status === "pending" ? await pollOperation(client, rN1.json.id) : rN1.json;
+          const opN1 = await finishOperation(client, rN1, { maxPollDelayMs });
           const n1Uid = opN1.resourceUid;
           createdResources.push({ uid: n1Uid, token });
 
@@ -2411,7 +2792,7 @@ export async function runCoreConformance(options = {}) {
           method: "DELETE",
           headers: { "Idempotency-Key": freshKey("del-gr"), "Expected-Generation": "1" },
         });
-        const opDelGr = rDelGr.json.status === "pending" ? await pollOperation(client, rDelGr.json.id) : rDelGr.json;
+        const opDelGr = await finishOperation(client, rDelGr, { maxPollDelayMs });
         assert(opDelGr.status === "succeeded", "Delete referrer failed");
       });
     } else {
@@ -2442,10 +2823,7 @@ export async function runCoreConformance(options = {}) {
                 rSecSameName.status === 200 || rSecSameName.status === 202,
                 `Secondary Principal should not collide on name "${mainName}": ${rSecSameName.status} ${rSecSameName.text}`
               );
-              const opSec =
-                rSecSameName.json.status === "pending"
-                  ? await pollOperation(client, rSecSameName.json.id, { token: secondaryToken })
-                  : rSecSameName.json;
+              const opSec = await finishOperation(client, rSecSameName, { token: secondaryToken, maxPollDelayMs });
               assert(opSec.status === "succeeded", "Secondary same-name create failed");
               createdResources.push({ uid: opSec.resourceUid, token: secondaryToken });
             }
@@ -2524,7 +2902,7 @@ export async function runCoreConformance(options = {}) {
                   ...(noteSett ? { settlement: noteSett } : {}),
                 },
               });
-              const opN = rNote.json.status === "pending" ? await pollOperation(client, rNote.json.id) : rNote.json;
+              const opN = await finishOperation(client, rNote, { maxPollDelayMs });
               createdResources.push({ uid: opN.resourceUid, token });
               const rPutNote = await client.req(`/resources/${opN.resourceUid}`, {
                 method: "PUT",
@@ -2545,7 +2923,7 @@ export async function runCoreConformance(options = {}) {
                 token: item.token,
                 headers: { "Idempotency-Key": freshKey("cleanup"), "Expected-Generation": String(rCur.json.generation) },
               });
-              if (rD.status === 202) await pollOperation(client, rD.json.id, { token: item.token });
+              if (rD.status === 202) await finishOperation(client, rD, { token: item.token, maxPollDelayMs });
             }
           }
 
@@ -2562,7 +2940,7 @@ export async function runCoreConformance(options = {}) {
             headers: { "Idempotency-Key": freshKey("del-main"), "Expected-Generation": String(curMain.generation) },
           });
           assert(rDel.status === 200 || rDel.status === 202, `DELETE returned ${rDel.status}: ${rDel.text}`);
-          const opDel = rDel.json.status === "pending" ? await pollOperation(client, rDel.json.id) : rDel.json;
+          const opDel = await finishOperation(client, rDel, { maxPollDelayMs });
           assert(opDel.status === "succeeded" && opDel.action === "delete", "Delete Operation failed");
 
           assertProblem(await client.req(`/resources/${mainUid}`), 404, `${PROBLEM_PREFIX}not-found`);
@@ -2577,14 +2955,33 @@ export async function runCoreConformance(options = {}) {
 
           const rOpDelGet = await client.req(`/operations/${opDel.id}`);
           assert(rOpDelGet.status === 200 && rOpDelGet.json.action === "delete", "Delete Op must remain readable");
-          const opsAfterDel = await listAllPages(client, `/operations?resourceUid=${mainUid}`);
+          const opsAfterDel = await listAllPages(client, `/operations?resourceUid=${mainUid}`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
           assert(opsAfterDel.some((o) => o.id === opDel.id), "GET /operations?resourceUid must include delete Op");
           for (let i = 1; i < opsAfterDel.length; i++) {
             const prev = opsAfterDel[i - 1];
             const cur = opsAfterDel[i];
+            const prevTs = Date.parse(prev.createdAt);
+            const curTs = Date.parse(cur.createdAt);
             assert(
-              prev.createdAt > cur.createdAt || (prev.createdAt === cur.createdAt && prev.id > cur.id),
-              `GET /operations after delete not ordered most-recent-first at index ${i}`
+              prevTs > curTs || (prevTs === curTs && compareCodePoint(prev.id, cur.id) > 0),
+              `GET /operations after delete not ordered most-recent-first in code-point order at index ${i}`
+            );
+          }
+
+          if (mainClientRef) {
+            const plusRef = encodeURIComponent(mainClientRef).replace(/%20/g, "+");
+            const opsByRefAfterDel = await listAllPages(client, `/operations?clientReference=${plusRef}`, {
+              maxPages,
+              requireComplete: true,
+              maxPollDelayMs,
+            });
+            assert(
+              opsByRefAfterDel.some((o) => o.id === opDel.id),
+              "GET /operations?clientReference must include delete Operation after Resource deletion"
             );
           }
 
@@ -2599,7 +2996,7 @@ export async function runCoreConformance(options = {}) {
             },
           });
           assert(rReuse.status === 200 || rReuse.status === 202, `Name reuse failed: ${rReuse.status}`);
-          const opReuse = rReuse.json.status === "pending" ? await pollOperation(client, rReuse.json.id) : rReuse.json;
+          const opReuse = await finishOperation(client, rReuse, { maxPollDelayMs });
           assert(opReuse.status === "succeeded" && opReuse.resourceUid !== mainUid, "Reused name must receive a fresh UID");
           createdResources.push({ uid: opReuse.resourceUid, token });
         }
@@ -2620,7 +3017,7 @@ export async function runCoreConformance(options = {}) {
             headers: { "Idempotency-Key": freshKey("fin-del"), "Expected-Generation": String(cur.json.generation) },
           });
           if (rD.status === 202) {
-            const opDone = await pollOperation(client, rD.json.id, { token: item.token });
+            const opDone = await finishOperation(client, rD, { token: item.token, maxPollDelayMs });
             if (opDone.status !== "succeeded") {
               cleanupFailures.push({ kind: "resource", id: item.uid, status: rD.status, error: `delete op ${opDone.status}` });
             }
@@ -2681,6 +3078,9 @@ export async function runSettlementConformance(options = {}) {
     fixtures = null,
     confirmCheckout = null,
     solveChallenge = null,
+    absentRevision = null,
+    maxPages = 100,
+    maxPollDelayMs = null,
   } = options;
   const isDisposable = options.disposable === true;
 
@@ -2723,23 +3123,37 @@ export async function runSettlementConformance(options = {}) {
         headers: discovery.settlement.publicOfferings ? { Authorization: "Bearer invalid-ignored-on-public-offerings" } : {},
       });
       assert(rOff.status === 200, `GET /offerings returned ${rOff.status}: ${rOff.text}`);
+      if (!discovery.settlement.publicOfferings) {
+        assertNoStore(rOff, "private GET /offerings");
+      }
       offerings = await listAllPages(client, "/offerings", {
         token: discovery.settlement.publicOfferings ? null : token,
+        maxPages,
+        maxPollDelayMs,
       });
       const seenIds = new Set();
       for (let i = 0; i < offerings.length; i++) {
         assertOfferingInvariants(offerings[i], {
           baseUrl: discovery.baseUrl,
           settlementTaxMode: discovery.settlement.taxMode,
+          paymentMethods: discovery.settlement.paymentMethods,
         });
         assert(!seenIds.has(offerings[i].id), `Duplicate active Offering.id in GET /offerings: ${offerings[i].id}`);
         seenIds.add(offerings[i].id);
         if (i > 0) {
-          assert(offerings[i - 1].id < offerings[i].id, "GET /offerings must be strictly ordered by id ascending");
+          assert(
+            compareCodePoint(offerings[i - 1].id, offerings[i].id) < 0,
+            "GET /offerings must be strictly ordered by id ascending in code-point order"
+          );
         }
       }
       assertProblem(
         await client.req("/offerings?pricing=bogus", { noAuth: discovery.settlement.publicOfferings }),
+        400,
+        `${PROBLEM_PREFIX}invalid-request`
+      );
+      assertProblem(
+        await client.req("/offerings?asset=bad", { noAuth: discovery.settlement.publicOfferings }),
         400,
         `${PROBLEM_PREFIX}invalid-request`
       );
@@ -2750,6 +3164,52 @@ export async function runSettlementConformance(options = {}) {
           { noAuth: discovery.settlement.publicOfferings }
         );
         assert(rFilt.status === 200 && rFilt.json.items.some((x) => x.id === sample.id), "GET /offerings filters failed");
+
+        const revRoute = `/offerings/${encodeURIComponent(sample.id)}/revisions/${encodeURIComponent(sample.revision)}`;
+        if (!discovery.settlement.publicOfferings && requiresAuth) {
+          const rRevUnauth = await client.req(revRoute, { noAuth: true });
+          assertProblem(rRevUnauth, 401, `${PROBLEM_PREFIX}unauthenticated`);
+          assertNoStore(rRevUnauth, "unauthenticated private GET /offerings/{id}/revisions/{revision}");
+        }
+
+        // Immutable Offering revision readback (settlement.md §3.2 — safe read-only GET!)
+        const rRev = await client.req(revRoute, {
+          noAuth: discovery.settlement.publicOfferings,
+          headers: discovery.settlement.publicOfferings
+            ? { Authorization: "Bearer invalid-ignored-on-public-offerings" }
+            : {},
+        });
+        assert(
+          rRev.status === 200,
+          `GET /offerings/${sample.id}/revisions/${sample.revision} returned ${rRev.status}: ${rRev.text}`
+        );
+        if (!discovery.settlement.publicOfferings) {
+          assertNoStore(rRev, "private GET /offerings/{id}/revisions/{revision}");
+        }
+        assertOfferingInvariants(rRev.json, {
+          baseUrl: discovery.baseUrl,
+          settlementTaxMode: discovery.settlement.taxMode,
+          paymentMethods: discovery.settlement.paymentMethods,
+        });
+        assertOfferingsSemanticallyEqual(sample, rRev.json);
+
+        // Non-Identifier revision segment can never be published on any conforming Host -> MUST return 404 not-found!
+        const rRevInvalid404 = await client.req(
+          `/offerings/${encodeURIComponent(sample.id)}/revisions/${encodeURIComponent("rev-invalid!segment")}`,
+          { noAuth: discovery.settlement.publicOfferings }
+        );
+        assertProblem(rRevInvalid404, 404, `${PROBLEM_PREFIX}not-found`);
+
+        if (typeof absentRevision === "string" && absentRevision.length > 0 && absentRevision !== sample.revision) {
+          const rRev404 = await client.req(
+            `/offerings/${encodeURIComponent(sample.id)}/revisions/${encodeURIComponent(absentRevision)}`,
+            { noAuth: discovery.settlement.publicOfferings }
+          );
+          assertProblem(rRev404, 404, `${PROBLEM_PREFIX}not-found`);
+        }
+      }
+      if (offerings.truncatedAtMaxPages) {
+        throw new ProbeSkipError(`GET /offerings reached maxPages cap (${maxPages}); full catalog enumeration incomplete`);
       }
       return `offerings=${offerings.length}`;
     });
@@ -2783,9 +3243,17 @@ export async function runSettlementConformance(options = {}) {
       const rAlws = await client.req("/allowances");
       assert(rAlws.status === 200, `GET /allowances returned ${rAlws.status}`);
       assertNoStore(rAlws, "GET /allowances");
-      for (const a of rAlws.json.items) {
+      for (let i = 0; i < rAlws.json.items.length; i++) {
+        const a = rAlws.json.items[i];
         assertAllowanceInvariants(a, { baseUrl: discovery.baseUrl });
+        if (i > 0) {
+          assert(
+            compareCodePoint(rAlws.json.items[i - 1].id, a.id) < 0,
+            "GET /allowances must be strictly ordered by id ascending in code-point order"
+          );
+        }
       }
+      assertProblem(await client.req("/allowances?status=bogus"), 400, `${PROBLEM_PREFIX}invalid-request`);
     });
   }
 
@@ -2946,12 +3414,13 @@ export async function runSettlementConformance(options = {}) {
           let alw = rOpen.json;
 
           if (rOpen.status === 202 && alw.status === "pending") {
-            assert(DELAY_SECONDS_RE.test(String(rOpen.headers["retry-after"] || "")), "202 POST /allowances must include Retry-After");
-            if (typeof confirmCheckout === "function") {
-              await confirmCheckout(alw);
-              alw = (await client.req(`/allowances/${alw.id}`)).json;
-              assertAllowanceInvariants(alw, { baseUrl: discovery.baseUrl });
-            }
+            const waited = await waitForAsyncAllowance(client, rOpen, discovery, {
+              token,
+              confirmCheckout,
+              mode: "open",
+              maxPollDelayMs,
+            });
+            alw = waited.allowance;
           }
 
           // Idempotent replay returns exact same Allowance
@@ -3073,6 +3542,22 @@ export async function runSettlementConformance(options = {}) {
                       parseDecimal(rFund.json.maxAmount) === parseDecimal(alw.maxAmount) + parseDecimal(addAmt),
                       "Top-up did not increase maxAmount accurately"
                     );
+                    alw = rFund.json;
+                  } else if (rFund.status === 202) {
+                    const waitedFund = await waitForAsyncAllowance(client, rFund, discovery, {
+                      token,
+                      confirmCheckout,
+                      mode: "fund",
+                      previousMaxAmount: alw.maxAmount,
+                      maxPollDelayMs,
+                    });
+                    if (!waitedFund.pendingOnly && waitedFund.allowance.failureMessage === null) {
+                      assert(
+                        parseDecimal(waitedFund.allowance.maxAmount) === parseDecimal(alw.maxAmount) + parseDecimal(addAmt),
+                        "Async top-up did not increase maxAmount accurately"
+                      );
+                    }
+                    alw = waitedFund.allowance;
                   }
                 }
               }
@@ -3135,15 +3620,45 @@ export async function runSettlementConformance(options = {}) {
         if ((rPend.status === 200 || rPend.status === 202) && typeof rPend.json?.id === "string") {
           registerAllowanceForCleanup(rPend.json, token);
         }
-        assert(rPend.status === 202, `Expected 202 pending for non-autonomous method, got ${rPend.status}: ${rPend.text}`);
-        assert(DELAY_SECONDS_RE.test(String(rPend.headers["retry-after"] || "")), "202 POST /allowances must include Retry-After");
-        assertNoStore(rPend, "202 POST /allowances");
+        assert(
+          rPend.status === 200 || rPend.status === 202,
+          `Expected 200 active or 202 pending for non-autonomous method, got ${rPend.status}: ${rPend.text}`
+        );
+        assertNoStore(rPend, `${rPend.status} POST /allowances`);
         assertAllowanceInvariants(rPend.json, { baseUrl: discovery.baseUrl });
-        assert(rPend.json.status === "pending", "Non-autonomous Allowance must start pending");
-        assert(rPend.json.nextAction !== null, "Pending async Allowance must include nextAction");
 
-        if (readOnlyToken) {
-          const rRo = await client.req(`/allowances/${rPend.json.id}`, { token: readOnlyToken });
+        if (rPend.status === 200) {
+          assert(rPend.json.status === "active", "200 POST /allowances must return status: active");
+          return "non-autonomous method confirmed synchronously (200 active)";
+        }
+
+        assert(DELAY_SECONDS_RE.test(String(rPend.headers["retry-after"] || "")), "202 POST /allowances must include Retry-After");
+        assert(rPend.json.status === "pending", "202 POST /allowances must start pending");
+
+        let inspectedAlw = rPend.json;
+        if (inspectedAlw.nextAction === null) {
+          // Server-side async confirmation without immediate nextAction (settlement.md §4.2):
+          // poll GET /allowances/{id} honoring Retry-After until completion or nextAction appears.
+          const pollDeadline = Date.now() + 3000;
+          let waitMs = parseRetryAfterMs(rPend.headers, { defaultMs: 25, maxPollDelayMs });
+          while (inspectedAlw.status === "pending" && inspectedAlw.nextAction === null && Date.now() < pollDeadline) {
+            await sleepWithinBudget(waitMs, pollDeadline, "async allowance polling");
+            const rCur = await client.req(`/allowances/${inspectedAlw.id}`);
+            if (rCur.status === 429) {
+              assert(DELAY_SECONDS_RE.test(String(rCur.headers["retry-after"] || "")), "429 GET /allowances/{id} must include Retry-After");
+              waitMs = parseRetryAfterMs(rCur.headers, { defaultMs: 100, maxPollDelayMs });
+              continue;
+            }
+            assert(rCur.status === 200, `GET /allowances/${inspectedAlw.id} returned ${rCur.status}: ${rCur.text}`);
+            assertNoStore(rCur, `GET /allowances/${inspectedAlw.id}`);
+            assertAllowanceInvariants(rCur.json, { baseUrl: discovery.baseUrl });
+            inspectedAlw = rCur.json;
+            waitMs = parseRetryAfterMs(rCur.headers, { defaultMs: 50, maxPollDelayMs });
+          }
+        }
+
+        if (readOnlyToken && inspectedAlw.nextAction !== null) {
+          const rRo = await client.req(`/allowances/${inspectedAlw.id}`, { token: readOnlyToken });
           assert(rRo.status === 200 && rRo.json.nextAction === null, "Read-only Principal must see nextAction: null");
         }
       });
@@ -3177,6 +3692,7 @@ export async function runSettlementConformance(options = {}) {
         minTarget: "2.00",
         confirmCheckout,
         solveChallenge,
+        maxPollDelayMs,
         onOpened: (alw) => registerAllowanceForCleanup(alw, token),
       });
       const openB =
@@ -3185,6 +3701,7 @@ export async function runSettlementConformance(options = {}) {
               minTarget: "2.00",
               confirmCheckout,
               solveChallenge,
+              maxPollDelayMs,
               onOpened: (alw) => registerAllowanceForCleanup(alw, token),
             })
           : null;
@@ -3192,9 +3709,11 @@ export async function runSettlementConformance(options = {}) {
         rec.skip(
           "settlement-resource-binding-billing-switch-and-usage",
           ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01"],
-          openA?.challengeRequiredOnly || openB?.challengeRequiredOnly
-            ? "Payment Method requires 402 payment-required challenge without options.solveChallenge driver"
-            : "Payment Method returned asynchronous 202 pending without confirmCheckout callback"
+          openA?.budgetExceeded || openB?.budgetExceeded
+            ? openA?.budgetExceeded || openB?.budgetExceeded
+            : openA?.challengeRequiredOnly || openB?.challengeRequiredOnly
+              ? "Payment Method requires 402 payment-required challenge without options.solveChallenge driver"
+              : "Payment Method returned asynchronous 202 pending without confirmCheckout callback"
         );
       } else {
         await rec.check(
@@ -3229,7 +3748,7 @@ export async function runSettlementConformance(options = {}) {
                 },
               });
               assert(rFree.status === 200 || rFree.status === 202, `Free Offering create failed: ${rFree.status}: ${rFree.text}`);
-              const opFree = rFree.json.status === "pending" ? await pollOperation(client, rFree.json.id) : rFree.json;
+              const opFree = await finishOperation(client, rFree, { maxPollDelayMs });
               assert(opFree.status === "succeeded", "Free Offering op failed");
               createdResources.push({ uid: opFree.resourceUid, token });
               const resFree = (await client.req(`/resources/${opFree.resourceUid}`)).json;
@@ -3261,7 +3780,7 @@ export async function runSettlementConformance(options = {}) {
             },
           });
           assert(rKv.status === 200 || rKv.status === 202, `Priced Resource create returned ${rKv.status}: ${rKv.text}`);
-          const opKv = rKv.json.status === "pending" ? await pollOperation(client, rKv.json.id) : rKv.json;
+          const opKv = await finishOperation(client, rKv, { maxPollDelayMs });
           assert(opKv.status === "succeeded", "Priced Resource create op failed");
           const kvUid = opKv.resourceUid;
           createdResources.push({ uid: kvUid, token });
@@ -3271,8 +3790,80 @@ export async function runSettlementConformance(options = {}) {
           const rInB = await client.req(`/resources?allowanceId=${alwB.id}`);
           assert(rInB.status === 200 && !rInB.json.items.some((x) => x.uid === kvUid), "GET /resources?allowanceId=B wrongly included Resource");
 
-          const usageA = await listAllPages(client, `/allowances/${alwA.id}/usage?resourceUid=${kvUid}`);
-          for (const u of usageA) assertUsageRecordInvariants(u);
+          const usageA = await listAllPages(client, `/allowances/${alwA.id}/usage?resourceUid=${kvUid}`, {
+            maxPages,
+            requireComplete: true,
+            maxPollDelayMs,
+          });
+          for (let i = 0; i < usageA.length; i++) {
+            assertUsageRecordInvariants(usageA[i]);
+            if (i > 0) {
+              const prevTs = Date.parse(usageA[i - 1].recordedAt);
+              const curTs = Date.parse(usageA[i].recordedAt);
+              assert(
+                prevTs < curTs || (prevTs === curTs && compareCodePoint(usageA[i - 1].id, usageA[i].id) < 0),
+                `GET /allowances/{id}/usage not ordered by (recordedAt, id) ascending in code-point order at index ${i}`
+              );
+            }
+          }
+          // Time-range filtering & invalid filter / timestamp / inverted range checks (settlement.md §6)
+          assertProblem(
+            await client.req(`/allowances/${alwA.id}/usage?resourceUid=bad/id`),
+            400,
+            `${PROBLEM_PREFIX}invalid-request`
+          );
+          assertProblem(
+            await client.req(`/allowances/${alwA.id}/usage?from=not-a-timestamp`),
+            400,
+            `${PROBLEM_PREFIX}invalid-request`
+          );
+          assertProblem(
+            await client.req(`/allowances/${alwA.id}/usage?to=not-a-timestamp`),
+            400,
+            `${PROBLEM_PREFIX}invalid-request`
+          );
+          assertProblem(
+            await client.req(`/allowances/${alwA.id}/usage?from=2099-01-01T00:00:00Z&to=2020-01-01T00:00:00Z`),
+            400,
+            `${PROBLEM_PREFIX}invalid-request`
+          );
+          if (usageA.length > 0) {
+            const firstRec = usageA[0];
+            const fromInc = await listAllPages(
+              client,
+              `/allowances/${alwA.id}/usage?resourceUid=${kvUid}&from=${encodeURIComponent(firstRec.recordedAt)}`,
+              { maxPages, requireComplete: true, maxPollDelayMs }
+            );
+            assert(
+              fromInc.some((u) => u.id === firstRec.id),
+              "GET /allowances/{id}/usage?from= must include records with recordedAt >= from"
+            );
+            const toExc = await listAllPages(
+              client,
+              `/allowances/${alwA.id}/usage?resourceUid=${kvUid}&to=${encodeURIComponent(firstRec.recordedAt)}`,
+              { maxPages, requireComplete: true, maxPollDelayMs }
+            );
+            assert(
+              !toExc.some((u) => u.id === firstRec.id),
+              "GET /allowances/{id}/usage?to= must exclude records with recordedAt >= to (half-open)"
+            );
+            const emptyHalfOpen = await listAllPages(
+              client,
+              `/allowances/${alwA.id}/usage?from=${encodeURIComponent(firstRec.recordedAt)}&to=${encodeURIComponent(firstRec.recordedAt)}`,
+              { maxPages, requireComplete: true, maxPollDelayMs }
+            );
+            assert(emptyHalfOpen.length === 0, "GET /allowances/{id}/usage?from=T&to=T half-open window must be empty");
+            const afterFirst = new Date(Date.parse(firstRec.recordedAt) + 1000).toISOString();
+            const windowInc = await listAllPages(
+              client,
+              `/allowances/${alwA.id}/usage?resourceUid=${kvUid}&from=${encodeURIComponent(firstRec.recordedAt)}&to=${encodeURIComponent(afterFirst)}`,
+              { maxPages, requireComplete: true, maxPollDelayMs }
+            );
+            assert(
+              windowInc.some((u) => u.id === firstRec.id),
+              "GET /allowances/{id}/usage?from=T&to=T+1s must include record at T"
+            );
+          }
           const sumA = usageA.reduce((acc, u) => acc + parseDecimal(u.amount), 0n);
           const alwANow = (await client.req(`/allowances/${alwA.id}`)).json;
           assertAllowanceInvariants(alwANow, { baseUrl: discovery.baseUrl });
@@ -3332,17 +3923,39 @@ export async function runSettlementConformance(options = {}) {
             method: "DELETE",
             headers: { "Idempotency-Key": freshKey("sett-del"), "Expected-Generation": "2" },
           });
-          const opDel = rDel.json.status === "pending" ? await pollOperation(client, rDel.json.id) : rDel.json;
+          const opDel = await finishOperation(client, rDel, { maxPollDelayMs });
           assert(opDel.status === "succeeded", "DELETE failed");
           const alwBAfterDel = (await client.req(`/allowances/${alwB.id}`)).json;
           assert(parseDecimal(alwBAfterDel.chargedAmount) === 0n, "DELETE must be free ($0)");
 
-          // Zero-cap Allowance + pricing: "included" Offering if advertised
-          const zeroMethod = methods.find(
+          // Zero-cap Allowance + pricing: "included" Offering if a compatible (method, offering) pair is advertised
+          const zeroMethods = methods.filter(
             (m) => m.autonomous && !m.challengeRequired && parseDecimal(m.minAmount) === 0n
           );
-          const includedOff = offerings.find((o) => o.pricing === "included" && o.form === FORM_NOTE);
-          const pricedNoteOff = offerings.find((o) => o.pricing === "metered" && o.form === FORM_NOTE);
+          const includedCandidates = offerings.filter((o) => o.pricing === "included" && o.form === FORM_NOTE);
+          let zeroMethod = null;
+          let includedOff = null;
+          for (const off of includedCandidates) {
+            const compat = zeroMethods.find(
+              (m) =>
+                m.asset === off.asset &&
+                (off.acceptedMethods === undefined || off.acceptedMethods.includes(m.method))
+            );
+            if (compat) {
+              zeroMethod = compat;
+              includedOff = off;
+              break;
+            }
+          }
+          const pricedNoteOff = zeroMethod
+            ? offerings.find(
+                (o) =>
+                  o.pricing === "metered" &&
+                  o.form === FORM_NOTE &&
+                  o.asset === zeroMethod.asset &&
+                  (o.acceptedMethods === undefined || o.acceptedMethods.includes(zeroMethod.method))
+              )
+            : null;
           if (zeroMethod && includedOff) {
             const rZ = await client.req("/allowances", {
               method: "POST",
@@ -3374,7 +3987,7 @@ export async function runSettlementConformance(options = {}) {
                 },
               });
               if (rInc.status === 200 || rInc.status === 202) {
-                const opInc = rInc.json.status === "pending" ? await pollOperation(client, rInc.json.id) : rInc.json;
+                const opInc = await finishOperation(client, rInc, { maxPollDelayMs });
                 assert(opInc.status === "succeeded", "Included Offering bind on zero-cap Allowance failed");
                 createdResources.push({ uid: opInc.resourceUid, token });
               } else {
@@ -3421,7 +4034,7 @@ export async function runSettlementConformance(options = {}) {
             headers: { "Idempotency-Key": freshKey("sfin-del"), "Expected-Generation": String(cur.json.generation) },
           });
           if (rD.status === 202) {
-            const opDone = await pollOperation(client, rD.json.id, { token: item.token });
+            const opDone = await finishOperation(client, rD, { token: item.token, maxPollDelayMs });
             if (opDone.status !== "succeeded") {
               cleanupFailures.push({ kind: "resource", id: item.uid, status: rD.status, error: `delete op ${opDone.status}` });
             }

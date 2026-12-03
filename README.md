@@ -94,25 +94,29 @@ Core requires ten routes (`GET /.well-known/takoform`, `GET {root}/me`,
 `GET {root}/login/sessions`, and `DELETE {root}/login/sessions/{id}`). Core
 uses standard-library HTTP and JSON everywhere: plain `Idempotency-Key` and
 `Expected-Generation` headers with no RFC 9651 quoting, `URLSearchParams`-safe
-queries, standard `JSON.parse` and Fetch API compatibility, flat discovery
-fields (`login`, `privateInputs`, `settlement?`, and a single `extensions`
-map), immutable `Resource.form`, 3-state Operations (`pending`, `succeeded`,
-`failed` with `reconciling: boolean`), and 13 Core problem types. Principal is
-the single boundary for tenant isolation, Resource naming, references,
-Operations, and Settlement.
+queries, standard `JSON.parse` and Fetch API compatibility (with optional CORS
+preflight `OPTIONS`), flat discovery fields (`login`, `privateInputs`,
+`settlement?`, and a single `extensions` map with extension routes scoped under
+`{root}/ext/...`), case-sensitive `Identifier` matching with ASCII/Unicode
+code-point sort order, immutable `Resource.form`, 3-state Operations (`pending`,
+`succeeded`, `failed` with `reconciling: boolean`), and 13 Core problem types.
+Principal is the single boundary for tenant isolation, Resource naming,
+references, Operations, and Settlement.
 
-The optional Settlement Profile adds nine routes (`GET {root}/offerings`,
-`GET {root}/billing/summary`, `POST`/`GET {root}/allowances`,
-`GET {root}/allowances/{id}`, `POST {root}/allowances/{id}/fund`,
-`POST {root}/allowances/{id}/close`, `GET {root}/allowances/{id}/usage`, and
-`POST {root}/resources/{uid}/billing`). It uses plain decimal price strings
-like `"0.01"` with `taxMode` (`exclusive` or `inclusive`), disclosed
-`refundPolicy` (`full`, `minus_rail_fee`, `credit_only`, or `none`), standing
-Allowances supporting repeated top-ups and ongoing periodic billing
-(`billedAmount <= chargedAmount` excluding unapplied prepaid deposits, plus
-`receiptUrl`), standard `nextAction: { kind: "redirect", url }` checkout flows,
-`402 payment-failed` on immediate decline, `pricing: "free"` Offerings without
-an Allowance (`allowanceId` omitted or `null`), visible
+The optional Settlement Profile adds ten routes (`GET {root}/offerings`,
+`GET {root}/offerings/{id}/revisions/{revision}`, `GET {root}/billing/summary`,
+`POST`/`GET {root}/allowances`, `GET {root}/allowances/{id}`,
+`POST {root}/allowances/{id}/fund`, `POST {root}/allowances/{id}/close`,
+`GET {root}/allowances/{id}/usage`, and `POST {root}/resources/{uid}/billing`).
+It uses plain decimal price strings like `"0.01"` with `Offering.billingPrecision`
+(`0..8`) and `taxMode` (`exclusive` or `inclusive`), `ReceiptSummary.kind`
+(`funding`, `invoice`, or `credit_note`), disclosed `refundPolicy` (`full`,
+`minus_rail_fee`, `credit_only`, or `none`), standing Allowances supporting
+repeated top-ups and ongoing periodic billing (`billedAmount <= chargedAmount`
+excluding unapplied prepaid deposits, plus `receiptUrl`), standard
+`nextAction: { kind: "redirect", url }` checkout flows, `402 payment-failed` on
+immediate decline or failed async top-up replay, `pricing: "free"` Offerings
+without an Allowance (`allowanceId` omitted or `null`), visible
 `Resource.settlement.exitDeadline` with `paused` compute resume, `$0` failed
 Operations, and free `DELETE`. Cryptographic `402` and push-based payment
 mechanics live inside Payment Method specifications under

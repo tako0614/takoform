@@ -104,6 +104,7 @@ function buildCliArgs(opts, stateDir, port, adminPort) {
   boolFlag("--private-inputs", opts.privateInputs);
   boolFlag("--public-forms", opts.publicForms);
   boolFlag("--public-offerings", opts.publicOfferings);
+  boolFlag("--enable-fixture-extension", opts.enableFixtureExtension);
   numFlag("--replay-window", opts.replayWindow);
   numFlag("--max-page-size", opts.maxPageSize);
   numFlag("--max-request-bytes", opts.maxRequestBytes);
@@ -112,6 +113,12 @@ function buildCliArgs(opts, stateDir, port, adminPort) {
 
   if (opts.tokens !== undefined) {
     args.push("--tokens", opts.tokens);
+  }
+  if (opts.corsOrigins !== undefined) {
+    args.push(
+      "--cors-origins",
+      Array.isArray(opts.corsOrigins) ? opts.corsOrigins.join(",") : String(opts.corsOrigins)
+    );
   }
   return args;
 }
@@ -356,6 +363,27 @@ export class ReferenceHostHarness {
     });
   }
 
+  removeTarget(resourceUid) {
+    return adminRequest(this.adminOrigin, "/target/remove", {
+      method: "POST",
+      body: { resourceUid },
+    });
+  }
+
+  setExportUnavailable(resourceUid, unavailable) {
+    return adminRequest(this.adminOrigin, "/target/export-unavailable", {
+      method: "POST",
+      body: { resourceUid, unavailable: Boolean(unavailable) },
+    });
+  }
+
+  delistForm(form) {
+    return adminRequest(this.adminOrigin, "/forms/delist", {
+      method: "POST",
+      body: { form },
+    });
+  }
+
   recordUsage({ allowanceId, resourceUid, componentId, quantity, periodStart, periodEnd, measurementId }) {
     const body = { resourceUid, componentId, quantity, periodStart, periodEnd };
     if (allowanceId !== undefined) body.allowanceId = allowanceId;
@@ -419,10 +447,12 @@ export class ReferenceHostHarness {
     return adminRequest(this.adminOrigin, "/rail/movements", { method: "GET" });
   }
 
-  bumpOffering(offeringId) {
+  bumpOffering(offeringId, { unitPrice } = {}) {
+    const body = { offeringId };
+    if (unitPrice !== undefined) body.unitPrice = unitPrice;
     return adminRequest(this.adminOrigin, "/offering/bump", {
       method: "POST",
-      body: { offeringId },
+      body,
     });
   }
 

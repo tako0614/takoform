@@ -14,17 +14,34 @@ This section is informative.
 Hosts serve the API over HTTPS [RFC9325] (or plain HTTP strictly on local
 loopback when explicitly configured). Loopback or unauthenticated Hosts should
 verify the `Host` header against `baseUrl`'s authority and reject unexpected
-cross-origin browser requests (`Origin` outside an allowlist, or
-`Sec-Fetch-Site: cross-site` when `Origin` is absent or not allowlisted) ahead
-of body reads to block DNS-rebinding and CSRF attacks.
+cross-origin browser requests (`Origin` outside an allowlist, repeated or
+combined `Origin`, or `Sec-Fetch-Site: cross-site` when `Origin` is absent or
+not allowlisted) ahead of body reads to block DNS-rebinding and CSRF attacks.
+Hosts should authenticate API routes through explicit HTTP `Authorization`
+credentials rather than ambient browser cookies.
 
 Clients should never send authentication headers, `privateInputs`, or payment
 credentials to any origin other than `baseUrl`'s origin or outside `{root}`,
 and should not automatically follow `3xx` redirects on discovery or API routes.
+Browser-based Clients calling a Host directly should use `credentials: "omit"`
+and `redirect: "error"`, avoid storing long-lived Bearer tokens in persistent
+web storage (preferring a backend-for-frontend proxy for multi-Host consoles),
+and open `verificationUrl`, `nextAction.url`, and `receiptUrl` with
+`noopener,noreferrer`. Hosts serving `verificationUrl` should send
+`Content-Security-Policy: frame-ancestors 'none'` to block clickjacking.
+
 Hosts should enforce `maxRequestBytes` while streaming request bodies, bound
 JSON nesting depth, reject unexpected duplicate object keys when separate
-parsers inspect the same payload, and apply per-Principal rate limits
-(`429 rate-limited`) ahead of expensive work.
+parsers inspect the same payload, count `"pending"` and `"error"` Resources in
+Principal admission quotas (while reserving headroom for replay,
+reconciliation, and free deletion), budget anonymous `/login` initiation
+separately from `/poll`, serialize reference-graph updates per Principal, and
+apply per-Principal rate limits (`429 rate-limited`) ahead of expensive work.
+For operational troubleshooting of pre-acceptance or `5xx` errors that lack an
+`operationId`, Hosts may attach an opaque [RFC9457] `instance` identifier
+correlated with private logs. Clients polling pending Operations or Allowances
+should retain the last positive `Retry-After` delay with bounded jitter until
+completion.
 
 ### 1.2 Outbound fetches
 
@@ -72,7 +89,10 @@ phishing, brute force, credential theft, and permanent account lockout by:
 error responses, and logs. Hosts comparing `privateInputs` for idempotency use
 a keyed MAC (`HMAC-SHA-256` with a Host-held secret stored outside the
 idempotency table) over deterministic JSON so a leak of the idempotency table
-alone does not permit offline guessing of low-entropy Form secrets.
+alone does not permit offline guessing of low-entropy Form secrets. Storing an
+internal key version alongside each digest lets Operators rotate keys cleanly
+without invalidating in-flight or retained idempotency records; destroying a
+compromised key intentionally fails verification with `409 idempotency-conflict`.
 
 ## 2. Privacy considerations
 
@@ -83,6 +103,13 @@ implements, never Principal data. Hosts that do not wish to publish their
 catalog publicly set `publicForms` to `false`. Because Resource names,
 Operations, and Settlement records are isolated per Principal, one Principal
 cannot infer another Principal's names or activity.
+
+Where data-protection laws grant erasure rights alongside protocol replay or
+statutory billing retention, Hosts should keep display/identity profiles
+separate from minimal opaque identifiers in replay and usage records, store
+comparison digests rather than raw request bodies where sufficient, and warn
+users not to embed personal data in immutable `Resource.name` or
+`clientReference` strings.
 
 ## 3. Core registries
 
@@ -194,3 +221,14 @@ This section is informative.
   billing for standing Allowances, decimal money strings, `taxMode`,
   disclosed `refundPolicy`, standard `nextAction: { kind: "redirect", url }`,
   `receiptUrl`, and visible `Resource.settlement.exitDeadline` / `paused`.
+- 2026-12-03 (multi-perspective pass): Added `Offering.billingPrecision`,
+  `GET {root}/offerings/{id}/revisions/{revision}`, `ReceiptSummary.kind`,
+  `GET {root}/allowances/{id}/usage?from=&to=`,
+  `GET {root}/operations?clientReference=`, optional browser CORS preflight
+  (`OPTIONS` + `Access-Control-Expose-Headers: Retry-After`), `{root}/ext/...`
+  extension routes, legal/abuse and Host-throttled export clauses in
+  Settlement Section 7, retired-Offering Allowance rotation on `/billing`,
+  failed async `/fund` `402` replay, deterministic `effect: "none"` reference
+  unlocking, absent-target `DELETE` convergence, Form delisting preservation,
+  case-sensitive code-point `Identifier` ordering, and Client `Discovery.api`
+  verification.

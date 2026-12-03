@@ -143,10 +143,15 @@ JSON structures use a subset of TypeScript type syntax:
 - `Timestamp` is an [RFC3339] UTC `date-time` string using uppercase `T` and
   `Z` only, with 0 to 3 fractional second digits and no leap second (`:60`).
 - `Identifier` is a non-empty string of 1 to 128 characters matching
-  `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (never `.` or `..`).
+  `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (never `.` or `..`). `Identifier`
+  equality (including `Resource.name` uniqueness and filter matching) is exact
+  case-sensitive match, and all protocol string sort orders (`form`, `uid`,
+  `id`) use unsigned ASCII / Unicode code-point order.
 - `ExactUrl` is defined in [Section 3](#3-exact-url-identities).
 
-JSON values conform to [RFC8259] encoded as UTF-8 without a BOM.
+JSON values conform to [RFC8259] encoded as UTF-8 without a BOM. JSON numbers
+compare by mathematical value (`1` equals `1.0`; `-0` equals `0`) for no-op
+update detection and idempotency body equality.
 
 ## 3. Exact URL identities
 
@@ -231,6 +236,14 @@ without changing the meaning of anything this specification defines.
 - Response objects MAY include an `extensions` object keyed by extension
   `ExactUrl`. Clients MUST ignore unrecognized response members and
   unrecognized keys in `Discovery.extensions`.
+- An extension MAY define extension-specific routes strictly under
+  `{root}/ext/...` (advertised in its `Discovery.extensions` entry). Clients
+  MUST verify that any advertised extension route URI starts with
+  `{root}/ext/` and contains no `.`/`..` path segments (including
+  percent-encoded forms such as `%2e` or `%2E`) before sending Host credentials
+  to it. Core route paths, Core query parameters, and Core top-level request
+  and response members are reserved for the Core Protocol and official
+  Profiles.
 - Clients MUST NOT treat an unrecognized status, phase, or effect value as
   success, and MUST handle unrecognized problem types by HTTP status code.
 
@@ -245,6 +258,11 @@ The string `takoform.com/v1` identifies version 1 of the protocol. A change
 that would break interoperation with an earlier frozen text requires a new
 major version identifier. Additions made through extensions do not change the
 version.
+
+NOTE: Because Clients ignore unrecognized members in `Discovery` and verify
+`api === "takoform.com/v1"`, a future dual-stack Host can coexist across major
+versions on `GET /.well-known/takoform` via an additive discovery member
+without breaking version 1 Clients.
 
 A Form, Interface, Meter, or Payment Method that changes its normative meaning
 MUST be published under a new exact URL. Editorial corrections that preserve

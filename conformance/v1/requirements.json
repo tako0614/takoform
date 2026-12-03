@@ -23,7 +23,7 @@
       "id": "CORE-HTTP-01",
       "class": "core",
       "section": "http.md#11-http",
-      "text": "Loopback HTTP or unauthenticated Hosts validate Host authority (400 invalid-request) and reject cross-origin Origin, repeated or combined Origin headers, Sec-Fetch-Site: cross-site, or repeated Sec-Fetch-Site headers (403 forbidden); path parameters reject %2F, invalid percent-encoding/UTF-8, and dot segments with 400 or 404 problem responses; query parameters follow standard URL query parsing (+ as space)."
+      "text": "Loopback HTTP or unauthenticated Hosts validate Host authority (400 invalid-request) and reject cross-origin Origin, repeated or combined Origin headers, Sec-Fetch-Site: cross-site, or repeated Sec-Fetch-Site headers (403 forbidden); CORS preflight OPTIONS responds 204 for allowlisted Origins without auth or target disclosure with Access-Control-Expose-Headers: Retry-After and 403 for disallowed Origins; path parameters reject %2F, invalid percent-encoding/UTF-8, and dot segments with 400 or 404 problem responses; query parameters follow standard URL query parsing (+ as space)."
     },
     {
       "id": "CORE-HTTP-02",
@@ -71,25 +71,25 @@
       "id": "CORE-FORM-01",
       "class": "core",
       "section": "http.md#4-forms-catalog",
-      "text": "GET {root}/forms returns Page<FormSupport> ordered by form ascending, respects publicForms (ignoring Authorization when true), supports form and interface ExactUrl filters, rejects invalid URLs with 400, and aligns privateInputs with Discovery.privateInputs."
+      "text": "GET {root}/forms returns Page<FormSupport> ordered by form ascending in code-point order with interfaces duplicate-free and sorted ascending in code-point order, respects publicForms (ignoring Authorization when true), supports form and interface ExactUrl filters, rejects invalid URLs with 400, aligns privateInputs with Discovery.privateInputs, and preserves existing live Resources' lifecycle after a Form is delisted while rejecting new creates with 422 invalid-spec."
     },
     {
       "id": "CORE-RES-01",
       "class": "core",
       "section": "http.md#51-create",
-      "text": "POST {root}/resources validates form, name, clientReference (at most 128 Unicode scalar values), and spec, rejects duplicate live names in the Principal's namespace with 409 name-conflict, and atomically persists the Resource (generation 1, confirmed null, phase pending, lastError null) and create Operation."
+      "text": "POST {root}/resources validates form, case-sensitive Identifier name, clientReference (at most 128 Unicode scalar values), and spec, rejects duplicate live names in the Principal's namespace with 409 name-conflict (treating differing case as distinct), and atomically persists the Resource (generation 1, confirmed null, phase pending, lastError null) and create Operation."
     },
     {
       "id": "CORE-RES-02",
       "class": "core",
       "section": "http.md#52-list",
-      "text": "GET {root}/resources returns readable live Resources ordered by uid ascending, supports name, clientReference, form, interface, phase, and references AND filters, rejects invalid filter values with 400, and returns an empty page for unreadable references."
+      "text": "GET {root}/resources returns readable live Resources ordered by uid ascending in code-point order, supports exact case-sensitive name, clientReference, form, interface, phase, and references AND filters, rejects invalid filter values (including invalid name syntax) with 400, and returns an empty page for unreadable references."
     },
     {
       "id": "CORE-RES-03",
       "class": "core",
       "section": "http.md#53-read-and-refresh",
-      "text": "GET {root}/resources/{uid} returns 200 (404 on unknown/deleted/unreadable); ?refresh=true reads live execution-target state without creating an Operation or changing generation/confirmed/phase, fails with 503 temporarily-unavailable when the target is unreachable and 409 resource-busy while pending/deleting, and rejects invalid refresh values with 400."
+      "text": "GET {root}/resources/{uid} returns 200 (404 on unknown/deleted/unreadable); ?refresh=true reads live execution-target state (returning 200 with observed absence rather than 404 if the managed target was removed out-of-band) without creating an Operation or changing generation/confirmed/phase, fails with 503 temporarily-unavailable when the target is unreachable and 409 resource-busy while pending/deleting, and rejects invalid refresh values with 400."
     },
     {
       "id": "CORE-RES-04",
@@ -107,7 +107,7 @@
       "id": "CORE-RES-06",
       "class": "core",
       "section": "http.md#55-delete",
-      "text": "DELETE {root}/resources/{uid} requires Expected-Generation and no body, rejects when live references exist (409 dependency-conflict), keeps name reserved until deletion succeeds, clears outgoing references and releases name on success, and returns 404 for already-deleted UIDs with a new key."
+      "text": "DELETE {root}/resources/{uid} requires Expected-Generation and no body, rejects when live references exist (409 dependency-conflict), succeeds cleanly even when the managed target is already absent out-of-band, keeps name reserved until deletion succeeds, clears outgoing references and releases name on success, and returns 404 for already-deleted UIDs with a new key."
     },
     {
       "id": "CORE-RES-07",
@@ -119,7 +119,7 @@
       "id": "CORE-REF-01",
       "class": "core",
       "section": "http.md#56-references",
-      "text": "Resource references { resourceUid } validate live existence and authorization (422 reference-not-found or 403), Interface/Form compatibility and acyclicity (422 invalid-spec), confirmed non-deleting state (409 dependency-conflict), and keep confirmed, current, and unresolved partial/unknown failed references locked until cleared."
+      "text": "Resource references { resourceUid } validate live existence and authorization (422 reference-not-found or 403), Interface/Form compatibility and acyclicity (422 invalid-spec), confirmed non-deleting state (409 dependency-conflict), keep confirmed, current, and unresolved partial/unknown failed references locked until cleared, and do not keep unconfirmed target references locked after a deterministic effect: none failure."
     },
     {
       "id": "CORE-OP-01",
@@ -131,7 +131,7 @@
       "id": "CORE-OP-02",
       "class": "core",
       "section": "http.md#62-listing-and-reading-operations",
-      "text": "GET {root}/operations returns readable Operations (including delete Operations after Resource deletion) ordered most recent first (createdAt descending, id descending) with resourceUid and status filters; GET {root}/operations/{id} reads without triggering execution."
+      "text": "GET {root}/operations returns readable Operations (including delete Operations after Resource deletion) ordered most recent first (createdAt descending, id descending in code-point order) with resourceUid, clientReference (retained after Resource deletion), and status filters; GET {root}/operations/{id} reads without triggering execution."
     },
     {
       "id": "CORE-OP-03",
@@ -149,7 +149,7 @@
       "id": "CORE-IDEM-02",
       "class": "core",
       "section": "http.md#7-idempotency",
-      "text": "Replaying an identical request within replayWindowSeconds returns the current outcome with no duplicate effect; differing method, path, query, Expected-Generation, body, or privateInputs produces 409 idempotency-conflict; unreadable stored results return 404 not-found before checking body equality."
+      "text": "Replaying an identical request within replayWindowSeconds (retained from the later of acceptance and completion) returns the current outcome with no duplicate effect; differing method, path, query, Expected-Generation, body, or privateInputs produces 409 idempotency-conflict; unreadable stored results return 404 not-found before checking body equality."
     },
     {
       "id": "CORE-PRIV-01",
@@ -197,19 +197,19 @@
       "id": "SETT-DISC-01",
       "class": "settlement",
       "section": "settlement.md#31-settlement-discovery",
-      "text": "Discovery.settlement publishes publicOfferings, taxMode, valid termsUrl, positive reconcileLimitSeconds and usageDelayLimitSeconds, and paymentMethods with billingModel, minAmount..maxAmount, supportsStanding, maxWindowSeconds (non-null and supportsStanding false for authorize_capture), supportsTopUp, refundPolicy, and autonomous."
+      "text": "Discovery.settlement publishes publicOfferings, taxMode, valid termsUrl, positive reconcileLimitSeconds and usageDelayLimitSeconds, and paymentMethods with unique (method, asset) pairs, billingModel, minAmount..maxAmount, supportsStanding, maxWindowSeconds (non-null and supportsStanding false for authorize_capture), supportsTopUp, refundPolicy, and autonomous."
     },
     {
       "id": "SETT-OFF-01",
       "class": "settlement",
       "section": "settlement.md#32-offerings-and-tariffs",
-      "text": "GET {root}/offerings returns Page<Offering> ordered by id ascending, respects publicOfferings, supports form/interface/asset/pricing filters, publishes immutable (id, revision) tariffs matching Discovery.settlement.taxMode with exitGraceSeconds >= 1, never prices delete, and enforces account eligibility on pricing: included Offerings."
+      "text": "GET {root}/offerings returns Page<Offering> ordered by id ascending in code-point order, respects publicOfferings, supports form/interface/asset/pricing filters, publishes immutable (id, revision) tariffs with billingPrecision in 0..8, valid acceptedMethods, matching taxMode, and exitGraceSeconds >= 1, serves immutable active and retired revisions via GET {root}/offerings/{id}/revisions/{revision} (404 on unknown), never prices delete, and enforces account eligibility on pricing: included Offerings."
     },
     {
       "id": "SETT-SUM-01",
       "class": "settlement",
       "section": "settlement.md#33-billing-summary",
-      "text": "GET {root}/billing/summary returns Principal-scoped BillingSummary matching GET /me's principal with periodStart < periodEnd, current-period-only estimatedSpend and billedSpend (resetting on period rollover), availableBalance, activeAllowances, and latestReceipts with validated URLs."
+      "text": "GET {root}/billing/summary returns Principal-scoped BillingSummary matching GET /me's principal with periodStart < periodEnd, current-period-only estimatedSpend and billedSpend (resetting on period rollover), availableBalance, activeAllowances, and latestReceipts with required kind (funding, invoice, or credit_note) and validated URLs."
     },
     {
       "id": "SETT-ALW-01",
@@ -227,7 +227,7 @@
       "id": "SETT-ALW-03",
       "class": "settlement",
       "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
-      "text": "POST {root}/allowances/{id}/fund enforces active/exhausted status and single in-flight top-up (409), supportsTopUp, M.minAmount <= addAmount <= M.maxAmount, availableAmount + addAmount <= M.maxAmount (allowing standing Allowances to top up indefinitely across cycles), attempt-bound async checkout isolation, exhaustion reactivation, and 402 payment-failed without key registration on decline."
+      "text": "POST {root}/allowances/{id}/fund enforces active/exhausted status and single in-flight top-up (409), supportsTopUp, M.minAmount <= addAmount <= M.maxAmount, availableAmount + addAmount <= M.maxAmount (allowing standing Allowances to top up indefinitely across cycles), attempt-bound async checkout isolation, failed async attempt replay returning 402 payment-failed even after a later top-up succeeds, exhaustion reactivation, and 402 payment-failed without key registration on immediate decline."
     },
     {
       "id": "SETT-ALW-04",
@@ -257,7 +257,7 @@
       "id": "SETT-BIND-03",
       "class": "settlement",
       "section": "settlement.md#52-changing-a-resources-billing-binding",
-      "text": "POST {root}/resources/{uid}/billing works across all Forms (including update: false), supports downgrading to pricing: free with allowanceId: null, enforces Expected-Generation (412) and non-busy state (409), atomically cuts off prior metered accrual and updates Resource.settlement (clearing exitDeadline and resuming paused: false), and increments Resource.generation by 1."
+      "text": "POST {root}/resources/{uid}/billing works across all Forms (including update: false), supports rotating Allowances while keeping an already-bound retired Offering revision (omitting offering or naming that revision), supports downgrading to pricing: free with allowanceId: null, enforces Expected-Generation (412) and non-busy state (409), atomically cuts off prior metered accrual and updates Resource.settlement (clearing exitDeadline and resuming paused: false), and increments Resource.generation by 1."
     },
     {
       "id": "SETT-HOLD-01",
@@ -269,7 +269,7 @@
       "id": "SETT-LEDGER-01",
       "class": "settlement",
       "section": "settlement.md#6-usage-ledger",
-      "text": "GET {root}/allowances/{id}/usage returns append-only Page<UsageRecord> ordered by (recordedAt, id) ascending with optional resourceUid filter, deduplicates retried measurements via measurementId, attributes intervals to the active Allowance/Offering snapshot without double-billing across /billing switches, and matches Allowance.chargedAmount exactly."
+      "text": "GET {root}/allowances/{id}/usage returns append-only Page<UsageRecord> ordered by (recordedAt, id) ascending in code-point order with optional resourceUid and half-open [from, to) timestamp filters (400 invalid-request on invalid timestamps or from > to), deduplicates retried measurements via measurementId, attributes intervals to the active Allowance/Offering snapshot without double-billing across /billing switches, and matches Allowance.chargedAmount exactly."
     },
     {
       "id": "SETT-LEDGER-02",

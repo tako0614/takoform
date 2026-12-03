@@ -16,19 +16,31 @@ HTTP clients, `URLSearchParams`, and `JSON.parse`.
 Fetch `GET /.well-known/takoform` first on the Host origin without sending any
 authentication header.
 
-Check that `api` equals `"takoform.com/v1"` and validate `baseUrl`: same origin
-as discovery, no userinfo, no trailing `/`, no `.` or `..` segments including
-`%2e` or `%2E`, and no query or fragment. Non-loopback deployments require
-`https` with no explicit `:443`; reject an `http` loopback `baseUrl`
-(`127.0.0.1`, `[::1]`, or `localhost`, no explicit `:80`) unless the user has
-opted into local loopback HTTP. Validate optional `documentation` and
-`authentication.documentation` URLs by the same scheme, userinfo, control
-character, and dot-segment rules. Stop if validation fails instead of rewriting
-`baseUrl`. Append every route path to `{root}` (`baseUrl`) as a plain string.
+Reject any `Discovery` document whose `api` is not `"takoform.com/v1"`, and
+validate `baseUrl`: same origin as discovery, no userinfo, no trailing `/`, no
+`.` or `..` segments including `%2e` or `%2E`, and no query or fragment.
+Non-loopback deployments require `https` with no explicit `:443`; reject an
+`http` loopback `baseUrl` (`127.0.0.1`, `[::1]`, or `localhost`, no explicit
+`:80`) unless the user has opted into local loopback HTTP. Validate optional
+`documentation` and `authentication.documentation` URLs by the same scheme,
+userinfo, control character, and dot-segment rules. Stop if validation fails
+instead of rewriting `baseUrl`. Append every route path to `{root}` (`baseUrl`)
+as a plain string.
 
 Never send authentication headers, `privateInputs`, or payment credentials to
 any origin other than `baseUrl`'s origin or to any path outside `{root}`, and
-never automatically follow `3xx` redirects on discovery or API requests.
+never automatically follow `3xx` redirects on discovery or API requests. Before
+sending Host credentials to an extension route advertised in
+`Discovery.extensions`, verify that its path starts with `{root}/ext/` and
+contains no `.` or `..` segments.
+
+Browser single-page applications calling a Host directly should send
+`fetch(url, { redirect: "error", credentials: "omit" })`, rely on the Host's
+CORS preflight `OPTIONS` response and `Access-Control-Expose-Headers: Retry-After`
+to read polling delays, open `verificationUrl`, `nextAction.url`, and
+`receiptUrl` with `noopener,noreferrer`, and avoid persisting long-lived Bearer
+tokens in web storage. For multi-Host web consoles, prefer a backend-for-frontend
+(BFF) proxy that holds tokens server-side.
 
 Takoform does not require OAuth to log into a Host itself. When
 `Discovery.login` is `true`, sign in programmatically without `client_id`,
@@ -63,37 +75,45 @@ authentication scheme. Store `publicForms`, `login`, `privateInputs`, optional
 and unrecognized keys in `Discovery.extensions`, and never treat an
 unrecognized `phase`, `status`, or `effect` as success.
 
-Query `GET {root}/forms` next (unauthenticated when `publicForms` is `true`).
+Query `GET {root}/forms` next, unauthenticated when `publicForms` is `true`.
 Each `FormSupport` entry reports the exact Form URL, `update` and
 `privateInputs` booleans, and provided `interfaces`.
 
 ## 2. Compare Offerings and check billing summary
 
-When `Discovery.settlement` is present, inspect `taxMode` (`exclusive` or
-`inclusive`), `termsUrl`, `reconcileLimitSeconds`, `usageDelayLimitSeconds`,
-and `paymentMethods`. Check each method's `asset`, `billingModel` (`prepaid`,
-`postpaid`, or `authorize_capture`), `minAmount`, `maxAmount`,
-`supportsStanding`, `maxWindowSeconds`, `supportsTopUp`, `refundPolicy`
-(`full`, `minus_rail_fee`, `credit_only`, or `none`), `autonomous`, and
+When `Discovery.settlement` is present, inspect `taxMode` set to `exclusive` or
+`inclusive`, `termsUrl`, `reconcileLimitSeconds`, `usageDelayLimitSeconds`,
+and `paymentMethods`. Check each method's `asset`, `billingModel` set to
+`prepaid`, `postpaid`, or `authorize_capture`, `minAmount`, `maxAmount`,
+`supportsStanding`, `maxWindowSeconds`, `supportsTopUp`, `refundPolicy` set to
+`full`, `minus_rail_fee`, `credit_only`, or `none`, `autonomous`, and
 optional `challengeRequired`.
 
-Query `GET {root}/offerings` using standard `URLSearchParams` filters (`form`,
-`interface`, `asset`, `pricing`). When `publicOfferings` is `true`, no
-credentials are needed to compare rates across Hosts. Parse plain decimal price
+Query `GET {root}/offerings` using standard `URLSearchParams` filters for
+`form`, `interface`, `asset`, and `pricing`, and paginate list routes until
+`nextCursor` is `null` instead of stopping early on short pages. Read any
+active or retired bound Offering revision at
+`GET {root}/offerings/{id}/revisions/{revision}`. When `publicOfferings` is
+`true`, neither Offering route requires credentials. Parse plain decimal price
 strings like `"0.01"` or `"0.000007"` and `unitQuantity` strings with exact
-decimal or rational math instead of binary floating-point.
+decimal or rational math instead of binary floating-point: each metered
+interval charges `"0"` when `quantity` or `unitPrice` is `"0"`, otherwise
+rounding `(quantity * unitPrice) / unitQuantity` upward via `ceil` once per
+Meter aggregation interval to `Offering.billingPrecision` decimal places from
+`0` to `8`.
 
 | Field | Why it matters |
 | --- | --- |
-| `Offering.pricing` | `"free"` needs no Allowance; `"included"` binds to a zero-cap (`maxAmount: "0"`) or active Allowance; `"metered"` draws from a funded Allowance. |
-| `Offering.taxMode` and `termsUrl` | Shows whether prices exclude or include sales tax, VAT, or consumption tax, and links to commercial terms. |
+| `Offering.pricing` and `acceptedMethods` | `"free"` needs no Allowance; `"included"` binds to a zero-cap (`maxAmount: "0"`) or active Allowance; `"metered"` draws from a funded Allowance. Omitted `acceptedMethods` allows every advertised method matching `asset`, while `[]` is permitted only on `"free"`. |
+| `Offering.billingPrecision`, `taxMode`, and `termsUrl` | Declares interval `ceil` decimal precision (`0..8`), whether prices exclude or include sales tax, VAT, or consumption tax, and links to commercial terms. |
 | `Offering.exitGraceSeconds` | Sets the minimum protection period after `Allowance.stoppedAt` for confirmed Resources (recommended at least `86400` seconds for data-bearing Forms). |
 | `PaymentMethodSupport.refundPolicy` | Discloses upfront whether unused prepaid funds refund as `"full"`, `"minus_rail_fee"`, `"credit_only"`, or `"none"`. |
 
 Call `GET {root}/billing/summary` at any time to display current period
 `estimatedSpend`, `billedSpend`, `availableBalance`, `activeAllowances`, and
-`latestReceipts` (`subtotal`, `taxAmount`, `total`, `url`) across all
-currencies in one request.
+`latestReceipts` carrying `kind` set to `funding`, `invoice`, or `credit_note`
+alongside `subtotal`, `taxAmount`, `total`, and `url` across all currencies in
+one request.
 
 ## 3. Send plain headers and handle retries
 
@@ -137,22 +157,27 @@ Resources return `404 not-found`.
 
 ## 4. Open, fund, and switch Allowances
 
-The Principal is the single boundary for tenant isolation, Resource naming,
-references, and Settlement billing, including Operations. Share one standing
-Allowance across all Resources or open separate Allowances per app or
-environment with `POST {root}/allowances` carrying `Idempotency-Key` and
+The Principal is the single boundary for tenant isolation, naming, references,
+Operations, and Settlement billing. Share one standing Allowance across all
+Resources or open separate Allowances per app or environment with
+`POST {root}/allowances` carrying `Idempotency-Key` and
 `{ method, asset, maxAmount, windowSeconds?, clientReference? }`. Omit
 `windowSeconds` or pass `null` when `supportsStanding` is `true` for ongoing
 billing without forced expiry.
 
 - `200` returns an `active` Allowance confirmed right away.
-- `202` with `Retry-After` returns a `pending` Allowance carrying `nextAction`.
-  Both `nextAction.url` (for `"redirect"`) and `receiptUrl` must satisfy safe
-  browser URL syntax (`https`, or loopback `http` only when `baseUrl` uses
-  loopback `http`, with no userinfo, control characters, or dot segments) and
-  may point to external HTTPS payment or receipt origins. Validate those URLs
-  before opening them, never send Host API credentials to external origins, and
-  poll `GET {root}/allowances/{id}` until `active` or `closed`.
+- `202` with `Retry-After` returns a `pending` Allowance. When `nextAction` is
+  `null`, server-side confirmation finishes on its own and you poll
+  `GET {root}/allowances/{id}` retaining the last positive `Retry-After` with
+  bounded jitter. Whenever external or human action is needed, including a 3DS2
+  step-up even on an `autonomous: true` method, `nextAction` is non-null. Both
+  `nextAction.url` for `"redirect"` and `receiptUrl` must satisfy safe browser
+  URL syntax: `https`, or loopback `http` only when `baseUrl` uses loopback
+  `http`, without userinfo, control characters, or dot segments. Both URLs may
+  point to external HTTPS payment or receipt origins. Validate those URLs
+  before opening them with `noopener,noreferrer`, never send Host API
+  credentials to external origins, and poll `GET {root}/allowances/{id}` until
+  `active` or `closed`.
 - `402 payment-failed` indicates an immediate rail decline with a human-readable
   `detail`; no `Idempotency-Key` was registered, so you may retry with another
   method.
@@ -161,49 +186,56 @@ billing without forced expiry.
   [Cryptographic and push-based Payment Methods](/spec/v1/settlement#82-cryptographic-and-push-based-payment-methods).
 
 Top up or extend an `active` or `exhausted` Allowance with
-`POST {root}/allowances/{id}/fund` carrying `{ addAmount?, extendSeconds? }`
-(omit `extendSeconds` on standing Allowances). Standing Allowances can top up
+`POST {root}/allowances/{id}/fund` carrying `{ addAmount?, extendSeconds? }`;
+omit `extendSeconds` on standing Allowances. Standing Allowances can top up
 repeatedly via `/fund` whenever `minAmount <= addAmount <= maxAmount` and
-`availableAmount + addAmount <= maxAmount`. When a top-up confirms on an
-`exhausted` Allowance with sufficient `availableAmount`, the Allowance returns
-to `active`, clears `stoppedAt`, and resumes any Host-paused compute.
+`availableAmount + addAmount <= maxAmount`. On idempotent replay of an accepted
+asynchronous top-up, the Host returns `202` while pending, `200` if confirmed,
+and `402 payment-failed` if that top-up attempt failed. When a top-up confirms
+on an `exhausted` Allowance with sufficient `availableAmount`, the Allowance
+returns to `active`, clears `stoppedAt`, and resumes any billing-imposed
+compute pause.
 
 On a Settlement Host, `CreateResource.settlement` is always required on
 `POST {root}/resources` with `{ offering: { id, revision }, allowanceId? }`;
 omit `allowanceId` or set it to `null` only when `offering.pricing` is `"free"`.
 On `PUT`, pass optional `settlement: { expectedOffering }` so a concurrent
 billing change fails with `409 offering-changed` instead of charging an
-unexpected tariff. To switch a live Resource to another Allowance, a newer
-Offering revision, or an unbound `"free"` Offering (`allowanceId: null` or
-omitted) without downtime (works even on `update: false` Forms), call
+unexpected tariff. To switch a live Resource without downtime, including on
+`update: false` Forms, to another Allowance, a newer Offering revision, or an
+unbound `"free"` Offering with `allowanceId: null` or omitted, call
 `POST {root}/resources/{uid}/billing` with `Idempotency-Key`,
-`Expected-Generation`, and `{ allowanceId?, offering? }`. The Host updates
+`Expected-Generation`, and `{ allowanceId?, offering? }`. Omitting `offering`
+or naming the Resource's already-bound `(id, revision)` keeps that bound
+Offering snapshot even if the revision was later retired, so rotating
+Allowances never fails on retired Offerings. The Host updates
 `Resource.settlement`, increments `generation`, clears `exitDeadline`, resumes
-paused compute, and returns `200` with the updated `Resource`.
+billing-paused compute, and returns `200` with the updated `Resource`.
 
 ## 5. Poll Operations, refresh state, and leave safely
 
 Accepted Resource actions return the `Operation` in the body: `200` if terminal
-(`succeeded` or `failed`) or `202` with `Retry-After` if still `pending`. Poll
-`GET {root}/operations/{id}` using the validated `Operation.id`, respecting
-`Retry-After`, until `status` is `succeeded` or `failed`. Check
-`GET {root}/operations` (ordered most recent first, filterable by `resourceUid`
-and `status`) to see recent or failed work from any device, and inspect
-`Resource.lastError` for failure details that outlive Operation retention.
+as `succeeded` or `failed`, or `202` with `Retry-After` if still `pending`. Poll
+`GET {root}/operations/{id}` using the validated `Operation.id`, retaining the
+last positive `Retry-After` delay with bounded jitter until `status` is
+`succeeded` or `failed`. Check `GET {root}/operations`, ordered most recent
+first and filterable by `resourceUid`, `status`, and `clientReference`, to see
+recent or failed work from any device, and inspect `Resource.lastError` for
+failure details that outlive Operation retention.
 
 - Sending `PUT` on an `idle` Resource with an unchanged normalized `spec`, no
   `privateInputs`, and `force` not set to `true` returns `204 No Content` with
   no new generation, no Operation, and `$0` charge. Send `force: true` when you
   want explicit drift repair.
 - On `PUT`, omitting `privateInputs` preserves confirmed secrets, while sending
-  `privateInputs` (or `{}`) stages a full replacement that commits only on
+  `privateInputs` or `{}` stages a full replacement that commits only on
   success. If an Operation fails with `error.code` equal to
   `private_inputs_expired`, re-read `generation` and resend `PUT` with fresh
   `privateInputs`.
 - Call `GET {root}/resources/{uid}?refresh=true` to read live state directly
   from the execution target without creating an Operation or incurring usage
-  charges (expect `409 resource-busy` while `pending` or `deleting` and `503`
-  if the target is unreachable).
+  charges; expect `409 resource-busy` while `pending` or `deleting` and `503`
+  if the target is unreachable.
 - Because `Resource.form` is immutable, check live dependents with
   `GET {root}/resources?references={uid}` before deleting a Resource.
 
@@ -213,11 +245,39 @@ To leave a Settlement Host:
    has not passed, `GET {root}/resources/{uid}?refresh=true`, Form data export,
    `/billing` switches, and free `DELETE` all remain available.
 2. Export application data, recreate and verify on the destination Host, and
-   send `DELETE {root}/resources/{uid}` (always free regardless of Allowance
-   status or balance, stopping metered billing on acceptance).
+   send `DELETE {root}/resources/{uid}`; delete is always free regardless of
+   Allowance status or balance and stops metered billing on acceptance.
 3. Call bodyless `POST {root}/allowances/{id}/close` to settle final charges
-   (`settlement.finalAmount = chargedAmount`), inspect `taxAmount`,
+   with `settlement.finalAmount = chargedAmount`, inspect `taxAmount`,
    `refundedAmount`, and `settlement.receiptUrl`, and audit itemized charges at
-   `GET {root}/allowances/{id}/usage?resourceUid={uid}`.
+   `GET {root}/allowances/{id}/usage?resourceUid={uid}&from=...&to=...`.
+
+## 6. Declarative IaC provider patterns
+
+Declarative IaC providers such as OpenTofu and Terraform map onto
+`takoform.com/v1` with six rules:
+
+- Because `Resource.name` is immutable and live-unique per Principal, support
+  `create_before_destroy` replacements with a `name_prefix` or content-derived
+  suffix so the replacement Resource can create before the old one deletes.
+- Diff desired configuration against `confirmed.spec` and `phase`. When
+  `GET {root}/resources/{uid}?refresh=true` returns `200` with `observed`
+  reporting out-of-band target deletion, keep the Resource in state and repair
+  via `PUT` with `force: true` instead of dropping state; drop state only on
+  HTTP `404 not-found`.
+- Never derive `POST {root}/resources` `Idempotency-Key` from `(name, spec)`
+  alone: deleting and recreating the same `(name, spec)` within
+  `replayWindowSeconds` would replay the old create Operation instead of
+  provisioning a new Resource. Generate a fresh key per create intent and
+  reconcile crashed runs via `GET {root}/operations?clientReference=...`.
+- Drive write-only `privateInputs` updates from a caller-managed version
+  trigger, omitting `privateInputs` on `PUT` when secrets have not changed and
+  never sending `{}` unless intending to clear all stored secrets.
+- Inspect retired bound Offering revisions via
+  `GET {root}/offerings/{id}/revisions/{revision}` during `plan` and `import`,
+  and rotate Allowances with `POST {root}/resources/{uid}/billing` omitting
+  `offering` or repeating the bound revision so retired Offerings keep working.
+- Pull bounded billing windows for cost reporting via
+  `GET {root}/allowances/{id}/usage?from=&to=`.
 
 Executable Client code lives in the [Conformance probe](/conformance/).

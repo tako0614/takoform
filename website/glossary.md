@@ -46,7 +46,7 @@ define their own proof and push-return mechanics. See
 ## Host
 
 An HTTP server implementing the 10-route Core Protocol plus optional 4-route
-direct login for Operator-selected Forms, and optionally adding the 9-route
+direct login for Operator-selected Forms, and optionally adding the 10-route
 Settlement Profile via `Discovery.settlement`.
 
 ## Operator
@@ -74,36 +74,39 @@ preserves Resource ownership and replay history. See
 ## Discovery
 
 The unauthenticated JSON document served at `GET /.well-known/takoform`. It
-declares `api: "takoform.com/v1"`, `baseUrl` (`{root}`), optional `name` and
-documentation URLs, `authentication`, `publicForms`, `login`, `privateInputs`,
-optional `settlement`, a single `extensions` map, and `limits` (`maxRequestBytes`,
-`maxPageSize`, `replayWindowSeconds`, optional `operationTimeoutSeconds`). See
+declares `api: "takoform.com/v1"`, with Clients rejecting any other `api` value,
+plus `baseUrl` as `{root}`, optional `name` and documentation URLs,
+`authentication`, `publicForms`, `login`, `privateInputs`, optional
+`settlement`, a single `extensions` map advertising any extension routes under
+`{root}/ext/...`, and `limits` covering `maxRequestBytes`, `maxPageSize`,
+`replayWindowSeconds`, and optional `operationTimeoutSeconds`. See
 [Discovery](/spec/v1/http#2-discovery).
 
 ## Direct login
 
 The optional OAuth-free Host login flow enabled by `Discovery.login: true`,
 requiring `"Bearer"` in `authentication.schemes` and serving four routes under
-`{root}/login` (`POST {root}/login`, `POST {root}/login/{id}/poll`,
-`GET {root}/login/sessions`, and `DELETE {root}/login/sessions/{id}`) without
-`client_id` registration, redirect URIs, manual console API keys, or
+`{root}/login`: `POST {root}/login`, `POST {root}/login/{id}/poll`,
+`GET {root}/login/sessions`, and `DELETE {root}/login/sessions/{id}`. It needs
+no `client_id` registration, redirect URIs, manual console API keys, or
 per-session permission matrices. Every session binds to a durable, recoverable
-Principal with its account permissions, verifies `userCode` on `verificationUrl`
-(served on `baseUrl`'s exact origin, which may redirect to an identity
-provider), burns `pollSecret` on one-time token pickup, stores only token
-hashes, tracks `lastUsedAt` and `current`, and lets users revoke lost devices
-without deleting Resources or locking out the account. See
+Principal with its account permissions, verifies `userCode` on
+`verificationUrl` served on `baseUrl`'s exact origin where the Host may
+redirect to an identity provider, burns `pollSecret` on one-time token pickup,
+stores only token hashes, tracks `lastUsedAt` and `current`, and lets users
+revoke lost devices without deleting Resources or locking out the account. See
 [Direct login](/spec/v1/http#32-direct-login).
 
 ## Resource
 
 The Host's durable record of one managed entity, addressed by a permanent `uid`,
-immutable `form`, live-unique `name` in the Principal's namespace, and optional
-immutable `clientReference`. It pairs accepted state (`generation`, normalized
-`spec`) with `confirmed` (`{ generation, spec } | null`), runtime state
-(`observed`, `observedAt`, `output`), `phase`, `lastOperation`, preserved
-`lastError`, and optional `settlement`. Deleted Resources return `404 not-found`.
-See [Resources](/spec/v1/http#5-resources).
+immutable `form`, case-sensitive live-unique `name` matching `Identifier` and
+sorted in unsigned ASCII/Unicode code-point order in the Principal's namespace,
+and optional immutable `clientReference`. It pairs accepted state `generation`
+and normalized `spec` with `confirmed` as `{ generation, spec } | null`,
+runtime state `observed`, `observedAt`, and `output`, `phase`, `lastOperation`,
+preserved `lastError`, and optional `settlement`. Deleted Resources return
+`404 not-found`. See [Resources](/spec/v1/http#5-resources).
 
 ## UID
 
@@ -156,9 +159,9 @@ traffic readiness, which Forms report in `observed`. While `phase` is `error`,
 
 The Host's durable record of one accepted `create`, `update`, or `delete`
 action, readable at `GET {root}/operations/{id}` and listed most recent first
-at `GET {root}/operations` (filterable by `resourceUid` and `status`). Accepted
-actions return `200` if terminal or `202` with `Retry-After` if still `pending`.
-See [Operations](/spec/v1/http#6-operations).
+at `GET {root}/operations` (filterable by `resourceUid`, `status`, and
+`clientReference`). Accepted actions return `200` if terminal or `202` with
+`Retry-After` if still `pending`. See [Operations](/spec/v1/http#6-operations).
 
 ## status and effect
 
@@ -200,31 +203,36 @@ confirmed secrets. See [Private inputs](/spec/v1/http#8-private-inputs).
 ## Offering
 
 A Settlement Host's published commercial terms for one Form at
-`GET {root}/offerings`, identified by immutable `(id, revision)` with `pricing`
-(`metered`, `free`, or `included`), `asset`, `taxMode` (`exclusive` or
-`inclusive`, where exclusive tax is computed per jurisdiction and reported
-separately in `taxAmount`), plain decimal `components`, `exitGraceSeconds`,
-optional `acceptedMethods`, and `termsUrl`. On `POST {root}/resources`,
-`CreateResource.settlement` is required (`allowanceId` may be omitted or `null`
-only when `pricing` is `"free"`); `delete` is never priced. See
+`GET {root}/offerings`, with individual active or retired revisions readable at
+`GET {root}/offerings/{id}/revisions/{revision}`. Each Offering is identified
+by immutable `(id, revision)` with `pricing` set to `metered`, `free`, or
+`included`, `asset`, `billingPrecision` from `0` to `8` decimal places for
+upward prorated interval rounding, `taxMode` set to `exclusive` or `inclusive`
+where exclusive tax is computed per jurisdiction and reported separately in
+`taxAmount`, plain decimal `components`, `exitGraceSeconds`, optional
+`acceptedMethods` where omission accepts all methods matching `asset` and `[]`
+is allowed only on `"free"`, and `termsUrl`. On `POST {root}/resources`,
+`CreateResource.settlement` is required, with `allowanceId` omitted or `null`
+only when `pricing` is `"free"`; `delete` is never priced. See
 [Offerings and Tariffs](/spec/v1/settlement#32-offerings-and-tariffs).
 
 ## DecimalAmount
 
 A non-negative base-10 decimal string matching
-`^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$` (such as `"0"`, `"10.00"`, or
-`"0.000007"`), paired with an `AssetCode` (ISO 4217 3-letter currency code or
-exact HTTPS URL). Hosts perform all monetary math in exact decimal or rational
-arithmetic, never binary floating-point. See
+`^(0|[1-9][0-9]{0,17})(\.[0-9]{1,8})?$` such as `"0"`, `"10.00"`, or
+`"0.000007"`, paired with an `AssetCode` defined as an ISO 4217 3-letter
+currency code or exact HTTPS URL. Hosts perform all monetary math in exact
+decimal or rational arithmetic, never binary floating-point. See
 [Settlement Profile Section 2](/spec/v1/settlement#2-money-tax-and-rounding).
 
 ## Billing Summary
 
 The Principal-level spend overview served at `GET {root}/billing/summary`,
 reporting `periodStart`, `periodEnd`, `asOf`, per-currency `estimatedSpend`,
-`billedSpend`, `availableBalance`, `activeAllowances`, and `latestReceipts`
-(`subtotal`, `taxAmount`, `total`, `url`) in one request. See
-[Billing summary](/spec/v1/settlement#33-billing-summary).
+`billedSpend`, `availableBalance` showing headroom across active Allowances on
+this Host, `activeAllowances`, and `latestReceipts` carrying `kind` set to
+`funding`, `invoice`, or `credit_note`, plus `subtotal`, `taxAmount`, `total`,
+and `url` in one request. See [Billing summary](/spec/v1/settlement#33-billing-summary).
 
 ## Allowance
 
@@ -232,48 +240,55 @@ A Principal-scoped spending cap funded or backed by one Payment Method in one
 `asset`, moving through `pending`, `active`, `exhausted`, `closing`, and
 `closed` while enforcing `chargedAmount + heldAmount <= maxAmount`,
 `availableAmount = max(0, maxAmount - chargedAmount - heldAmount)`, and
-`billedAmount <= chargedAmount` (cumulative usage billed or applied in the
-published `taxMode` basis, excluding unapplied prepaid deposits). Standing
-Allowances (`windowSeconds: null`, `windowExpiresAt: null`) top up repeatedly
-via `/fund` and support ongoing periodic billing (`billedAmount`, `receiptUrl`)
-without forced expiry or Resource moves; zero-cap Allowances (`maxAmount: "0"`)
-bind `pricing: "included"` Offerings without overage. Interactive checkout uses
-`nextAction: { kind: "redirect", url }` (safe browser URL syntax, allowing
-external HTTPS checkout origins), immediate rail declines return
-`402 payment-failed`, and closing drains holds and final metering before
-freezing `settlement` (`finalAmount`, `taxAmount`, `billedAmount`,
-`refundedAmount`, `receiptUrl`) per the disclosed `refundPolicy`. See
+`billedAmount <= chargedAmount` for cumulative usage billed or applied in the
+published `taxMode` basis excluding unapplied prepaid deposits. Standing
+Allowances with `windowSeconds: null` and `windowExpiresAt: null` top up
+repeatedly via `/fund` and support ongoing periodic billing with `billedAmount`
+and `receiptUrl` without forced expiry or Resource moves; zero-cap Allowances
+with `maxAmount: "0"` bind `pricing: "included"` Offerings without overage.
+Interactive checkout uses `nextAction: { kind: "redirect", url }` following
+safe browser URL syntax and allowing external HTTPS checkout origins, immediate
+rail declines return `402 payment-failed`, and closing drains holds and final
+metering before freezing `settlement` with `finalAmount`, `taxAmount`,
+`billedAmount`, `refundedAmount`, and `receiptUrl` per the disclosed
+`refundPolicy`. See
 [Allowance object and lifecycle](/spec/v1/settlement#41-allowance-object-and-lifecycle).
 
 ## Hold
 
 Action funds reserved in `Allowance.heldAmount` while a priced `create` or
-`update` Operation runs, exposed in `Operation.settlement` (`allowanceId`,
-`holdAmount`, `status: "held" | "captured" | "released"`). Captures on success
-within `reconcileLimitSeconds` and releases at `$0` on any failure or past
-`reconcileLimitSeconds`. See [Holds](/spec/v1/settlement#53-holds).
+`update` Operation runs, exposed in `Operation.settlement` with `allowanceId`,
+`holdAmount`, and `status: "held" | "captured" | "released"`. Captures on
+success within `reconcileLimitSeconds` and releases at `$0` on any failure or
+past `reconcileLimitSeconds`. See [Holds](/spec/v1/settlement#53-holds).
 
 ## Usage Record
 
-One immutable entry in an Allowance's append-only ledger at
-`GET {root}/allowances/{id}/usage` (chronological, filterable by `resourceUid`),
-recording `kind` (`action` or `metered`), `offering`, `componentId`, optional
-`meter`, `quantity`, `[periodStart, periodEnd]`, `asset`, and exact `amount`.
+One immutable entry in an Allowance's append-only chronological ledger at
+`GET {root}/allowances/{id}/usage`, filterable by `resourceUid`, `from`, and
+`to`. Each record carries `kind` set to `action` or `metered`, `offering`,
+`componentId`, nullable `operationId`, nullable `meter`, `quantity`, and
+half-open interval `[periodStart, periodEnd)` populated for `metered` records
+and `null` for `action` records, `asset`, exact `amount`, and `recordedAt`.
 Ledger amounts sum to `Allowance.chargedAmount`. See
 [Usage ledger](/spec/v1/settlement#6-usage-ledger).
 
 ## Exit
 
 The Settlement rules protecting live Resources bound to an `exhausted`,
-`closing`, or `closed` Allowance. Confirmed Resources (and pending `create`s
-accepted before `stoppedAt` that later confirm) expose their effective deadline
+`closing`, or `closed` Allowance. Confirmed Resources and pending `create`s
+accepted before `stoppedAt` that later confirm expose their effective deadline
 directly in `Resource.settlement.exitDeadline`: at least
 `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
 `exhausted`, `closing`, and `closed` whenever an in-flight non-delete Operation
-blocks `/billing` or `?refresh=true`. `GET` (including `?refresh=true` once
-idle), Form data export, `POST {root}/resources/{uid}/billing` (including
-switching to an unbound `"free"` Offering), and free `DELETE` stay open until
-`exitDeadline`. Active compute may pause after `stoppedAt` (`paused: true`)
-where the Form permits and resumes (`paused: false`) when the Allowance tops up
-or the Resource switches to an active Allowance or unbound `"free"` Offering.
-See [Exit protection](/spec/v1/settlement#7-exit-protection).
+blocks `/billing` or `?refresh=true` or when Host unavailability or throughput
+limits delay a timely authorized export. `GET` including `?refresh=true` once
+idle, Form data export, `POST {root}/resources/{uid}/billing` including
+switching to an unbound `"free"` Offering, and free `DELETE` stay open until
+`exitDeadline`. Active compute may pause after `stoppedAt` with `paused: true`
+where the Form permits and resumes a billing-imposed pause with `paused: false`
+when the Allowance tops up or the Resource switches to an active Allowance or
+unbound `"free"` Offering; narrow legal or ongoing-abuse restrictions still
+preserve lawful export and unaffected Resources without allowing early
+destruction on a payment dispute alone. See
+[Exit protection](/spec/v1/settlement#7-exit-protection).

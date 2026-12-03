@@ -31,12 +31,14 @@ bun conformance/v1/coverage.mjs
 
 ### Core Protocol
 
-Discovery and identity tests verify `GET /.well-known/takoform` flat fields
-(`login`, `privateInputs`, optional `settlement`, `extensions` map, and
-`limits`), `GET {root}/me` (`principal`, `label`, `actor`, `sessionId`),
-`GET {root}/forms`, and multi-tenant Principal isolation. Transport checks
-cover opt-in loopback HTTP `Host` validation plus `Origin` and `Sec-Fetch-Site`
-rejection. Direct-login checks cover all four OAuth-free routes under
+Discovery and identity tests verify flat `GET /.well-known/takoform` fields,
+including `api: "takoform.com/v1"`, `login`, `privateInputs`, optional
+`settlement`, the `extensions` map with `{root}/ext/...` scoping, and `limits`.
+They also cover `GET {root}/me` returning `principal`, `label`, `actor`, and
+`sessionId`, `GET {root}/forms` including Form delisting preservation, and
+multi-tenant Principal isolation. Transport checks cover opt-in loopback HTTP
+`Host` validation, `Origin` and `Sec-Fetch-Site` rejection, and optional CORS
+preflight `OPTIONS`. Direct-login checks cover all four OAuth-free routes under
 `{root}/login`: `POST /login` ignoring `Authorization`, `userCode` verification
 on `verificationUrl`, one-time `pollSecret` burn with uniform `404 not-found`,
 hash-only token storage, `GET /login/sessions` with `lastUsedAt` and `current`,
@@ -44,17 +46,21 @@ per-session revocation via `DELETE /login/sessions/{id}`, and anti-lockout
 binding to durable, recoverable Principals.
 
 Request and lifecycle tests verify plain `Idempotency-Key` and
-`Expected-Generation` headers, `URLSearchParams` query parsing, single-parse
-UTF-8 JSON handling, the four security and idempotency evaluation-order
-invariants, and the 13 Core RFC 9457 problem types. Resource checks exercise
-immutable `Resource.form`, `clientReference` lookup, `phase` and `references`
-filters on `GET {root}/resources`, `GET {root}/resources/{uid}?refresh=true`
-(returning `409 resource-busy` while active and `503` when unreachable without
-creating an Operation), safe no-op `204` `PUT` alongside `force: true`, staged
-`privateInputs`, `Resource.lastError` persistence, 3-state Operations
-(`pending`, `succeeded`, `failed` with `reconciling: boolean`),
-`GET {root}/operations` reverse-chronological listing, and serialized acyclic
-cross-Resource reference checks.
+`Expected-Generation` headers, `URLSearchParams` query parsing, case-sensitive
+`Identifier` matching with ASCII/Unicode code-point ordering, invalid query
+filter `400` responses, single-parse UTF-8 JSON handling, the four security and
+idempotency evaluation-order invariants, and the 13 Core RFC 9457 problem
+types. Resource checks exercise immutable `Resource.form`, `clientReference`
+lookup, `phase` and `references` filters on `GET {root}/resources`, and
+`GET {root}/resources/{uid}?refresh=true`, which returns `409 resource-busy`
+while active and `503` when unreachable without creating an Operation. They
+also verify safe no-op `204` `PUT` including `extensions` checks alongside
+`force: true`, absent target `DELETE` convergence, staged `privateInputs`,
+`Resource.lastError` persistence, and 3-state Operations with `pending`,
+`succeeded`, `failed`, and `reconciling: boolean`. Operation listing checks
+exercise reverse-chronological `GET {root}/operations` with `resourceUid`,
+`status`, and `clientReference` filters, deterministic `effect: "none"`
+reference release, and serialized acyclic cross-Resource reference checks.
 
 ### Crashes and concurrency
 
@@ -69,27 +75,35 @@ request and confirm that the Host accepts at most one.
 
 ### Settlement Profile
 
-Settlement tests verify `Discovery.settlement` (`publicOfferings`, `taxMode`,
-`termsUrl`, `reconcileLimitSeconds`, `usageDelayLimitSeconds`, and
-`paymentMethods` with `billingModel`, `supportsStanding`, `supportsTopUp`,
-`refundPolicy`, and `autonomous`), decimal-string `GET {root}/offerings`
-(`metered`, `free`, and `included`), and `GET {root}/billing/summary`
-(`estimatedSpend`, `billedSpend`, `availableBalance`, `activeAllowances`, and
-`latestReceipts`).
+Settlement tests verify `Discovery.settlement` fields including
+`publicOfferings`, `taxMode`, `termsUrl`, `reconcileLimitSeconds`,
+`usageDelayLimitSeconds`, and `paymentMethods` with `billingModel`,
+`supportsStanding`, `supportsTopUp`, `refundPolicy`, and `autonomous`. Catalog
+and summary checks cover decimal-string `GET {root}/offerings` with
+`billingPrecision`, `acceptedMethods`, and `metered`, `free`, or `included`
+pricing, immutable revision lookup at
+`GET {root}/offerings/{id}/revisions/{revision}`, and
+`GET {root}/billing/summary` returning `estimatedSpend`, `billedSpend`,
+`availableBalance`, `activeAllowances`, and `latestReceipts` with
+`ReceiptSummary.kind`.
 
-Allowance and resource tests cover standing (`windowSeconds: null`), timed, and
-zero-cap (`maxAmount: "0"`) Principal-scoped Allowances, synchronous `200`,
-interactive `202` `nextAction: { kind: "redirect", url }`, and immediate
-`402 payment-failed` decline handling, ongoing periodic billing (`billedAmount`,
-`receiptUrl`), `POST {root}/allowances/{id}/fund` top-ups and reactivation, and
+Allowance and resource tests cover standing Allowances with
+`windowSeconds: null`, timed Allowances, and zero-cap Allowances with
+`maxAmount: "0"` scoped to the Principal. Funding tests exercise synchronous
+`200`, async `202` with `nextAction: null` or `{ kind: "redirect", url }`,
+immediate `402 payment-failed` declines plus `402` replay on failed async
+`/fund`, ongoing periodic billing with `billedAmount` and `receiptUrl`,
+`POST {root}/allowances/{id}/fund` top-ups and reactivation, and
 `POST {root}/allowances/{id}/close`. Further checks cover `pricing: "free"`
 Offerings without an Allowance, `UpdateResource.settlement.expectedOffering`
-compare-and-swap (`409 offering-changed`), atomic
-`POST {root}/resources/{uid}/billing` switching on all Forms, `heldAmount`
-reservations releasing at `$0` on failed Operations or past
-`reconcileLimitSeconds`, append-only `GET {root}/allowances/{id}/usage`
-filtering by `resourceUid`, visible `Resource.settlement.exitDeadline`,
-`paused` compute resume, and always-free `DELETE`.
+compare-and-swap returning `409 offering-changed`, atomic
+`POST {root}/resources/{uid}/billing` switching on all Forms including
+retaining retired Offerings when rotating Allowances, `heldAmount` reservations
+releasing at `$0` on failed Operations or past `reconcileLimitSeconds`,
+append-only `GET {root}/allowances/{id}/usage` filtering by `resourceUid`,
+`from`, and `to`, visible `Resource.settlement.exitDeadline` including
+Host-throttled export extensions, `paused` compute resume, and always-free
+`DELETE`.
 
 ## Probe your own Host
 
@@ -98,13 +112,13 @@ Import `runCoreConformance` and `runSettlementConformance` from
 its public HTTP API. The probe initializes requirement reporting from the full
 applicable catalog, reporting `executed`, `failed`, `partial`, `untested`, and
 `complete` separately from `ok`. Before issuing any non-`GET` request, the
-probe requires boolean `disposable: true` (`--disposable` on the CLI); with
+probe requires boolean `disposable: true` or `--disposable` on the CLI; with
 `disposable` set to `false` by default, it sends only safe read-only `GET`
-requests covering discovery, catalogs, billing summaries, and request framing,
-marking mutating requirements and disabled optional features as `untested`.
-Pass `--disposable` or `disposable: true` only against a sandbox or disposable
-Host to run mutating checks, including direct login alongside Resource CRUD and
-Settlement funding.
+requests covering discovery, public catalogs, billing summaries, and request
+framing, marking mutating requirements and disabled optional features as
+`untested`. Pass `--disposable` or `disposable: true` only against a sandbox or
+disposable Host to run mutating checks, including direct login alongside
+Resource CRUD and Settlement funding.
 
 ```js
 import {

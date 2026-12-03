@@ -24,7 +24,7 @@ Core separates resource management from commercial billing so local and
 self-hosted Hosts implement only ten mandatory routes plus four optional direct
 login routes. Commercial Hosts enable the optional
 [Settlement Profile](/spec/v1/settlement) by adding `Discovery.settlement` and
-nine billing routes. Both Core and Settlement are Editor's Drafts being
+ten billing routes. Both Core and Settlement are Editor's Drafts being
 validated against real Host and live payment-rail implementations before v1
 freeze.
 
@@ -32,15 +32,20 @@ Core uses flat discovery fields (`login`, `privateInputs`, optional
 `settlement`, and one `extensions` map from extension URL to discovery object)
 and a profile-agnostic `<profile>` hook: an enabled profile owns one top-level
 `<profile>` object on `CreateResource`, `UpdateResource`, `Resource`, and
-`Operation`, plus profile routes and list filters. Core Hosts can enable
-Settlement later without breaking existing live Resources.
+`Operation`, plus profile routes and list filters. Extensions that add HTTP
+routes place them under `{root}/ext/...` and advertise them in
+`Discovery.extensions`; Clients verify the `{root}/ext/` prefix with no dot
+segments before sending credentials. Core Hosts can enable Settlement later
+without breaking existing live Resources.
 
 Everything in Core works with standard-library tooling: plain `Idempotency-Key`
 and `Expected-Generation` headers with no RFC 9651 quoting, `URLSearchParams`
-query parsing, and standard UTF-8 `JSON.parse` shared from request validation
-through authorization and execution into idempotency checks. Thirteen Core
-problem types cover protocol errors, while standard HTTP errors like `405`,
-`413`, `415`, or `500` use RFC 9457 with `type: "about:blank"`.
+query parsing, case-sensitive `Identifier` matching with unsigned ASCII and
+Unicode code-point sort ordering, optional CORS preflight `OPTIONS` for browser
+Clients, and standard UTF-8 `JSON.parse` shared from request validation through
+authorization and execution into idempotency checks. Thirteen Core problem
+types cover protocol errors, while standard HTTP errors like `405`, `413`,
+`415`, or `500` use RFC 9457 with `type: "about:blank"`.
 
 The Principal is the single boundary for tenant isolation, Resource naming,
 references, and Settlement billing, covering Operations as well. Multi-tenant
@@ -111,8 +116,9 @@ is uncertain, including after a Host crash and restart, the Operation reports
 end an Operation as `status: "failed"` with `effect: "unknown"` only after
 permanently ceasing and fencing all execution attempts (including when
 `limits.operationTimeoutSeconds` expires). `GET {root}/operations` lists
-readable Operations most recent first (`resourceUid` and `status` filters),
-giving every Client visibility into recent and failed work.
+readable Operations most recent first (`resourceUid`, `status`, and
+`clientReference` filters), giving every Client visibility into recent and
+failed work.
 
 On `PUT`, an unchanged normalized `spec` on an `idle` Resource with absent
 `privateInputs` and no `force: true` returns `204 No Content` with zero new
@@ -134,7 +140,7 @@ dependents safely. See [Operational model](/spec/v1/#4-operational-model),
 
 ## Commercial Settlement Profile
 
-Commercial Hosts advertise `Discovery.settlement` and serve nine Settlement
+Commercial Hosts advertise `Discovery.settlement` and serve ten Settlement
 routes designed around real-world cloud billing while keeping Core simple. Base
 v1 Settlement charges only for succeeded `create` or `update` actions and
 measured `metered` use against exact Meter URLs. Failed Operations charge `$0`,
@@ -142,11 +148,11 @@ and `DELETE` is always free.
 
 | Mechanism | Role |
 | --- | --- |
-| Offerings and decimal Tariffs | `GET {root}/offerings` publishes immutable `(id, revision)` entries with plain decimal prices (`"0.01"`), `pricing` (`metered`, `free`, or `included`), `taxMode` (`exclusive` or `inclusive`), and `exitGraceSeconds` (recommended 24 hours for data-bearing Forms). `pricing: "free"` Offerings need no Allowance; `pricing: "included"` Offerings bind to a zero-cap or active Allowance. |
-| Billing summary | `GET {root}/billing/summary` returns current period `estimatedSpend`, `billedSpend`, `availableBalance`, `activeAllowances`, and `latestReceipts` (with `subtotal`, `taxAmount`, `total`, and `url`) across all currencies in one call. |
-| Standing and timed Allowances | Principal-scoped spending caps (`pending`, `active`, `exhausted`, `closing`, `closed`) enforcing `chargedAmount + heldAmount <= maxAmount` and `billedAmount <= chargedAmount` (usage billed or applied in the published `taxMode` basis, excluding unapplied prepaid deposits). Standing Allowances (`windowSeconds: null`) top up repeatedly via `/fund` and support ongoing periodic billing (`billedAmount`, `receiptUrl`) without closing or moving Resources. Interactive checkout uses standard `nextAction: { kind: "redirect", url }` (which may point to external HTTPS checkout origins); immediate decline returns `402 payment-failed`; `refundPolicy` discloses `full`, `minus_rail_fee`, `credit_only`, or `none` upfront. |
-| Holds, switching, and ledger | Action costs reserve in `Allowance.heldAmount` (`Operation.settlement`), capturing on success and releasing at `$0` on failure or past `reconcileLimitSeconds`. `POST {root}/resources/{uid}/billing` switches Allowance, Offering revision, or an unbound `"free"` Offering (`allowanceId: null`) atomically while incrementing `generation`, and `UpdateResource.settlement.expectedOffering` prevents silent tariff changes on concurrent `PUT`. `GET {root}/allowances/{id}/usage?resourceUid=...` exposes an append-only deduplicated ledger summing to `chargedAmount`. |
-| Exit protection | Bound Resources on `exhausted`, `closing`, or `closed` Allowances expose `Resource.settlement.exitDeadline` and `paused`. Reads (`?refresh=true` once idle), Form data export, `/billing` switches, and free `DELETE` stay open through `exitDeadline`; topping up or switching to an active Allowance or unbound `"free"` Offering resumes any Host-paused compute (`paused: false`). |
+| Offerings and decimal Tariffs | `GET {root}/offerings` publishes immutable `(id, revision)` entries with plain decimal prices (`"0.01"`), `billingPrecision` (`0..8`) for upward prorated interval rounding, `pricing` (`metered`, `free`, or `included`), `taxMode` (`exclusive` or `inclusive`), optional `acceptedMethods`, and `exitGraceSeconds` (recommended 24 hours for data-bearing Forms). Retired bound revisions remain readable at `GET {root}/offerings/{id}/revisions/{revision}`. `pricing: "free"` Offerings need no Allowance; `pricing: "included"` Offerings bind to a zero-cap or active Allowance. |
+| Billing summary | `GET {root}/billing/summary` returns current period `estimatedSpend`, `billedSpend`, `availableBalance`, `activeAllowances`, and `latestReceipts` (`kind`: `funding`, `invoice`, or `credit_note`, plus `subtotal`, `taxAmount`, `total`, and `url`) across all currencies in one call. |
+| Standing and timed Allowances | Principal-scoped spending caps (`pending`, `active`, `exhausted`, `closing`, `closed`) enforcing `chargedAmount + heldAmount <= maxAmount` and `billedAmount <= chargedAmount` (usage billed or applied in the published `taxMode` basis, excluding unapplied prepaid deposits). Standing Allowances (`windowSeconds: null`) top up repeatedly via `/fund` and support ongoing periodic billing (`billedAmount`, `receiptUrl`) without closing or moving Resources. Interactive checkout uses standard `nextAction: { kind: "redirect", url }` (which may point to external HTTPS checkout origins); immediate decline and failed async `/fund` replay return `402 payment-failed`; `refundPolicy` discloses `full`, `minus_rail_fee`, `credit_only`, or `none` upfront. |
+| Holds, switching, and ledger | Action costs reserve in `Allowance.heldAmount` (`Operation.settlement`), capturing on success and releasing at `$0` on failure or past `reconcileLimitSeconds`. `POST {root}/resources/{uid}/billing` switches Allowance, Offering revision, or an unbound `"free"` Offering (`allowanceId: null`) atomically while incrementing `generation` (reusing an already-bound retired Offering when rotating Allowances), and `UpdateResource.settlement.expectedOffering` prevents silent tariff changes on concurrent `PUT`. `GET {root}/allowances/{id}/usage` (filterable by `resourceUid`, `from`, and `to`) exposes an append-only deduplicated ledger summing to `chargedAmount`. |
+| Exit protection | Bound Resources on `exhausted`, `closing`, or `closed` Allowances expose `Resource.settlement.exitDeadline` and `paused`. Reads (`?refresh=true` once idle), Form data export, `/billing` switches, and free `DELETE` stay open through `exitDeadline` (extended when Host throttling blocks timely export); topping up or switching to an active Allowance or unbound `"free"` Offering resumes any billing-imposed compute pause (`paused: false`). |
 
 Payment Methods that require client-signed cryptographic proofs or push
 transfers set `challengeRequired: true` and define their `402 payment-required`

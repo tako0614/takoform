@@ -6,8 +6,8 @@ Black-box conformance probe, fault-injection test suite, and requirement coverag
 
 | File | Purpose |
 | --- | --- |
-| [`requirements.json`](requirements.json) | Machine-readable list of 47 testable requirements (31 Core + 16 Settlement) mapped to sections of `spec/v1/`. |
-| [`probe.mjs`](probe.mjs) | Portable black-box HTTP conformance probe (`runCoreConformance`, `runSettlementConformance`, and CLI). Runs against any conforming Takoform v1 Host, supports custom `fixtures` / `confirmCheckout` / `solveChallenge` callbacks, and reports `ok`, `complete`, `requirements.{executed,failed,partial,untested}`, and `cleanupFailures`. |
+| [`requirements.json`](requirements.json) | Machine-readable list of 47 testable requirements (31 Core + 16 Settlement) mapped to sections of `spec/v1/` across all 24 routes (10 Core + 4 Login + 10 Settlement). |
+| [`probe.mjs`](probe.mjs) | Portable black-box HTTP conformance probe (`runCoreConformance`, `runSettlementConformance`, and CLI). Runs against any conforming Takoform v1 Host (10 Core + 4 Login + 10 Settlement routes, including safe read-only `GET /offerings/{id}/revisions/{revision}`), supports custom `fixtures` / `confirmCheckout` / `solveChallenge` callbacks, and reports `ok`, `complete`, `requirements.{executed,failed,partial,untested}`, and `cleanupFailures`. |
 | [`harness.mjs`](harness.mjs) | Process manager and admin-route wrapper for `reference-host.mjs` ([HARNESS.md Section 5](HARNESS.md#5-admin-interface)). |
 | [`v1-conformance.test.mjs`](v1-conformance.test.mjs) | Full Bun test suite: probe self-verification (including strict GET-only read-only guarantee), black-box probe runs, Core & Settlement white-box fault-injection tests, and transparent proxy mutation self-tests. |
 | [`coverage.mjs`](coverage.mjs) | Reports requirement coverage across `requirements.json`, `probe.mjs`, and `v1-conformance.test.mjs`. |

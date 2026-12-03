@@ -32,6 +32,17 @@ Query parameters follow standard URL query parsing compatible with
 `application/x-www-form-urlencoded` and `URLSearchParams` (invalid UTF-8
 produces `invalid-request`).
 
+A Host supporting browser Clients MAY handle CORS preflight `OPTIONS` requests
+(carrying `Origin` and `Access-Control-Request-Method`) without authentication
+and without target lookup (never disclosing whether a Resource, Operation,
+Allowance, or session exists), responding `204` for permitted origins (never
+reflecting arbitrary origins with `Access-Control-Allow-Credentials: true`),
+allowing `Authorization`, `Content-Type`, `Idempotency-Key`,
+`Expected-Generation` (and `Payment-Credential` when used), emitting
+`Vary: Origin` on cacheable public responses whenever CORS is enabled, and
+sending `Access-Control-Expose-Headers: Retry-After` along with CORS headers on
+responses (including discovery, public catalogs, `202`, and error responses).
+
 ### 1.2 Routes
 
 | Route | Purpose | Availability |
@@ -57,9 +68,13 @@ routes with `not-found` (`404`).
 
 ### 1.3 JSON and framing
 
-Request and response bodies are UTF-8 JSON [RFC8259]. A request body is present
-if decoded content has at least one octet; empty content (`Content-Length: 0`)
-is treated as no body.
+Core route request and response bodies are UTF-8 JSON [RFC8259] (profile routes
+and `{root}/ext/...` extension routes follow these rules unless the profile or
+extension explicitly defines binary or streaming media types and separate size
+limits; transport/origin checks, [Section 1.4](#14-header-fields) caching rules,
+`{root}` credential scoping, and Principal isolation apply to every route under
+`{root}`). A request body is present if decoded content has at least one octet;
+empty content (`Content-Length: 0`) is treated as no body.
 
 - A request carrying a body MUST use `Content-Type: application/json` (optional
   `charset=utf-8` parameter allowed, matched case-insensitively). Other media
@@ -132,7 +147,7 @@ type Discovery = {
 
 | Member | Meaning |
 | --- | --- |
-| `api` | MUST be `"takoform.com/v1"`. |
+| `api` | MUST be `"takoform.com/v1"`. Clients MUST reject a `Discovery` document whose `api` is not `"takoform.com/v1"`. |
 | `baseUrl` | Absolute URI on the discovery origin with no userinfo, no trailing `/`, no `.`/`..` segments (including `%2e`/`%2E`), and no query or fragment. On non-loopback deployments, scheme MUST be `https` with no explicit `:443`. On loopback-only Hosts, scheme MAY be `http` with host `127.0.0.1`, `[::1]`, or `localhost` (no explicit `:80`). Clients MUST validate these rules and reject loopback `http` unless explicitly opted in. |
 | `name` | Optional human-readable Host name (at most 128 Unicode scalar values). |
 | `documentation`, `authentication.documentation` | Optional URLs (RECOMMENDED on public Hosts; MAY be omitted on local Hosts). When present, each MUST use `https` (or loopback `http` when `baseUrl` uses loopback `http`), with no userinfo, no control characters, and no `.`/`..` segments. |
@@ -153,11 +168,12 @@ while open obligations or mandatory retention records remain. Reducing
 
 ### 3.1 Authorization and visibility
 
-Except for discovery, public catalog routes, and unauthenticated direct-login
-initiation and polling ([Section 3.2](#32-direct-login)), a Host MUST
-authenticate and authorize every request before revealing whether a target
-exists or causing any effect. Missing or invalid credentials MUST produce
-`unauthenticated` (`401`) with `WWW-Authenticate`.
+Except for discovery, public catalog routes, optional CORS preflight `OPTIONS`
+requests ([Section 1.1](#11-http)), and unauthenticated direct-login initiation
+and polling ([Section 3.2](#32-direct-login)), a Host MUST authenticate and
+authorize every request before revealing whether a target exists or causing any
+effect. Missing or invalid credentials MUST produce `unauthenticated` (`401`)
+with `WWW-Authenticate`.
 
 A multi-tenant Host MUST isolate mutually untrusted Principals so one Principal
 cannot read, reference, collide with, or modify another Principal's Resources,
@@ -275,7 +291,8 @@ Routes when `Discovery.login` is `true` (every response MUST include
 1. `POST {root}/login` starts a login attempt. It takes an optional
    `StartLogin` JSON body (or `{}` / no body), requires no HTTP authentication,
    and MUST ignore any `Authorization` header (so expired or revoked tokens
-   never block re-login), while enforcing `Host`/`Origin` checks,
+   never block re-login), while enforcing loopback `Host`/`Origin` checks
+   ([Section 1.1](#11-http)) or the Host's HTTPS CORS policy,
    `maxRequestBytes`, JSON framing, and rate limiting (`429 rate-limited`).
    - Interactive flow: responds `202` with `Retry-After` and `LoginPending`.
      `id` MUST have at least 128 bits of cryptographic entropy, `pollSecret`
@@ -365,7 +382,10 @@ A Host MUST list a Form only if it implements every requirement of that Form
 (apart from optional `privateInputs` or `update` where the Form allows). Every
 listed Form supports `create`, `delete`, reading, and `?refresh=true`.
 `privateInputs` MUST be `true` iff `Discovery.privateInputs` is `true` and the
-Host implements the Form's private inputs. `interfaces` is duplicate-free.
+Host implements the Form's private inputs. `interfaces` is duplicate-free and
+sorted ascending. Delisting a Form from `GET {root}/forms` ends new creation
+while preserving supported lifecycle operations and any applicable exit
+obligations for existing live Resources.
 
 Optional query parameters (combined with AND): `form` (`ExactUrl`) and
 `interface` (`ExactUrl`). Invalid exact URL syntax MUST produce
@@ -410,9 +430,9 @@ type Resource = {
 | --- | --- |
 | `uid` | Host-assigned unique ID, never reused after deletion. |
 | `form` | Exact Form URL, immutable after creation. |
-| `name` | Immutable at creation; unique among live Resources in the Principal's namespace. |
-| `clientReference` | Optional opaque string of at most 128 Unicode scalar values (`null` if omitted); immutable. |
-| `generation` | Starts at `1`, increases by `1` on each accepted update or delete (max `999999999999999`), never decreases. |
+| `name` | Immutable at creation; unique among live Resources in the Principal's namespace. Hosts MUST accept any valid `Identifier` and MUST NOT reject valid names due to execution-target naming limits. |
+| `clientReference` | Optional opaque string of 0 to 128 Unicode scalar values (`null` if omitted); immutable. |
+| `generation` | Starts at `1`, increases by `1` on each accepted update, delete, or profile mutation such as `/billing` (max `999999999999999`), never decreases. |
 | `confirmed` | Most recently confirmed `{ generation, spec }` in the execution target, or `null` before first success. |
 | `observedAt` | Time of most recent confirmed observation, or `null`. |
 | `phase` | `"pending"` (create/update in progress), `"idle"` (last Operation succeeded), `"deleting"` (delete in progress), or `"error"` (last Operation failed). `idle` does not guarantee runtime readiness; Forms report readiness in `observed`. |
@@ -468,8 +488,8 @@ with AND):
 | `phase` | Resources whose `phase` equals `"pending"`, `"idle"`, `"deleting"`, or `"error"` |
 | `references` | Resources holding a live reference to the target `uid` (`Identifier`) |
 
-Invalid `form`/`interface` URL, invalid `phase`, invalid `references` syntax,
-or oversized `clientReference` MUST produce `invalid-request`. Filtering by a
+Invalid `name`, `form`/`interface` URL, `phase`, or `references` syntax, or
+oversized `clientReference` MUST produce `invalid-request`. Filtering by a
 `references` UID or profile object the Principal cannot read returns an empty
 page.
 
@@ -518,11 +538,12 @@ produces `generation-mismatch` `412`). Routes that do not require
   respond with `invalid-spec` (`422`).
 - Safe no-op: when `phase` is `"idle"`, `confirmed` is non-null, normalized
   `request.spec` equals `confirmed.spec`, `privateInputs` is absent, `force` is
-  not `true`, and all profile preconditions (such as Settlement
-  `expectedOffering`) succeed with no profile change requested, the Host MUST
-  respond `204 No Content` with no new generation, no Operation, and no charge
-  (registering `Idempotency-Key` to replay `204`). Clients wanting explicit
-  re-execution or drift repair send `force: true`.
+  not `true`, `extensions` is absent or requests no extension change, and all
+  profile preconditions (such as Settlement `expectedOffering`) succeed with no
+  profile change requested, the Host MUST respond `204 No Content` with no new
+  generation, no Operation, and no charge (registering `Idempotency-Key` to
+  replay `204`). Clients wanting explicit re-execution or drift repair send
+  `force: true`.
 - When `privateInputs` is absent, the update uses existing confirmed private
   inputs (or the most recent accepted unconfirmed inputs while `confirmed` is
   `null`). When present, `privateInputs` stages a full replacement (`{}` clears
@@ -538,11 +559,14 @@ produces `generation-mismatch` `412`). Routes that do not require
 `DELETE {root}/resources/{uid}` requires `Idempotency-Key`,
 `Expected-Generation`, and no body.
 
-- If any live Resource holds a live reference to `uid`, respond
-  `dependency-conflict` (`409`).
+- If any live Resource holds a live reference to `uid`, or if a Form-declared
+  indirect delete precondition prevents deletion, respond `dependency-conflict`
+  (`409`).
 - On acceptance, in one durable transaction, increment `generation`, set
   `phase` to `"deleting"`, record the delete Operation, update `lastOperation`,
   and register `Idempotency-Key`. Keep `name` reserved until deletion succeeds.
+- If the managed entity is already absent in the execution target, `delete`
+  MUST treat target cleanup as satisfied and succeed.
 - On success, in one durable transaction, mark the Operation `"succeeded"`,
   mark the Resource non-live (clearing outgoing references), and release
   `name`. On failure, set `phase` to `"error"`, record `lastError`, and keep
@@ -553,8 +577,10 @@ produces `generation-mismatch` `412`). Routes that do not require
 ### 5.6 References
 
 A Form `spec` references another Resource using `{ "resourceUid": Identifier }`
-(extra members produce `invalid-spec`). Before accepting a `create` or `update`,
-after normalizing `spec`, the Host MUST verify for every reference:
+at schema paths declared as references by the Form (top-level, optional,
+nested, or array-item paths; extra members inside a reference object produce
+`invalid-spec`). Before accepting a `create` or `update`, after normalizing
+`spec`, the Host MUST verify for every declared reference:
 
 1. existence and authorization: target is live and the Principal can read and
    reference it (`reference-not-found` `422` if not), and can authorize any
@@ -568,15 +594,17 @@ after normalizing `spec`, the Host MUST verify for every reference:
    `resource-busy` `409` if Form-locked).
 
 A live Resource's live references include all references in `confirmed.spec`
-(when non-null), `Resource.spec`, and any unresolved references from a prior
-failed action (`effect: "partial"` or `"unknown"`) until target reconciliation
-or a subsequent succeeded action establishes that the execution target no
-longer uses them (when a failed action ended with `effect: "none"` and all
-execution is fenced, its unconfirmed references do not need to remain locked).
-Live references prevent deleting the target (`dependency-conflict`) and bind to
-`uid`, never redirecting if a released `name` is reused. Hosts MUST serialize
-reference acceptance against concurrent deletion and reference updates within
-the Principal's namespace so the committed reference graph stays acyclic.
+(when non-null), all references in `Resource.spec` while `phase` is `"pending"`
+or `"deleting"`, and any unresolved references from a prior failed action
+(`phase: "error"` with `effect: "partial"` or `"unknown"`) until target
+reconciliation or a subsequent succeeded action establishes that the execution
+target no longer uses them. When `phase` is `"error"` with `effect: "none"`
+and all execution is fenced, unconfirmed references in `Resource.spec` MUST NOT
+remain locked as live references. Live references prevent deleting the target
+(`dependency-conflict`) and bind to `uid`, never redirecting if a released
+`name` is reused. Hosts MUST serialize reference acceptance against concurrent
+deletion and reference updates within the Principal's namespace so the
+committed reference graph stays acyclic.
 
 ## 6. Operations
 
@@ -644,7 +672,9 @@ respect `Retry-After`.
   Operations (including delete Operations for deleted Resources within
   retention), ordered most recent first (`createdAt` descending, ties broken by
   `id` descending). Optional query filters (combined with AND): `resourceUid`
-  (`Identifier`) and `status` (`"pending" | "succeeded" | "failed"`).
+  (`Identifier`), `status` (`"pending" | "succeeded" | "failed"`), and
+  `clientReference` (0 to 128 Unicode scalar values, matching the target
+  Resource's immutable `clientReference` retained for `replayWindowSeconds`).
 - `GET {root}/operations/{id}` returns `200` with the Operation (`not-found` if
   unknown, expired, or unreadable, preserving read authorization after Resource
   deletion). Reading MUST NOT trigger execution.
@@ -702,9 +732,13 @@ Every list route returns `200` with `{ "items": T[], "nextCursor": string | null
   (defaults to `maxPageSize`; invalid produces `invalid-request`).
 - Optional `cursor` is opaque to Clients. Malformed, mismatched, or expired
   cursors MUST produce `invalid-request`.
-- Queries MUST filter out unreadable items before paginating, never repeat an
-  item within a traversal, and return `nextCursor: null` when no further
-  readable items remain.
+- Filter query values that violate their declared type or enumeration MUST
+  produce `invalid-request` (`400`).
+- Queries are live keyset traversals (not point-in-time snapshots), MUST filter
+  out unreadable items before paginating, never repeat an item within a
+  traversal, and return `nextCursor: null` when no further readable items
+  remain. Clients MUST paginate until `nextCursor` is `null` rather than
+  stopping early when `items.length < limit`.
 
 ## 10. Errors
 
@@ -741,8 +775,9 @@ A Host MUST preserve these four ordering invariants:
 
 1. Transport protection (`Host`/`Origin`) and `maxRequestBytes` (`413`) run
    before reading or parsing request bodies.
-2. Authentication (`401 unauthenticated`) on protected routes runs before JSON
-   parsing, idempotency lookup, or target lookup.
+2. Authentication (`401 unauthenticated`) on protected routes (excluding
+   optional CORS preflight `OPTIONS` per [Section 1.1](#11-http)) runs before
+   JSON parsing, idempotency lookup, or target lookup.
 3. Syntactic framing checks (such as malformed `Idempotency-Key` or malformed
    `Expected-Generation` where required) run before idempotency lookup, and
    registered `Idempotency-Key` handling (`404` if unreadable, `409

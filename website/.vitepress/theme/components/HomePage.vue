@@ -3,7 +3,7 @@ import { codeLineSegments } from "../../code-wrap.mjs";
 
 const copy = {
   introduction:
-    "Takoform (takoform.com/v1) is a minimal HTTP protocol for managing infrastructure resources across independent servers, with an optional profile for transparent pricing and commercial settlement. Core runs on standard-library HTTP and JSON with plain headers and ten mandatory routes, while commercial Hosts add nine Settlement routes for decimal Tariffs, billing summaries, standing Allowances, and exit protection.",
+    "Takoform (takoform.com/v1) is a minimal HTTP protocol for managing infrastructure resources across independent servers, with an optional profile for transparent pricing and commercial settlement. Core runs on standard-library HTTP and JSON with plain headers and ten mandatory routes, while commercial Hosts add ten Settlement routes for decimal Tariffs, billing summaries, standing Allowances, and exit protection.",
   actions: [
     { path: "/spec/v1/", label: "Read the v1 specification", primary: true },
     { path: "/start/", label: "Walk through an example", primary: false },
@@ -49,7 +49,7 @@ const copy = {
   readings: [
     { path: "/spec/v1/", label: "Specification (takoform.com/v1)", text: "Overview, Core Protocol, Settlement Profile, Authoring Contracts, Considerations, and Examples." },
     { path: "/client/", label: "Implement a Client", text: "Validate discovery, log in without console keys, send plain headers, track billing summaries, and export safely." },
-    { path: "/host/", label: "Implement a Host", text: "Build a 10-route Core Host or add 9-route Settlement using standard-library HTTP and JSON." },
+    { path: "/host/", label: "Implement a Host", text: "Build a 10-route Core Host or add 10-route Settlement using standard-library HTTP and JSON." },
     { path: "/authoring/", label: "Author contracts", text: "Write exact-URL specifications for Forms, Interfaces, Meters, and Payment Methods." },
     { path: "/conformance/", label: "Run conformance tests", text: "Run the black-box HTTP probe, crash suite, and requirement coverage report locally." },
   ],

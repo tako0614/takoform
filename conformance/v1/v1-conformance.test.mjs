@@ -24,11 +24,16 @@ import {
   SETTLEMENT_REQUIREMENT_IDS,
   assertAllowanceInvariants,
   assertBillingSummaryInvariants,
+  assertFormSupportInvariants,
+  assertOfferingInvariants,
+  assertOfferingsSemanticallyEqual,
   assertOperationInvariants,
   assertPrincipalInfoInvariants,
   assertResourceInvariants,
   assertSessionInvariants,
+  assertSettlementDiscoveryInvariants,
   assertUsageRecordInvariants,
+  compareCodePoint,
   formatDecimal,
   freshKey,
   freshName,
@@ -214,6 +219,9 @@ describe("Probe Self-Verification", () => {
     expect(isExactUrl("https://forms.publisher.example/kv/%2e%2e/x")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv?a=1")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv#frag")).toBe(false);
+    // DNS label 63-char bound (Codex #15 / L15)
+    expect(isExactUrl(`https://${"a".repeat(63)}.publisher.example/form/1.0.0`)).toBe(true);
+    expect(isExactUrl(`https://${"a".repeat(64)}.publisher.example/form/1.0.0`)).toBe(false);
 
     // pickMethodAmount strictly respects [minAmount, maxAmount] even when maxAmount < 1.00
     expect(pickMethodAmount({ minAmount: "0.05", maxAmount: "0.25" }, "1.00")).toBe("0.25");
@@ -338,6 +346,7 @@ describe("Probe Self-Verification", () => {
           latestReceipts: [
             {
               id: "rcpt-1",
+              kind: "invoice",
               issuedAt: "2026-12-03T08:00:00Z",
               asset: "USD",
               subtotal: "1.00",
@@ -350,6 +359,181 @@ describe("Probe Self-Verification", () => {
         { baseUrl: httpsBase }
       )
     ).toThrow(/subtotal/);
+
+    // ReceiptSummary.kind validation ("funding" | "invoice" | "credit_note" required)
+    for (const validKind of ["funding", "invoice", "credit_note"]) {
+      expect(() =>
+        assertBillingSummaryInvariants(
+          {
+            principal: "principal-a",
+            periodStart: "2026-12-01T00:00:00Z",
+            periodEnd: "2027-01-01T00:00:00Z",
+            asOf: "2026-12-03T08:00:00Z",
+            currencies: [],
+            latestReceipts: [
+              {
+                id: `rcpt-${validKind}`,
+                kind: validKind,
+                issuedAt: "2026-12-03T08:00:00Z",
+                asset: "USD",
+                subtotal: "1.00",
+                taxAmount: "0.10",
+                total: "1.10",
+                url: "https://receipts.example/rcpt-ok",
+              },
+            ],
+          },
+          { baseUrl: httpsBase }
+        )
+      ).not.toThrow();
+    }
+    expect(() =>
+      assertBillingSummaryInvariants(
+        {
+          principal: "principal-a",
+          periodStart: "2026-12-01T00:00:00Z",
+          periodEnd: "2027-01-01T00:00:00Z",
+          asOf: "2026-12-03T08:00:00Z",
+          currencies: [],
+          latestReceipts: [
+            {
+              id: "rcpt-bad-kind",
+              kind: "refund",
+              issuedAt: "2026-12-03T08:00:00Z",
+              asset: "USD",
+              subtotal: "1.00",
+              taxAmount: "0",
+              total: "1.00",
+              url: null,
+            },
+          ],
+        },
+        { baseUrl: httpsBase }
+      )
+    ).toThrow(/ReceiptSummary\.kind/);
+
+    // FormSupport.interfaces code-point ascending sort enforcement + compareCodePoint ("App" < "app")
+    expect(compareCodePoint("App", "app")).toBeLessThan(0);
+    expect(() =>
+      assertFormSupportInvariants({
+        form: FORM_KV,
+        update: true,
+        privateInputs: false,
+        interfaces: [
+          "https://interfaces.publisher.example/z-iface/1.0.0",
+          "https://interfaces.publisher.example/a-iface/1.0.0",
+        ],
+      })
+    ).toThrow(/code-point order/);
+
+    // Discovery.settlement.paymentMethods unique (method, asset) enforcement
+    expect(() =>
+      assertSettlementDiscoveryInvariants(
+        {
+          publicOfferings: true,
+          taxMode: "exclusive",
+          termsUrl: "https://terms.host.example/v1",
+          reconcileLimitSeconds: 600,
+          usageDelayLimitSeconds: 300,
+          paymentMethods: [
+            {
+              method: METHOD_SHARED_CREDIT,
+              asset: "USD",
+              billingModel: "prepaid",
+              minAmount: "0.10",
+              maxAmount: "100.00",
+              supportsStanding: true,
+              maxWindowSeconds: null,
+              supportsTopUp: true,
+              refundPolicy: "credit_only",
+              autonomous: true,
+            },
+            {
+              method: METHOD_SHARED_CREDIT,
+              asset: "USD",
+              billingModel: "prepaid",
+              minAmount: "0.10",
+              maxAmount: "100.00",
+              supportsStanding: true,
+              maxWindowSeconds: null,
+              supportsTopUp: true,
+              refundPolicy: "credit_only",
+              autonomous: true,
+            },
+          ],
+        },
+        { baseUrl: httpsBase }
+      )
+    ).toThrow(/Duplicate \(method, asset\)/);
+
+    // Offering.billingPrecision (0..8) and acceptedMethods subset/empty-array rules
+    const sampleMethods = [{ method: METHOD_SHARED_CREDIT, asset: "USD" }];
+    const baseOffering = {
+      id: "kv-std",
+      revision: "r1",
+      form: FORM_KV,
+      pricing: "metered",
+      asset: "USD",
+      taxMode: "exclusive",
+      billingPrecision: 8,
+      components: [],
+      exitGraceSeconds: 86400,
+      termsUrl: "https://terms.host.example/v1",
+    };
+    expect(() =>
+      assertOfferingInvariants({ ...baseOffering, billingPrecision: 9 }, { baseUrl: httpsBase, paymentMethods: sampleMethods })
+    ).toThrow(/billingPrecision/);
+    expect(() =>
+      assertOfferingInvariants({ ...baseOffering, acceptedMethods: [] }, { baseUrl: httpsBase, paymentMethods: sampleMethods })
+    ).toThrow(/acceptedMethods/);
+    expect(() =>
+      assertOfferingInvariants(
+        { ...baseOffering, pricing: "free", acceptedMethods: [] },
+        { baseUrl: httpsBase, paymentMethods: sampleMethods }
+      )
+    ).not.toThrow();
+    expect(() =>
+      assertOfferingInvariants(
+        { ...baseOffering, acceptedMethods: [METHOD_CARD_CHECKOUT] },
+        { baseUrl: httpsBase, paymentMethods: sampleMethods }
+      )
+    ).toThrow(/acceptedMethods/);
+
+    // Full immutable Offering revision semantic equality catches price, unitPrice, termsUrl, and precision tampering (Codex #8)
+    const fullOff = {
+      ...baseOffering,
+      components: [
+        { id: "create-fee", kind: "action", action: "create", price: "0.01" },
+        {
+          id: "storage",
+          kind: "metered",
+          meter: "https://meters.publisher.example/storage/byte-seconds/1.0.0",
+          unitQuantity: "1000",
+          unitPrice: "0.000007",
+        },
+      ],
+    };
+    expect(() =>
+      assertOfferingsSemanticallyEqual(fullOff, {
+        ...fullOff,
+        components: [
+          { id: "create-fee", kind: "action", action: "create", price: "0.010" },
+          fullOff.components[1],
+        ],
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertOfferingsSemanticallyEqual(fullOff, {
+        ...fullOff,
+        components: [
+          fullOff.components[0],
+          { ...fullOff.components[1], unitPrice: "0.000008" },
+        ],
+      })
+    ).toThrow(/unitPrice/);
+    expect(() =>
+      assertOfferingsSemanticallyEqual(fullOff, { ...fullOff, exitGraceSeconds: 3600 })
+    ).toThrow(/exitGraceSeconds/);
 
     // UsageRecord invariant accepts metered quantity: "0"
     expect(() =>
@@ -442,8 +626,9 @@ describe("Probe Self-Verification", () => {
         });
       }
 
-      // Raw path safety checks
-      if (req.url.includes("%2F") || req.url.includes("/..") || req.url.includes("%ZZ")) {
+      // Raw path safety checks (inspect path before '?', never query parameters!)
+      const rawPath = req.url.split("?")[0];
+      if (rawPath.includes("%2F") || rawPath.includes("/..") || rawPath.includes("%ZZ")) {
         return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad path", status: 400 });
       }
 
@@ -457,11 +642,30 @@ describe("Probe Self-Verification", () => {
         return send(200, { items: [], nextCursor: null });
       }
 
+      const mockOffering = {
+        id: "mock-kv",
+        revision: "r1",
+        form: FORM_KV,
+        pricing: "metered",
+        asset: "USD",
+        taxMode: "exclusive",
+        billingPrecision: 8,
+        components: [{ id: "create-fee", kind: "action", action: "create", price: "0.01" }],
+        exitGraceSeconds: 86400,
+        acceptedMethods: [METHOD_CARD_CHECKOUT],
+        termsUrl: "https://terms.host.example/v1",
+      };
+
       if (u.pathname === "/takoform/v1/offerings") {
-        if (u.searchParams.get("pricing") === "bogus") {
-          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad pricing", status: 400 });
+        if (u.searchParams.get("pricing") === "bogus" || u.searchParams.get("asset") === "bad") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
         }
-        return send(200, { items: [], nextCursor: null });
+        return send(200, { items: [mockOffering], nextCursor: null });
+      }
+      if (u.pathname.startsWith("/takoform/v1/offerings/mock-kv/revisions/")) {
+        const rev = u.pathname.slice("/takoform/v1/offerings/mock-kv/revisions/".length);
+        if (rev === "r1") return send(200, mockOffering);
+        return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing rev", status: 404 });
       }
 
       const auth = req.headers.authorization;
@@ -492,10 +696,23 @@ describe("Probe Self-Verification", () => {
         });
       }
       if (u.pathname === "/takoform/v1/allowances") {
+        if (u.searchParams.get("status") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad status", status: 400 });
+        }
+        return send(200, { items: [], nextCursor: null });
+      }
+      if (u.pathname === "/takoform/v1/operations") {
+        if (u.searchParams.get("status") === "bogus" || (u.searchParams.get("resourceUid") || "").includes("/")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
+        }
         return send(200, { items: [], nextCursor: null });
       }
       if (u.pathname === "/takoform/v1/resources") {
-        if (u.searchParams.has("unknownFilter") || u.searchParams.getAll("limit").length > 1) {
+        if (
+          u.searchParams.has("unknownFilter") ||
+          u.searchParams.getAll("limit").length > 1 ||
+          (u.searchParams.get("name") || "").includes("/")
+        ) {
           return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
         }
         return send(200, { items: [], nextCursor: null });
@@ -516,6 +733,7 @@ describe("Probe Self-Verification", () => {
         token: TOK_A,
         readOnlyToken: TOK_RO,
         allowLocalHttp: true,
+        absentRevision: "rev-does-not-exist-999",
         // disposable intentionally omitted -> defaults to false!
       });
       // Truthy non-boolean string "false" MUST ALSO stay strictly read-only (disposable === true only!)
@@ -531,6 +749,7 @@ describe("Probe Self-Verification", () => {
         token: TOK_A,
         readOnlyToken: TOK_RO,
         allowLocalHttp: true,
+        absentRevision: "rev-does-not-exist-999",
         disposable: "false",
       });
 
@@ -556,6 +775,10 @@ describe("Probe Self-Verification", () => {
       const nonGet = recordedRequests.filter((r) => r.method !== "GET");
       expect(nonGet).toEqual([]);
       expect(recordedRequests.length).toBeGreaterThan(20);
+      // Confirm read-only settlement probe exercised safe GET /offerings/{id}/revisions/{revision}
+      expect(
+        recordedRequests.some((r) => r.method === "GET" && r.path === "/takoform/v1/offerings/mock-kv/revisions/r1")
+      ).toBe(true);
     } finally {
       await mock.close();
     }
@@ -850,7 +1073,7 @@ describe("Probe Self-Verification", () => {
         });
       }
       if (u.pathname === "/takoform/v1/offerings") {
-        if (u.searchParams.get("pricing") === "bogus") {
+        if (u.searchParams.get("pricing") === "bogus" || u.searchParams.get("asset") === "bad") {
           return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
         }
         return send(200, { items: [], nextCursor: null });
@@ -869,6 +1092,9 @@ describe("Probe Self-Verification", () => {
         });
       }
       if (req.method === "GET" && u.pathname === "/takoform/v1/allowances") {
+        if (u.searchParams.get("status") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad status", status: 400 });
+        }
         return send(200, { items: [], nextCursor: null });
       }
       if (req.method === "POST" && u.pathname === "/takoform/v1/allowances") {
@@ -952,6 +1178,7 @@ describe("Probe Self-Verification", () => {
     // Part C: custom options.fixtures works on a third-party catalog with '@' in Form ExactUrl
     const customFormUrl = "https://forms.custom.example/@org/widget/1.0.0";
     const resources = new Map();
+    const resourceClientRefs = new Map();
     const operations = new Map();
     const idemMap = new Map();
     let seq = 0;
@@ -1052,22 +1279,31 @@ describe("Probe Self-Verification", () => {
           createdAt: now,
         };
         resources.set(uid, r);
+        resourceClientRefs.set(uid, r.clientReference);
         operations.set(op.id, op);
         idemMap.set(key, { body: text, op });
         return send(200, op);
       }
       if (req.method === "GET" && u.pathname === "/takoform/v1/resources") {
-        if (text.length > 0 || u.searchParams.has("unknownFilter") || u.searchParams.getAll("limit").length > 1 || u.searchParams.get("phase") === "bogus" || (u.searchParams.get("references") || "").includes("/")) {
+        if (
+          text.length > 0 ||
+          u.searchParams.has("unknownFilter") ||
+          u.searchParams.getAll("limit").length > 1 ||
+          u.searchParams.get("phase") === "bogus" ||
+          (u.searchParams.get("name") || "").includes("/") ||
+          (u.searchParams.get("references") || "").includes("/")
+        ) {
           return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
         }
-        let items = [...resources.values()];
+        let items = [...resources.values()].sort((a, b) => compareCodePoint(a.uid, b.uid));
         if (u.searchParams.has("name")) items = items.filter((r) => r.name === u.searchParams.get("name"));
         if (u.searchParams.has("clientReference")) items = items.filter((r) => r.clientReference === u.searchParams.get("clientReference"));
         return send(200, { items, nextCursor: null });
       }
       if (u.pathname.startsWith("/takoform/v1/resources/")) {
         const uid = u.pathname.slice("/takoform/v1/resources/".length);
-        if (req.url.includes("%2F") || req.url.includes("/..") || req.url.includes("%ZZ")) {
+        const rawResPath = req.url.split("?")[0];
+        if (rawResPath.includes("%2F") || rawResPath.includes("/..") || rawResPath.includes("%ZZ")) {
           return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad path", status: 400 });
         }
         const r = resources.get(uid);
@@ -1131,8 +1367,14 @@ describe("Probe Self-Verification", () => {
         }
       }
       if (req.method === "GET" && u.pathname === "/takoform/v1/operations") {
+        if (u.searchParams.get("status") === "bogus" || (u.searchParams.get("resourceUid") || "").includes("/")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
+        }
         let items = [...operations.values()].sort((a, b) => (a.createdAt === b.createdAt ? (a.id < b.id ? 1 : -1) : a.createdAt < b.createdAt ? 1 : -1));
         if (u.searchParams.has("resourceUid")) items = items.filter((o) => o.resourceUid === u.searchParams.get("resourceUid"));
+        if (u.searchParams.has("clientReference")) {
+          items = items.filter((o) => resourceClientRefs.get(o.resourceUid) === u.searchParams.get("clientReference"));
+        }
         return send(200, { items, nextCursor: null });
       }
       if (req.method === "GET" && u.pathname.startsWith("/takoform/v1/operations/")) {
@@ -1214,7 +1456,7 @@ describe("Probe Self-Verification", () => {
         });
       }
       if (u.pathname === "/takoform/v1/offerings") {
-        if (u.searchParams.get("pricing") === "bogus") {
+        if (u.searchParams.get("pricing") === "bogus" || u.searchParams.get("asset") === "bad") {
           return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
         }
         return send(200, { items: [], nextCursor: null });
@@ -1233,6 +1475,9 @@ describe("Probe Self-Verification", () => {
         });
       }
       if (req.method === "GET" && u.pathname === "/takoform/v1/allowances") {
+        if (u.searchParams.get("status") === "bogus") {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad status", status: 400 });
+        }
         let items = [...chAlws.values()];
         if (u.searchParams.has("status")) items = items.filter((a) => a.status === u.searchParams.get("status"));
         if (u.searchParams.has("clientReference")) {
@@ -1340,6 +1585,53 @@ describe("Probe Self-Verification", () => {
       await challengeMock.close();
     }
   });
+
+  test("[CORE-DISC-01][SETT-DISC-01] Probe rejects Discovery.api !== 'takoform.com/v1' (e.g. 'takoform.com/v2') on both Core and Settlement probes", async () => {
+    const v2Mock = await startMockServer(({ req, res, origin }) => {
+      const u = new URL(req.url, origin);
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      if (u.pathname === "/.well-known/takoform") {
+        res.end(
+          JSON.stringify({
+            api: "takoform.com/v2",
+            baseUrl: `${origin}/takoform/v2`,
+            authentication: { schemes: ["Bearer"] },
+            publicForms: true,
+            login: false,
+            privateInputs: false,
+            extensions: {},
+            limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+            settlement: {
+              publicOfferings: true,
+              taxMode: "exclusive",
+              termsUrl: "https://terms.host.example/v2",
+              reconcileLimitSeconds: 600,
+              usageDelayLimitSeconds: 300,
+              paymentMethods: [],
+            },
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ items: [], nextCursor: null }));
+    });
+
+    try {
+      const rCore = await runCoreConformance({ origin: v2Mock.origin, allowLocalHttp: true, disposable: false });
+      expect(rCore.ok).toBe(false);
+      const discCheck = rCore.results.find((r) => r.id === "discovery-valid");
+      expect(discCheck?.status).toBe("fail");
+      expect(discCheck?.error).toContain("takoform.com/v1");
+
+      const rSett = await runSettlementConformance({ origin: v2Mock.origin, allowLocalHttp: true, disposable: false });
+      expect(rSett.ok).toBe(false);
+      const settDiscCheck = rSett.results.find((r) => r.id === "settlement-discovery");
+      expect(settDiscCheck?.status).toBe("fail");
+      expect(settDiscCheck?.error).toContain("takoform.com/v1");
+    } finally {
+      await v2Mock.close();
+    }
+  });
 });
 
 // ===========================================================================
@@ -1361,6 +1653,7 @@ describe("Black-Box Conformance Probe", () => {
       readOnlyToken: TOK_RO,
       allowLocalHttp: true,
       disposable: true,
+      maxPollDelayMs: 50,
     });
     if (!report.ok) {
       console.error("Core-only probe failures:", report.results.filter((r) => r.status === "fail"));
@@ -1382,6 +1675,7 @@ describe("Black-Box Conformance Probe", () => {
       token: null,
       allowLocalHttp: true,
       disposable: true,
+      maxPollDelayMs: 50,
     });
     if (!report.ok) {
       console.error("Unauthenticated loopback failures:", report.results.filter((r) => r.status === "fail"));
@@ -1405,6 +1699,7 @@ describe("Black-Box Conformance Probe", () => {
       readOnlyToken: TOK_RO,
       allowLocalHttp: true,
       disposable: true,
+      maxPollDelayMs: 50,
     });
     if (!report.ok) {
       console.error("Disabled-features probe failures:", report.results.filter((r) => r.status === "fail"));
@@ -1428,6 +1723,7 @@ describe("Black-Box Conformance Probe", () => {
       readOnlyToken: TOK_RO,
       allowLocalHttp: true,
       disposable: true,
+      maxPollDelayMs: 50,
     });
     if (!coreReport.ok) {
       console.error("Settlement-host Core failures:", coreReport.results.filter((r) => r.status === "fail"));
@@ -1442,6 +1738,8 @@ describe("Black-Box Conformance Probe", () => {
       readOnlyToken: TOK_RO,
       allowLocalHttp: true,
       disposable: true,
+      absentRevision: "rev-does-not-exist-999",
+      maxPollDelayMs: 50,
     });
     if (!settReport.ok) {
       console.error("Settlement probe failures:", settReport.results.filter((r) => r.status === "fail"));
@@ -1573,25 +1871,45 @@ describe("Core White-Box & Fault-Injection Harness Tests", () => {
     expect(String(browserSess.setCookie || "")).toMatch(/HttpOnly/i);
     expect(String(browserSess.setCookie || "")).toMatch(/SameSite=Lax/i);
 
-    // 1. GET /login-confirm with browser session cookie (HTML form + JSON Accept) NEVER auto-approves!
-    const rHtml = await rawHttpRequest(host.origin, verifyPath, {
+    // 1. GET /login-confirm WITHOUT ?code= MUST return csrfToken: null and cannot approve (Codex M7)!
+    const formEncode = (obj) => new URLSearchParams(obj).toString();
+    const rNoCode = await rawHttpRequest(host.origin, "/login-confirm", {
+      headers: { Cookie: browserSess.cookie, Accept: "application/json" },
+    });
+    expect(rNoCode.status).toBe(200);
+    expect(rNoCode.json?.csrfToken).toBeNull();
+
+    const rWrongCode = await rawHttpRequest(host.origin, "/login-confirm?code=WRONG-9999", {
+      headers: { Cookie: browserSess.cookie, Accept: "application/json" },
+    });
+    expect(rWrongCode.status).toBe(200);
+    expect(rWrongCode.json?.csrfToken).toBeNull();
+
+    // GET /login-confirm?code=<userCode> displays actual clientName, issues attempt-bound csrfToken, and NEVER auto-approves!
+    const confirmUrl = new URL(lp.verificationUrl);
+    confirmUrl.searchParams.set("code", lp.userCode);
+    const verifyWithCodePath = confirmUrl.pathname + confirmUrl.search;
+
+    const rJson = await rawHttpRequest(host.origin, verifyWithCodePath, {
+      headers: { Cookie: browserSess.cookie, Accept: "application/json" },
+    });
+    expect(rJson.status).toBe(200);
+    expect(typeof rJson.json?.csrfToken).toBe("string");
+    expect(rJson.text).toContain("browser-ceremony-cli");
+    const csrf1 = rJson.json.csrfToken;
+
+    const rHtml = await rawHttpRequest(host.origin, verifyWithCodePath, {
       headers: { Cookie: browserSess.cookie, Accept: "text/html" },
     });
     expect(rHtml.status).toBe(200);
     expect(String(rHtml.headers["content-type"] || "")).toContain("text/html");
+    expect(rHtml.text).toContain("browser-ceremony-cli");
     const csrfMatch = /name=["']csrfToken["'][^>]*value=["']([^"']+)["']|value=["']([^"']+)["'][^>]*name=["']csrfToken["']/i.exec(
       rHtml.text
     );
     const csrfFromHtml = csrfMatch ? (csrfMatch[1] || csrfMatch[2]) : null;
     expect(typeof csrfFromHtml).toBe("string");
     expect(csrfFromHtml.length).toBeGreaterThanOrEqual(16);
-
-    const rJson = await rawHttpRequest(host.origin, verifyPath, {
-      headers: { Cookie: browserSess.cookie, Accept: "application/json" },
-    });
-    expect(rJson.status).toBe(200);
-    expect(typeof rJson.json?.csrfToken).toBe("string");
-    const csrf1 = rJson.json.csrfToken;
 
     // Still pending after GET!
     const rStillPend = await apiReq(host, `/login/${lp.id}/poll`, {
@@ -1603,8 +1921,6 @@ describe("Core White-Box & Fault-Injection Harness Tests", () => {
     expect(rStillPend.json.status).toBe("pending");
 
     // 2. POST /login-confirm with missing/wrong CSRF or missing cookie / Bearer-only MUST fail and keep pending!
-    const formEncode = (obj) => new URLSearchParams(obj).toString();
-
     const rNoCsrf = await rawHttpRequest(host.origin, "/login-confirm", {
       method: "POST",
       headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
@@ -1663,15 +1979,18 @@ describe("Core White-Box & Fault-Injection Harness Tests", () => {
     });
     expect(rCollect2.status).toBe(404);
 
-    // 4. Deny decision via HTML form-urlencoded + browser session cookie
+    // 4. Deny decision via HTML form-urlencoded + browser session cookie (with ?code=<userCode>)
     const rStartDeny = await apiReq(host, "/login", { method: "POST", noAuth: true, body: { clientName: "deny-cli" } });
     const lpDeny = rStartDeny.json;
+    const denyConfirmUrl = new URL(lpDeny.verificationUrl);
+    denyConfirmUrl.searchParams.set("code", lpDeny.userCode);
     const rCsrfDeny = await rawHttpRequest(
       host.origin,
-      new URL(lpDeny.verificationUrl).pathname + new URL(lpDeny.verificationUrl).search,
+      denyConfirmUrl.pathname + denyConfirmUrl.search,
       { headers: { Cookie: browserSess.cookie, Accept: "application/json" } }
     );
     expect(rCsrfDeny.status).toBe(200);
+    expect(typeof rCsrfDeny.json?.csrfToken).toBe("string");
     const rDenyPost = await rawHttpRequest(host.origin, "/login-confirm", {
       method: "POST",
       headers: { Cookie: browserSess.cookie, "Content-Type": "application/x-www-form-urlencoded" },
@@ -2389,6 +2708,381 @@ describe("Core White-Box & Fault-Injection Harness Tests", () => {
     expect((await waitOp(concHost, acceptedPuts[0].json.id)).status).toBe("succeeded");
     expect((await apiReq(concHost, `/resources/${concOp.resourceUid}`)).json.generation).toBe(2);
   }, 30000);
+
+  test("[CORE-HTTP-01][CORE-HTTP-03][CORE-AUTH-01] Browser CORS preflight (OPTIONS 204 without auth or target disclosure, Vary: Origin on origin-less public routes, Access-Control-Expose-Headers: Retry-After on 202, empty Access-Control-Request-Method 405, no Allow-Credentials: true, and 403 on disallowed Origin)", async () => {
+    const host = await startReferenceHost({
+      settlement: false,
+      corsOrigins: "https://spa.example",
+      execDelayMs: 50,
+    });
+
+    const parseHeaderTokens = (val) =>
+      String(val || "")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+
+    // Codex M6: origin-less GET /.well-known/takoform and GET /forms include Vary: Origin when CORS is enabled!
+    const rWkNoOrigin = await rawHttpRequest(host.origin, "/.well-known/takoform");
+    expect(rWkNoOrigin.status).toBe(200);
+    expect(parseHeaderTokens(rWkNoOrigin.headers.vary)).toContain("origin");
+
+    const rFormsNoOrigin = await apiReq(host, "/forms", { noAuth: true });
+    expect(rFormsNoOrigin.status).toBe(200);
+    expect(parseHeaderTokens(rFormsNoOrigin.headers.vary)).toContain("origin");
+
+    // Actual 202 response with allowlisted Origin includes Access-Control-Expose-Headers: Retry-After (Codex M6)!
+    const rCreate = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("cors-kv"), Origin: "https://spa.example" },
+      body: { form: FORM_KV, name: "cors-real", spec: { key: "ck", value: "cv" } },
+    });
+    expect(rCreate.status).toBe(202);
+    expect(rCreate.headers["access-control-allow-origin"]).toBe("https://spa.example");
+    expect(parseHeaderTokens(rCreate.headers["access-control-expose-headers"])).toContain("retry-after");
+    expect(String(rCreate.headers["access-control-allow-credentials"] || "").toLowerCase()).not.toBe("true");
+    const realUid = (await waitOp(host, rCreate.json.id)).resourceUid;
+
+    // Unauthenticated preflight against nonexistent Resource -> 204 with full CORS headers
+    const rOptMissing = await rawHttpRequest(host.origin, "/takoform/v1/resources/nonexistent", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://spa.example",
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
+      },
+    });
+    expect(rOptMissing.status).toBe(204);
+    expect(rOptMissing.headers["access-control-allow-origin"]).toBe("https://spa.example");
+    expect(String(rOptMissing.headers["access-control-allow-credentials"] || "").toLowerCase()).not.toBe("true");
+    const allowedHeaders = parseHeaderTokens(rOptMissing.headers["access-control-allow-headers"]);
+    expect(allowedHeaders).toContain("authorization");
+    expect(allowedHeaders).toContain("idempotency-key");
+    expect(allowedHeaders).toContain("expected-generation");
+    const exposedHeaders = parseHeaderTokens(rOptMissing.headers["access-control-expose-headers"]);
+    expect(exposedHeaders).toContain("retry-after");
+    const allowedMethods = parseHeaderTokens(rOptMissing.headers["access-control-allow-methods"]);
+    expect(allowedMethods).toContain("put");
+
+    // Antigravity #5: Empty Access-Control-Request-Method: "" is NOT treated as a valid preflight -> 405!
+    const rOptEmptyMethod = await rawHttpRequest(host.origin, "/takoform/v1/resources/nonexistent", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://spa.example",
+        "Access-Control-Request-Method": "",
+      },
+    });
+    expect(rOptEmptyMethod.status).toBe(405);
+    expect(typeof rOptEmptyMethod.headers.allow).toBe("string");
+
+    // Unauthenticated preflight against real Resource -> identical 204 & CORS headers (zero existence disclosure!)
+    const rOptReal = await rawHttpRequest(host.origin, `/takoform/v1/resources/${realUid}`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://spa.example",
+        "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
+      },
+    });
+    expect(rOptReal.status).toBe(204);
+    expect(rOptReal.headers["access-control-allow-origin"]).toBe(rOptMissing.headers["access-control-allow-origin"]);
+    expect(rOptReal.headers["access-control-allow-headers"]).toBe(rOptMissing.headers["access-control-allow-headers"]);
+    expect(rOptReal.headers["access-control-expose-headers"]).toBe(rOptMissing.headers["access-control-expose-headers"]);
+    expect(rOptReal.headers["access-control-allow-methods"]).toBe(rOptMissing.headers["access-control-allow-methods"]);
+
+    // Disallowed Origin on preflight -> 403 forbidden
+    const rOptEvil = await rawHttpRequest(host.origin, "/takoform/v1/resources/nonexistent", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://evil.example",
+        "Access-Control-Request-Method": "PUT",
+      },
+    });
+    expect(rOptEvil.status).toBe(403);
+    expect(rOptEvil.json.type).toBe(`${PROBLEM_PREFIX}forbidden`);
+    expect(rOptEvil.headers["access-control-allow-origin"]).not.toBe("https://evil.example");
+
+    // Actual cross-origin GET with allowlisted Origin echoes CORS + Expose-Headers: Retry-After; disallowed -> 403
+    const rGetCors = await apiReq(host, "/me", { headers: { Origin: "https://spa.example" } });
+    expect(rGetCors.status).toBe(200);
+    expect(rGetCors.headers["access-control-allow-origin"]).toBe("https://spa.example");
+    expect(parseHeaderTokens(rGetCors.headers["access-control-expose-headers"])).toContain("retry-after");
+    expect(String(rGetCors.headers["access-control-allow-credentials"] || "").toLowerCase()).not.toBe("true");
+
+    const rGetEvil = await apiReq(host, "/me", { headers: { Origin: "https://evil.example" } });
+    expect(rGetEvil.status).toBe(403);
+    expect(rGetEvil.json.type).toBe(`${PROBLEM_PREFIX}forbidden`);
+  });
+
+  test("[CORE-RES-01][CORE-RES-02][CORE-RES-03][CORE-RES-06][CORE-REF-01][CORE-OP-02][CORE-FORM-01] Out-of-band absent target (?refresh=true + DELETE convergence), deterministic effect:'none' reference unlocking, GET /operations?clientReference= (including post-delete), and case-sensitive Identifier ('App' vs 'app', code-point sorted)", async () => {
+    const host = await startReferenceHost({ settlement: false, execDelayMs: 5 });
+
+    // 1. Out-of-band target removal via POST /target/remove: ?refresh=true returns 200 with entryExists:false, DELETE converges & releases name!
+    const rOob = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("oob-c") },
+      body: { form: FORM_KV, name: "oob-gone", spec: { key: "oobk", value: "present" } },
+    });
+    const oobUid = (await waitOp(host, rOob.json.id)).resourceUid;
+
+    const rRefBefore = await apiReq(host, `/resources/${oobUid}?refresh=true`);
+    expect(rRefBefore.status).toBe(200);
+    expect(rRefBefore.json.observed.entryExists).toBe(true);
+    expect(rRefBefore.json.observed.value).toBe("present");
+
+    await host.removeTarget(oobUid);
+
+    const rRefAbsent = await apiReq(host, `/resources/${oobUid}?refresh=true`);
+    expect(rRefAbsent.status).toBe(200);
+    assertResourceInvariants(rRefAbsent.json);
+    expect(rRefAbsent.json.observed.entryExists).toBe(false);
+    expect(rRefAbsent.json.generation).toBe(1);
+    expect(rRefAbsent.json.phase).toBe("idle");
+
+    const rDelOob = await apiReq(host, `/resources/${oobUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("oob-del"), "Expected-Generation": "1" },
+    });
+    expect([200, 202]).toContain(rDelOob.status);
+    const opDelOob = await waitOp(host, rDelOob.json.id);
+    expect(opDelOob.status).toBe("succeeded");
+    expect(opDelOob.action).toBe("delete");
+    expect(opDelOob.effect).toBe("complete");
+    expect((await apiReq(host, `/resources/${oobUid}`)).status).toBe(404);
+
+    // Name "oob-gone" is released and immediately reusable
+    const rReuseOob = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("oob-reuse") },
+      body: { form: FORM_KV, name: "oob-gone", spec: { key: "oobk", value: "reborn" } },
+    });
+    expect([200, 202]).toContain(rReuseOob.status);
+    const opReuseOob = await waitOp(host, rReuseOob.json.id);
+    expect(opReuseOob.status).toBe("succeeded");
+    expect(opReuseOob.resourceUid).not.toBe(oobUid);
+
+    // 2. Deterministic effect:"none" reference unlocking (http.md §5.6):
+    // R -> A confirmed; failed PUT R -> B with effect:"none" MUST NOT lock B while A remains locked!
+    const mkNode = async (name, nextUid = null) => {
+      const spec = { label: name };
+      if (nextUid) spec.next = { resourceUid: nextUid };
+      const r = await apiReq(host, "/resources", {
+        method: "POST",
+        headers: { "Idempotency-Key": freshKey(`en-${name}`) },
+        body: { form: FORM_LINK_NODE, name, spec },
+      });
+      return (await waitOp(host, r.json.id)).resourceUid;
+    };
+    const aUid = await mkNode("en-node-a");
+    const bUid = await mkNode("en-node-b");
+    const rUid = await mkNode("en-node-r", aUid);
+
+    await host.setFaults("execution-fail-none", 1);
+    const rPutB = await apiReq(host, `/resources/${rUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("en-r-to-b"), "Expected-Generation": "1" },
+      body: { spec: { label: "en-node-r", next: { resourceUid: bUid } } },
+    });
+    const opPutB = await waitOp(host, rPutB.json.id);
+    expect(opPutB.status).toBe("failed");
+    expect(opPutB.effect).toBe("none");
+
+    const rAfterFail = (await apiReq(host, `/resources/${rUid}`)).json;
+    expect(rAfterFail.phase).toBe("error");
+    expect(rAfterFail.lastError?.effect).toBe("none");
+
+    const refsB = (await apiReq(host, `/resources?references=${bUid}`)).json;
+    expect(refsB.items.some((x) => x.uid === rUid)).toBe(false);
+    const refsA = (await apiReq(host, `/resources?references=${aUid}`)).json;
+    expect(refsA.items.some((x) => x.uid === rUid)).toBe(true);
+
+    // DELETE A is still blocked (409 dependency-conflict), while DELETE B succeeds!
+    const rDelA = await apiReq(host, `/resources/${aUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("en-del-a"), "Expected-Generation": "1" },
+    });
+    expect(rDelA.status).toBe(409);
+    expect(rDelA.json.type).toBe(`${PROBLEM_PREFIX}dependency-conflict`);
+
+    const rDelB = await apiReq(host, `/resources/${bUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("en-del-b"), "Expected-Generation": "1" },
+    });
+    expect([200, 202]).toContain(rDelB.status);
+    expect((await waitOp(host, rDelB.json.id)).status).toBe("succeeded");
+    expect((await apiReq(host, `/resources/${bUid}`)).status).toBe(404);
+
+    // 3. FormSupport.interfaces code-point sorting, case-sensitive Identifier ("App" vs "app"),
+    // invalid ?name=bad/name 400, and GET /operations?clientReference= including post-delete!
+    const formsRes = await apiReq(host, "/forms");
+    expect(formsRes.status).toBe(200);
+    for (let i = 0; i < formsRes.json.items.length; i++) {
+      assertFormSupportInvariants(formsRes.json.items[i]);
+      if (i > 0) {
+        expect(compareCodePoint(formsRes.json.items[i - 1].form, formsRes.json.items[i].form)).toBeLessThan(0);
+      }
+    }
+
+    const trackedRef = "op-track-ref-42";
+    const rUpper = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("case-upper") },
+      body: {
+        form: FORM_KV,
+        name: "App",
+        clientReference: trackedRef,
+        spec: { key: "k-upper", value: "upper" },
+      },
+    });
+    expect([200, 202]).toContain(rUpper.status);
+    const opUpperCreate = await waitOp(host, rUpper.json.id);
+    expect(opUpperCreate.status).toBe("succeeded");
+    const appUid = opUpperCreate.resourceUid;
+
+    // Distinct case-sensitive name "app" in SAME Principal MUST succeed (not 409 name-conflict)!
+    const rLower = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("case-lower") },
+      body: {
+        form: FORM_KV,
+        name: "app",
+        clientReference: "other-ref-99",
+        spec: { key: "k-lower", value: "lower" },
+      },
+    });
+    expect([200, 202]).toContain(rLower.status);
+    const opLowerCreate = await waitOp(host, rLower.json.id);
+    expect(opLowerCreate.status).toBe("succeeded");
+    expect(opLowerCreate.resourceUid).not.toBe(appUid);
+
+    const byUpper = (await apiReq(host, "/resources?name=App")).json.items;
+    const byLower = (await apiReq(host, "/resources?name=app")).json.items;
+    expect(byUpper.map((x) => x.name)).toEqual(["App"]);
+    expect(byLower.map((x) => x.name)).toEqual(["app"]);
+    expect(compareCodePoint("App", "app")).toBeLessThan(0);
+
+    const rBadNameQ = await apiReq(host, "/resources?name=bad/name");
+    expect(rBadNameQ.status).toBe(400);
+    expect(rBadNameQ.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    const allLive = (await apiReq(host, "/resources")).json.items;
+    for (let i = 1; i < allLive.length; i++) {
+      expect(compareCodePoint(allLive[i - 1].uid, allLive[i].uid)).toBeLessThan(0);
+    }
+
+    // Update & delete "App" -> GET /operations?clientReference=op-track-ref-42 MUST still return all 3 ops post-delete!
+    await host.advanceClock(2);
+    const rUpperUpd = await apiReq(host, `/resources/${appUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("case-upper-u"), "Expected-Generation": "1" },
+      body: { spec: { key: "k-upper", value: "upper-v2" } },
+    });
+    const opUpperUpd = await waitOp(host, rUpperUpd.json.id);
+    expect(opUpperUpd.status).toBe("succeeded");
+
+    await host.advanceClock(2);
+    const rUpperDel = await apiReq(host, `/resources/${appUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("case-upper-d"), "Expected-Generation": "2" },
+    });
+    const opUpperDel = await waitOp(host, rUpperDel.json.id);
+    expect(opUpperDel.status).toBe("succeeded");
+    expect((await apiReq(host, `/resources/${appUid}`)).status).toBe(404);
+
+    const rOpsByRef = await apiReq(host, `/operations?clientReference=${encodeURIComponent(trackedRef)}`);
+    expect(rOpsByRef.status).toBe(200);
+    const refOpIds = rOpsByRef.json.items.map((o) => o.id);
+    expect(refOpIds).toEqual([opUpperDel.id, opUpperUpd.id, opUpperCreate.id]);
+    expect(refOpIds).not.toContain(opLowerCreate.id);
+
+    // Principal isolation on GET /operations?clientReference=
+    const rOpsByRefB = await apiReq(host, `/operations?clientReference=${encodeURIComponent(trackedRef)}`, {
+      token: TOK_B,
+    });
+    expect(rOpsByRefB.status).toBe(200);
+    expect(rOpsByRefB.json.items).toEqual([]);
+  });
+
+  test("[CORE-EXT-01][CORE-RES-05][CORE-AUTH-03][CORE-HTTP-01][CORE-DISC-02] Fixture extension route & PUT extensions no-op boundary (--enable-fixture-extension), trailing '&' query parameter (200), and ExactUrl 63-char vs 64-char DNS label validation", async () => {
+    const EXT_TAG = "https://extensions.publisher.example/resource-tag/1.0.0";
+    const host = await startReferenceHost({
+      settlement: false,
+      enableFixtureExtension: true,
+      execDelayMs: 5,
+    });
+
+    // 1. Codex L13: Discovery.extensions advertises route strictly under {root}/ext/...
+    const disc = (await rawHttpRequest(host.origin, "/.well-known/takoform")).json;
+    expect(disc.extensions?.[EXT_TAG]).toBeDefined();
+    const extRoute = disc.extensions[EXT_TAG].route;
+    expect(typeof extRoute).toBe("string");
+    expect(extRoute).toBe(`${host.baseUrl}/ext/resource-tag/ping`);
+    expect(extRoute.startsWith(`${host.baseUrl}/ext/`)).toBe(true);
+
+    // Extension route enforces auth (401), Cache-Control: no-store, and Principal isolation!
+    const rPingUnauth = await apiReq(host, "/ext/resource-tag/ping", { noAuth: true });
+    expect(rPingUnauth.status).toBe(401);
+    expect(rPingUnauth.json.type).toBe(`${PROBLEM_PREFIX}unauthenticated`);
+
+    const rPingA = await apiReq(host, "/ext/resource-tag/ping", { token: TOK_A });
+    expect(rPingA.status).toBe(200);
+    expect(String(rPingA.headers["cache-control"] || "").toLowerCase()).toContain("no-store");
+    expect(rPingA.json.principal).toBe("principal-a");
+
+    const rPingB = await apiReq(host, "/ext/resource-tag/ping", { token: TOK_B });
+    expect(rPingB.status).toBe(200);
+    expect(rPingB.json.principal).toBe("principal-b");
+    expect(rPingA.json.principal).not.toBe(rPingB.json.principal);
+
+    // PUT with identical spec + changed extensions MUST execute (200/202, increment generation),
+    // while identical spec + identical extensions returns 204 No Content!
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ext-kv") },
+      body: { form: FORM_KV, name: "ext-tag-kv", spec: { key: "extk", value: "v1" } },
+    });
+    const uid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    const rTag1 = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ext-put1"), "Expected-Generation": "1" },
+      body: { spec: { key: "extk", value: "v1" }, extensions: { [EXT_TAG]: { tag: "alpha" } } },
+    });
+    expect([200, 202]).toContain(rTag1.status);
+    const opTag1 = await waitOp(host, rTag1.json.id);
+    expect(opTag1.status).toBe("succeeded");
+    expect(opTag1.generation).toBe(2);
+
+    const rTagNoop = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ext-noop"), "Expected-Generation": "2" },
+      body: { spec: { key: "extk", value: "v1" }, extensions: { [EXT_TAG]: { tag: "alpha" } } },
+    });
+    expect(rTagNoop.status).toBe(204);
+    expect((await apiReq(host, `/resources/${uid}`)).json.generation).toBe(2);
+
+    const rTag2 = await apiReq(host, `/resources/${uid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("ext-put2"), "Expected-Generation": "2" },
+      body: { spec: { key: "extk", value: "v1" }, extensions: { [EXT_TAG]: { tag: "beta" } } },
+    });
+    expect([200, 202]).toContain(rTag2.status);
+    const opTag2 = await waitOp(host, rTag2.json.id);
+    expect(opTag2.status).toBe("succeeded");
+    expect(opTag2.generation).toBe(3);
+
+    // 2. Codex L14: Trailing '&' query parameter returns 200 (standard URLSearchParams parsing)
+    expect((await apiReq(host, "/resources?limit=10&")).status).toBe(200);
+    expect((await apiReq(host, "/forms?limit=10&", { noAuth: true })).status).toBe(200);
+
+    // 3. Codex L15: 63-char DNS label passes ExactUrl filter (200), 64-char DNS label fails (400 invalid-request)
+    const label63Url = `https://${"a".repeat(63)}.publisher.example/form/1.0.0`;
+    const label64Url = `https://${"a".repeat(64)}.publisher.example/form/1.0.0`;
+    expect((await apiReq(host, `/forms?form=${encodeURIComponent(label63Url)}`, { noAuth: true })).status).toBe(200);
+    const rBadLabel = await apiReq(host, `/forms?form=${encodeURIComponent(label64Url)}`, { noAuth: true });
+    expect(rBadLabel.status).toBe(400);
+    expect(rBadLabel.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+  });
 });
 
 // ===========================================================================
@@ -2825,6 +3519,7 @@ describe("Settlement White-Box & Fault-Injection Harness Tests", () => {
       (r) => r.url === alwPostClosed.settlement.receiptUrl
     );
     expect(finalPostReceipt).toBeDefined();
+    expect(finalPostReceipt.kind).toBe("invoice");
     expect(parseDecimal(finalPostReceipt.subtotal)).toBe(parseDecimal("0.10"));
     expect(parseDecimal(finalPostReceipt.taxAmount)).toBe(parseDecimal("0.01"));
     expect(parseDecimal(finalPostReceipt.total)).toBe(parseDecimal("0.11"));
@@ -3997,6 +4692,805 @@ describe("Settlement White-Box & Fault-Injection Harness Tests", () => {
     expect(alwUnconfNow.status).toBe("closed");
     expect(alwUnconfNow.settlement.closeReason).toBe("expired");
   });
+
+  test("[CORE-FORM-01][SETT-OFF-01][SETT-BIND-01][SETT-BIND-03] Retired Offering revision readback (GET /offerings/{id}/revisions/{revision}, bad!id -> 404, unitPrice bump isolation), /billing Allowance rotation on retired Offering, and Form delisting preservation (immutable-note + updatable key-value-entry)", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+    const disc = (await rawHttpRequest(host.origin, "/.well-known/takoform")).json;
+    const alw1 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+    const alw2 = (await openAllowance(host, { maxAmount: "5.00" })).allowance;
+
+    // Antigravity M2: malformed Offering ID on revision readback returns 404 not-found (not 400)!
+    const rBadIdRev = await apiReq(host, "/offerings/bad!id/revisions/r1", { noAuth: true });
+    expect(rBadIdRev.status).toBe(404);
+    expect(rBadIdRev.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+
+    // Codex M8: bumpOffering(id, { unitPrice }) updates r2 while preserving r1's original unitPrice unchanged!
+    const rMetBefore = await apiReq(host, "/offerings/kv-metered-only/revisions/r1", { noAuth: true });
+    expect(rMetBefore.status).toBe(200);
+    const oldUnitPrice = rMetBefore.json.components.find((c) => c.kind === "metered")?.unitPrice;
+    expect(parseDecimal(oldUnitPrice)).toBe(parseDecimal("0.000007"));
+
+    const bumpedMet = await host.bumpOffering("kv-metered-only", { unitPrice: "0.000009" });
+    expect(bumpedMet.revision).toBe("r2");
+
+    const rMetR1After = await apiReq(host, "/offerings/kv-metered-only/revisions/r1", { noAuth: true });
+    expect(rMetR1After.status).toBe(200);
+    expect(parseDecimal(rMetR1After.json.components.find((c) => c.kind === "metered")?.unitPrice)).toBe(
+      parseDecimal("0.000007")
+    );
+    const rMetR2After = await apiReq(host, "/offerings/kv-metered-only/revisions/r2", { noAuth: true });
+    expect(rMetR2After.status).toBe(200);
+    expect(parseDecimal(rMetR2After.json.components.find((c) => c.kind === "metered")?.unitPrice)).toBe(
+      parseDecimal("0.000009")
+    );
+
+    // 1. Create KV bound to kv-standard@r1 on alw1, then bump kv-standard r1 -> r2
+    const rKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ret-kv") },
+      body: {
+        form: FORM_KV,
+        name: "retired-rot-kv",
+        spec: { key: "rrk", value: "v1" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const kvUid = (await waitOp(host, rKv.json.id)).resourceUid;
+
+    const bumped = await host.bumpOffering("kv-standard");
+    expect(bumped.revision).toBe("r2");
+
+    // GET /offerings shows r2, while GET /offerings/kv-standard/revisions/r1 STILL returns immutable r1 (billingPrecision: 8)!
+    const rOffList = await apiReq(host, "/offerings", { noAuth: true });
+    expect(rOffList.status).toBe(200);
+    const kvCurOff = rOffList.json.items.find((o) => o.id === "kv-standard");
+    expect(kvCurOff?.revision).toBe("r2");
+    expect(kvCurOff?.billingPrecision).toBe(8);
+
+    const rRev1 = await apiReq(host, "/offerings/kv-standard/revisions/r1", {
+      noAuth: true,
+      headers: { Authorization: "Bearer invalid-ignored-on-public" },
+    });
+    expect(rRev1.status).toBe(200);
+    assertOfferingInvariants(rRev1.json, {
+      baseUrl: host.baseUrl,
+      settlementTaxMode: disc.settlement.taxMode,
+      paymentMethods: disc.settlement.paymentMethods,
+    });
+    expect(rRev1.json.id).toBe("kv-standard");
+    expect(rRev1.json.revision).toBe("r1");
+    expect(rRev1.json.billingPrecision).toBe(8);
+
+    const rRevMissing = await apiReq(host, "/offerings/kv-standard/revisions/r999", { noAuth: true });
+    expect(rRevMissing.status).toBe(404);
+    expect(rRevMissing.json.type).toBe(`${PROBLEM_PREFIX}not-found`);
+
+    // Rotate Resource to alw2 via /billing OMITTING offering -> MUST succeed 200 reusing retired r1!
+    const rRotOmit = await apiReq(host, `/resources/${kvUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ret-rot-omit"), "Expected-Generation": "1" },
+      body: { allowanceId: alw2.id },
+    });
+    expect(rRotOmit.status).toBe(200);
+    assertResourceInvariants(rRotOmit.json, { settlementEnabled: true });
+    expect(rRotOmit.json.generation).toBe(2);
+    expect(rRotOmit.json.settlement.allowanceId).toBe(alw2.id);
+    expect(rRotOmit.json.settlement.offering).toEqual({ id: "kv-standard", revision: "r1" });
+
+    // Rotate Resource back to alw1 via /billing EXPLICITLY naming already-bound retired r1 -> MUST ALSO succeed 200!
+    const rRotExplicit = await apiReq(host, `/resources/${kvUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ret-rot-exp"), "Expected-Generation": "2" },
+      body: { allowanceId: alw1.id, offering: { id: "kv-standard", revision: "r1" } },
+    });
+    expect(rRotExplicit.status).toBe(200);
+    assertResourceInvariants(rRotExplicit.json, { settlementEnabled: true });
+    expect(rRotExplicit.json.generation).toBe(3);
+    expect(rRotExplicit.json.settlement.allowanceId).toBe(alw1.id);
+    expect(rRotExplicit.json.settlement.offering).toEqual({ id: "kv-standard", revision: "r1" });
+
+    // Binding a brand-new Resource to retired r1 MUST STILL fail with 409 offering-changed!
+    const rNewRetired = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("ret-new-409") },
+      body: {
+        form: FORM_KV,
+        name: "retired-new-kv",
+        spec: { key: "rnk", value: "nope" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    expect(rNewRetired.status).toBe(409);
+    expect(rNewRetired.json.type).toBe(`${PROBLEM_PREFIX}offering-changed`);
+
+    // 2. Form delisting preservation (POST /forms/delist):
+    // Create immutable-note Resource -> delist FORM_NOTE -> GET /forms omits it & new create fails 422,
+    // while existing live Resource keeps GET, ?refresh=true, /billing, and DELETE!
+    const rNote = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-note") },
+      body: {
+        form: FORM_NOTE,
+        name: "delisted-live-note",
+        spec: { text: "survives delisting" },
+        settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    const noteUid = (await waitOp(host, rNote.json.id)).resourceUid;
+
+    await host.delistForm(FORM_NOTE);
+
+    const formsAfterDelist = (await apiReq(host, "/forms", { noAuth: true })).json.items;
+    expect(formsAfterDelist.some((f) => f.form === FORM_NOTE)).toBe(false);
+
+    const rNewDelisted = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-new-422") },
+      body: {
+        form: FORM_NOTE,
+        name: "delisted-rejected-note",
+        spec: { text: "blocked" },
+        settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: alw1.id },
+      },
+    });
+    expect(rNewDelisted.status).toBe(422);
+    expect(rNewDelisted.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    expect((await apiReq(host, `/resources/${noteUid}`)).status).toBe(200);
+    expect((await apiReq(host, `/resources/${noteUid}?refresh=true`)).status).toBe(200);
+
+    const rDelistedBill = await apiReq(host, `/resources/${noteUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-bill"), "Expected-Generation": "1" },
+      body: { allowanceId: alw2.id },
+    });
+    expect(rDelistedBill.status).toBe(200);
+    expect(rDelistedBill.json.generation).toBe(2);
+    expect(rDelistedBill.json.settlement.allowanceId).toBe(alw2.id);
+
+    const rDelistedDel = await apiReq(host, `/resources/${noteUid}`, {
+      method: "DELETE",
+      headers: { "Idempotency-Key": freshKey("dl-del"), "Expected-Generation": "2" },
+    });
+    expect([200, 202]).toContain(rDelistedDel.status);
+    expect((await waitOp(host, rDelistedDel.json.id)).status).toBe("succeeded");
+    expect((await apiReq(host, `/resources/${noteUid}`)).status).toBe(404);
+
+    // 3. Codex #15 & Antigravity L4: Delist updatable Form key-value-entry ->
+    // GET /offerings omits kv-* Offerings while GET /offerings/kv-standard/revisions/r1 STILL returns 200,
+    // new create fails 422, AND PUT on existing live kvUid STILL succeeds!
+    await host.delistForm(FORM_KV);
+
+    const formsAfterKvDelist = (await apiReq(host, "/forms", { noAuth: true })).json.items;
+    expect(formsAfterKvDelist.some((f) => f.form === FORM_KV)).toBe(false);
+
+    const offeringsAfterKvDelist = (await apiReq(host, "/offerings", { noAuth: true })).json.items;
+    expect(offeringsAfterKvDelist.some((o) => o.form === FORM_KV)).toBe(false);
+
+    const rKvRevStillReadable = await apiReq(host, "/offerings/kv-standard/revisions/r1", { noAuth: true });
+    expect(rKvRevStillReadable.status).toBe(200);
+    expect(rKvRevStillReadable.json.id).toBe("kv-standard");
+    expect(rKvRevStillReadable.json.revision).toBe("r1");
+
+    const rNewKvDelisted = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-kv-new") },
+      body: {
+        form: FORM_KV,
+        name: "delisted-kv-rejected",
+        spec: { key: "dkvr", value: "no" },
+        settlement: { offering: { id: "kv-standard", revision: "r2" }, allowanceId: alw1.id },
+      },
+    });
+    expect(rNewKvDelisted.status).toBe(422);
+    expect(rNewKvDelisted.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    // New MEDIUM #3: Switching /billing to a DIFFERENT delisted Offering (kv-metered-only) fails 409 offering-changed,
+    // while rotating Allowance on the already-bound Offering still succeeds!
+    const rBillOtherDelisted = await apiReq(host, `/resources/${kvUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-kv-bill-other"), "Expected-Generation": "3" },
+      body: { allowanceId: alw2.id, offering: { id: "kv-metered-only", revision: "r2" } },
+    });
+    expect(rBillOtherDelisted.status).toBe(409);
+    expect(rBillOtherDelisted.json.type).toBe(`${PROBLEM_PREFIX}offering-changed`);
+
+    const rBillSameDelisted = await apiReq(host, `/resources/${kvUid}/billing`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("dl-kv-bill-same"), "Expected-Generation": "3" },
+      body: { allowanceId: alw2.id },
+    });
+    expect(rBillSameDelisted.status).toBe(200);
+    expect(rBillSameDelisted.json.generation).toBe(4);
+    expect(rBillSameDelisted.json.settlement.allowanceId).toBe(alw2.id);
+    expect(rBillSameDelisted.json.settlement.offering).toEqual({ id: "kv-standard", revision: "r1" });
+
+    const rPutLiveDelistedKv = await apiReq(host, `/resources/${kvUid}`, {
+      method: "PUT",
+      headers: { "Idempotency-Key": freshKey("dl-kv-put"), "Expected-Generation": "4" },
+      body: { spec: { key: "rrk", value: "v2-after-delist" } },
+    });
+    expect([200, 202]).toContain(rPutLiveDelistedKv.status);
+    const opPutDelistedKv = await waitOp(host, rPutLiveDelistedKv.json.id);
+    expect(opPutDelistedKv.status).toBe("succeeded");
+    expect((await apiReq(host, `/resources/${kvUid}`)).json.confirmed?.spec?.value).toBe("v2-after-delist");
+  });
+
+  test("[SETT-ALW-03][SETT-LEDGER-01][SETT-SUM-01][SETT-MON-01] Async /fund failed-attempt K1 402 payment-failed replay after K2 succeeds, GET /allowances/{id}/usage?from=&to= half-open range filtering, and ReceiptSummary.kind ('funding' / 'invoice' / 'credit_note')", async () => {
+    const host = await startReferenceHost({ settlement: true, execDelayMs: 5 });
+
+    // 1. Open card-checkout ($10.00), confirm -> verify "funding" receipt in GET /billing/summary
+    const oCard = await openAllowance(host, {
+      method: METHOD_CARD_CHECKOUT,
+      maxAmount: "10.00",
+      windowSeconds: null,
+    });
+    expect(oCard.res.status).toBe(202);
+    const openAtt = extractAttemptId(oCard.allowance);
+    await host.confirmCheckout({ allowanceId: oCard.allowance.id, attemptId: openAtt, taxAmount: "1.00" });
+
+    const sumAfterFund = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterFund, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumAfterFund.latestReceipts.some((r) => r.kind === "funding")).toBe(true);
+
+    // Send async /fund K1 ($2.00) -> replay K1 while pending (202+Retry-After) -> fail K1
+    const keyK1 = freshKey("async-k1");
+    const bodyK1 = { addAmount: "2.00" };
+    const rK1 = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rK1.status).toBe(202);
+    const attK1 = extractAttemptId(rK1.json);
+    expect(attK1).not.toBeNull();
+
+    const rK1PendingReplay = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rK1PendingReplay.status).toBe(202);
+    expect(rK1PendingReplay.headers["retry-after"]).toMatch(/^(0|[1-9][0-9]*)$/);
+
+    await host.failCheckout({ allowanceId: oCard.allowance.id, attemptId: attK1, message: "K1 issuer declined" });
+
+    // Send async /fund K2 ($5.00) -> confirm K2 -> maxAmount becomes $15.00, failureMessage clears to null!
+    const keyK2 = freshKey("async-k2");
+    const bodyK2 = { addAmount: "5.00" };
+    const rK2 = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK2 },
+      body: bodyK2,
+    });
+    expect(rK2.status).toBe(202);
+    const attK2 = extractAttemptId(rK2.json);
+    expect(attK2).not.toBe(attK1);
+
+    await host.confirmCheckout({ allowanceId: oCard.allowance.id, attemptId: attK2, taxAmount: "0.50" });
+    const alwAfterK2 = (await apiReq(host, `/allowances/${oCard.allowance.id}`)).json;
+    assertAllowanceInvariants(alwAfterK2, { baseUrl: host.baseUrl });
+    expect(parseDecimal(alwAfterK2.maxAmount)).toBe(parseDecimal("15.00"));
+    expect(alwAfterK2.failureMessage).toBeNull();
+    expect(alwAfterK2.nextAction).toBeNull();
+
+    // Replay failed K1 with identical body AFTER K2 succeeded -> MUST return 402 payment-failed (NEVER 200 OK!)
+    const rK1FailedReplay = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rK1FailedReplay.status).toBe(402);
+    expect(rK1FailedReplay.json.type).toBe(`${PROBLEM_PREFIX}payment-failed`);
+    expect(parseDecimal((await apiReq(host, `/allowances/${oCard.allowance.id}`)).json.maxAmount)).toBe(
+      parseDecimal("15.00")
+    );
+
+    // Replay failed K1 with DIFFERENT body -> 409 idempotency-conflict
+    const rK1Conflict = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: { addAmount: "3.00" },
+    });
+    expect(rK1Conflict.status).toBe(409);
+    expect(rK1Conflict.json.type).toBe(`${PROBLEM_PREFIX}idempotency-conflict`);
+
+    // Replay confirmed K2 with identical body -> 200 OK!
+    const rK2Replay = await apiReq(host, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK2 },
+      body: bodyK2,
+    });
+    expect(rK2Replay.status).toBe(200);
+    expect(parseDecimal(rK2Replay.json.maxAmount)).toBe(parseDecimal("15.00"));
+
+    // Close prepaid card-checkout Allowance so unused funds refund -> verify "credit_note" receipt!
+    const rClCard = await apiReq(host, `/allowances/${oCard.allowance.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("card-cl-cn") },
+    });
+    expect([200, 202]).toContain(rClCard.status);
+    if (rClCard.status === 202) {
+      await host.drainUsage(oCard.allowance.id);
+    }
+    const alwCardClosed = (await apiReq(host, `/allowances/${oCard.allowance.id}`)).json;
+    expect(alwCardClosed.status).toBe("closed");
+    expect(parseDecimal(alwCardClosed.settlement.refundedAmount)).toBeGreaterThan(0n);
+
+    const sumAfterCreditNote = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterCreditNote, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumAfterCreditNote.latestReceipts.some((r) => r.kind === "credit_note")).toBe(true);
+
+    // 2. GET /allowances/{id}/usage?from=&to= half-open [from, to) filtering + invalid 400s + postpaid "invoice" receipt!
+    const alwPost = (
+      await openAllowance(host, { method: METHOD_CORP_INVOICE, maxAmount: "10.00", windowSeconds: null })
+    ).allowance;
+    const rMet = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("rng-kv") },
+      body: {
+        form: FORM_KV,
+        name: "range-usage-kv",
+        spec: { key: "ruk", value: "v" },
+        settlement: { offering: { id: "kv-metered-only", revision: "r1" }, allowanceId: alwPost.id },
+      },
+    });
+    const metUid = (await waitOp(host, rMet.json.id)).resourceUid;
+
+    for (let i = 1; i <= 3; i++) {
+      await host.advanceClock(10);
+      const pStart = (await host.getClock()).now;
+      await host.advanceClock(60);
+      const pEnd = (await host.getClock()).now;
+      await host.recordUsage({
+        allowanceId: alwPost.id,
+        resourceUid: metUid,
+        componentId: "storage",
+        quantity: "1000000",
+        periodStart: pStart,
+        periodEnd: pEnd,
+        measurementId: `meas-range-${i}`,
+      });
+    }
+
+    const allRecs = await fetchAllUsage(host, alwPost.id, { resourceUid: metUid });
+    expect(allRecs.length).toBe(3);
+    const [u1, u2, u3] = allRecs;
+    expect(Date.parse(u1.recordedAt)).toBeLessThan(Date.parse(u2.recordedAt));
+    expect(Date.parse(u2.recordedAt)).toBeLessThan(Date.parse(u3.recordedAt));
+
+    const rFromU2 = await apiReq(
+      host,
+      `/allowances/${alwPost.id}/usage?from=${encodeURIComponent(u2.recordedAt)}`
+    );
+    expect(rFromU2.status).toBe(200);
+    expect(rFromU2.json.items.map((u) => u.id)).toEqual([u2.id, u3.id]);
+
+    const rToU2 = await apiReq(
+      host,
+      `/allowances/${alwPost.id}/usage?to=${encodeURIComponent(u2.recordedAt)}`
+    );
+    expect(rToU2.status).toBe(200);
+    expect(rToU2.json.items.map((u) => u.id)).toEqual([u1.id]);
+
+    const rHalfOpen = await apiReq(
+      host,
+      `/allowances/${alwPost.id}/usage?from=${encodeURIComponent(u1.recordedAt)}&to=${encodeURIComponent(u3.recordedAt)}`
+    );
+    expect(rHalfOpen.status).toBe(200);
+    expect(rHalfOpen.json.items.map((u) => u.id)).toEqual([u1.id, u2.id]);
+
+    const rEmptyEqual = await apiReq(
+      host,
+      `/allowances/${alwPost.id}/usage?from=${encodeURIComponent(u2.recordedAt)}&to=${encodeURIComponent(u2.recordedAt)}`
+    );
+    expect(rEmptyEqual.status).toBe(200);
+    expect(rEmptyEqual.json.items).toEqual([]);
+
+    const rInverted = await apiReq(
+      host,
+      `/allowances/${alwPost.id}/usage?from=${encodeURIComponent(u3.recordedAt)}&to=${encodeURIComponent(u1.recordedAt)}`
+    );
+    expect(rInverted.status).toBe(400);
+    expect(rInverted.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    const rBadFrom = await apiReq(host, `/allowances/${alwPost.id}/usage?from=not-a-timestamp`);
+    expect(rBadFrom.status).toBe(400);
+    expect(rBadFrom.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    const rBadTo = await apiReq(host, `/allowances/${alwPost.id}/usage?to=2026-02-30T00:00:00Z`);
+    expect(rBadTo.status).toBe(400);
+    expect(rBadTo.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    // Run postpaid billing cycle -> verify "invoice" receipt alongside "funding" and "credit_note"!
+    await host.runBillingCycle({ allowanceId: alwPost.id, taxRate: "0.10" });
+    const sumFinal = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumFinal, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    const receiptKinds = new Set(sumFinal.latestReceipts.map((r) => r.kind));
+    expect(receiptKinds.has("funding")).toBe(true);
+    expect(receiptKinds.has("credit_note")).toBe(true);
+    expect(receiptKinds.has("invoice")).toBe(true);
+  });
+
+  test("[CORE-IDEM-02][CORE-OP-03][SETT-ALW-03][SETT-ALW-04][SETT-ALW-05][SETT-HOLD-01] Completion-anchored replayWindow retention across last-Hold close crash-after-rail-effect SIGKILL (Codex HIGH #1) and long-pending async /fund 402 replay past acceptance+replayWindow (Antigravity M3)", async () => {
+    // 1. Codex HIGH #1: crash-after-rail-effect on last Hold completing during Allowance close with short --replay-window 60
+    const host1 = await startReferenceHost({
+      settlement: true,
+      replayWindow: 60,
+      operationTimeout: 600,
+      execDelayMs: 5,
+    });
+    const alw1 = (await openAllowance(host1, { method: METHOD_SHARED_CREDIT, maxAmount: "5.00", windowSeconds: null }))
+      .allowance;
+
+    const createKey = freshKey("hold-close-sigkill");
+    const createBody = {
+      form: FORM_NOTE,
+      name: "hold-close-note",
+      spec: { text: "held during close" },
+      settlement: { offering: { id: "note-standard", revision: "r1" }, allowanceId: alw1.id },
+    };
+    await host1.setFaults("execution-uncertain", 1);
+    const rUnc = await apiReq(host1, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": createKey },
+      body: createBody,
+    });
+    expect([200, 202]).toContain(rUnc.status);
+    const opUnc = await waitOpReconciling(host1, rUnc.json.id);
+    expect(parseDecimal((await apiReq(host1, `/allowances/${alw1.id}`)).json.heldAmount)).toBe(parseDecimal("0.01"));
+
+    // Close Allowance -> enters 202 closing waiting ONLY on the open Hold (note-standard is non-metered)
+    const closeKey = freshKey("hold-close-cl");
+    const rClose = await apiReq(host1, `/allowances/${alw1.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": closeKey },
+    });
+    expect(rClose.status).toBe(202);
+    expect(rClose.json.status).toBe("closing");
+
+    // Advance 40s (still < 60s replayWindow) -> arm crash-after-rail-effect -> resolve last Hold -> SIGKILL on close refund!
+    await host1.advanceClock(40);
+    await host1.setFaults("crash-after-rail-effect", 1);
+    try {
+      await host1.resolveTarget(opUnc.id, "complete");
+    } catch {
+      // expected SIGKILL during close rail refund
+    }
+    expect((await host1.waitForExit()).signal).toBe("SIGKILL");
+
+    await host1.restart();
+    let opAfterRestart = (await apiReq(host1, `/operations/${opUnc.id}`)).json;
+    if (opAfterRestart.status === "pending" && opAfterRestart.reconciling) {
+      await host1.resolveTarget(opUnc.id, "complete");
+      opAfterRestart = await waitOp(host1, opUnc.id);
+    }
+    expect(opAfterRestart.status).toBe("succeeded");
+    let alwAfterRestart = (await apiReq(host1, `/allowances/${alw1.id}`)).json;
+    if (alwAfterRestart.status === "closing") {
+      const rCloseReplay = await apiReq(host1, `/allowances/${alw1.id}/close`, {
+        method: "POST",
+        headers: { "Idempotency-Key": closeKey },
+      });
+      expect([200, 202]).toContain(rCloseReplay.status);
+      alwAfterRestart = (await apiReq(host1, `/allowances/${alw1.id}`)).json;
+    }
+    assertAllowanceInvariants(alwAfterRestart, { baseUrl: host1.baseUrl });
+    expect(alwAfterRestart.status).toBe("closed");
+    expect(parseDecimal((await host1.getWallet("principal-a")).balance)).toBe(parseDecimal("49.99"));
+
+    // Advance another 35s (total 75s after acceptance > 60s replayWindow, but only 35s after completion < 60s!)
+    await host1.advanceClock(35);
+
+    const rOpStillReadable = await apiReq(host1, `/operations/${opUnc.id}`);
+    expect(rOpStillReadable.status).toBe(200);
+    expect(rOpStillReadable.json.status).toBe("succeeded");
+
+    const rIdemReplay = await apiReq(host1, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": createKey },
+      body: createBody,
+    });
+    expect(rIdemReplay.status).toBe(200);
+    expect(rIdemReplay.json.id).toBe(opUnc.id);
+    expect((await apiReq(host1, "/resources")).json.items.length).toBe(1);
+
+    // 2. Antigravity M3: --replay-window 60, async card-checkout /fund K1 pending 120s, fail K1 ->
+    // replay K1 returns 402 payment-failed (NOT a fresh 202), and STILL returns 402 after another 30s!
+    const host2 = await startReferenceHost({
+      settlement: true,
+      replayWindow: 60,
+      execDelayMs: 5,
+    });
+    const oCard = await openAllowance(host2, {
+      method: METHOD_CARD_CHECKOUT,
+      maxAmount: "10.00",
+      windowSeconds: null,
+    });
+    expect(oCard.res.status).toBe(202);
+    await host2.confirmCheckout({
+      allowanceId: oCard.allowance.id,
+      attemptId: extractAttemptId(oCard.allowance),
+      taxAmount: "1.00",
+    });
+
+    const keyK1 = freshKey("long-pend-k1");
+    const bodyK1 = { addAmount: "2.00" };
+    const rK1 = await apiReq(host2, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rK1.status).toBe(202);
+    const attK1 = extractAttemptId(rK1.json);
+    expect(attK1).not.toBeNull();
+
+    await host2.advanceClock(120);
+    await host2.failCheckout({ allowanceId: oCard.allowance.id, attemptId: attK1, message: "late decline after 120s" });
+
+    const rReplayFail1 = await apiReq(host2, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rReplayFail1.status).toBe(402);
+    expect(rReplayFail1.json.type).toBe(`${PROBLEM_PREFIX}payment-failed`);
+
+    await host2.advanceClock(30);
+    const rReplayFail2 = await apiReq(host2, `/allowances/${oCard.allowance.id}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": keyK1 },
+      body: bodyK1,
+    });
+    expect(rReplayFail2.status).toBe(402);
+    expect(rReplayFail2.json.type).toBe(`${PROBLEM_PREFIX}payment-failed`);
+  }, 30000);
+
+  test("[SETT-ALW-05][SETT-SUM-01][SETT-MON-01][SETT-LEDGER-02][SETT-EXIT-01][SETT-BIND-03][CORE-ERR-02] Sync shared-credit crash-after-rail-effect receipt dedup (open & /fund), browser cookie receipt auth (L12), raw non-integer windowSeconds (M11), /billing 422-before-412 (L18), kv-cent-metered per-bucket ceil aggregation (M4), and export-unavailable exitDeadline extension (M5)", async () => {
+    const host = await startReferenceHost({ settlement: true, login: true, execDelayMs: 5 });
+
+    // 1. Codex M2: Sync shared-credit POST /allowances AND POST /allowances/{id}/fund with crash-after-rail-effect SIGKILL ->
+    // verify BOTH exactly 1 rail debit AND 1 "funding" receipt in GET /billing/summary for each route!
+    const openKey = freshKey("m2-open");
+    const openBody = { method: METHOD_SHARED_CREDIT, asset: "USD", maxAmount: "3.00", windowSeconds: null };
+    await host.setFaults("crash-after-rail-effect", 1);
+    try {
+      await apiReq(host, "/allowances", {
+        method: "POST",
+        headers: { "Idempotency-Key": openKey },
+        body: openBody,
+      });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await host.waitForExit()).signal).toBe("SIGKILL");
+    await host.restart();
+
+    const rOpenReplay = await apiReq(host, "/allowances", {
+      method: "POST",
+      headers: { "Idempotency-Key": openKey },
+      body: openBody,
+    });
+    expect(rOpenReplay.status).toBe(200);
+    assertAllowanceInvariants(rOpenReplay.json, { baseUrl: host.baseUrl });
+    const scAlwId = rOpenReplay.json.id;
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(parseDecimal("47.00"));
+    expect((await host.getMovements()).items.filter((m) => parseDecimal(m.amount) === parseDecimal("3.00")).length).toBe(1);
+    const sumAfterOpen = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterOpen, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    const openFundingReceipts = sumAfterOpen.latestReceipts.filter((r) => r.kind === "funding");
+    expect(openFundingReceipts.length).toBe(1);
+    expect(parseDecimal(openFundingReceipts[0].subtotal)).toBe(parseDecimal("3.00"));
+
+    // Sync shared-credit POST /allowances/{id}/fund with crash-after-rail-effect SIGKILL
+    const fundKey = freshKey("m2-fund");
+    const fundBody = { addAmount: "2.00" };
+    await host.setFaults("crash-after-rail-effect", 1);
+    try {
+      await apiReq(host, `/allowances/${scAlwId}/fund`, {
+        method: "POST",
+        headers: { "Idempotency-Key": fundKey },
+        body: fundBody,
+      });
+    } catch {
+      // expected SIGKILL
+    }
+    expect((await host.waitForExit()).signal).toBe("SIGKILL");
+    await host.restart();
+
+    const rFundReplay = await apiReq(host, `/allowances/${scAlwId}/fund`, {
+      method: "POST",
+      headers: { "Idempotency-Key": fundKey },
+      body: fundBody,
+    });
+    expect(rFundReplay.status).toBe(200);
+    assertAllowanceInvariants(rFundReplay.json, { baseUrl: host.baseUrl });
+    expect(parseDecimal(rFundReplay.json.maxAmount)).toBe(parseDecimal("5.00"));
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(parseDecimal("45.00"));
+    expect((await host.getMovements()).items.filter((m) => parseDecimal(m.amount) === parseDecimal("2.00")).length).toBe(1);
+    const sumAfterFund = (await apiReq(host, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumAfterFund, { baseUrl: host.baseUrl, expectedPrincipal: "principal-a" });
+    const allFundingReceipts = sumAfterFund.latestReceipts.filter((r) => r.kind === "funding");
+    expect(allFundingReceipts.length).toBe(2);
+    expect(allFundingReceipts.filter((r) => parseDecimal(r.subtotal) === parseDecimal("3.00")).length).toBe(1);
+    expect(allFundingReceipts.filter((r) => parseDecimal(r.subtotal) === parseDecimal("2.00")).length).toBe(1);
+
+    // 2. Codex L12: GET <receiptUrl> requires owner browser session cookie (200), rejects unauth & Bearer-only (401), and isolates other Principal (404)!
+    const receiptWithUrl = allFundingReceipts.find((r) => typeof r.url === "string" && r.url.startsWith(host.origin));
+    expect(receiptWithUrl).toBeDefined();
+    const receiptPath = new URL(receiptWithUrl.url).pathname + new URL(receiptWithUrl.url).search;
+
+    expect((await rawHttpRequest(host.origin, receiptPath)).status).toBe(401);
+    expect(
+      (await rawHttpRequest(host.origin, receiptPath, { headers: { Authorization: `Bearer ${TOK_A}` } })).status
+    ).toBe(401);
+
+    const aliceSess = await host.startBrowserSession({ username: "alice", password: "alice-pass" });
+    const rReceiptOwner = await rawHttpRequest(host.origin, receiptPath, { headers: { Cookie: aliceSess.cookie } });
+    expect(rReceiptOwner.status).toBe(200);
+    expect(String(rReceiptOwner.headers["content-type"] || "")).toContain("application/json");
+
+    // New MEDIUM #1: revoking read permission (read: false) blocks GET <receiptUrl> even with an existing browser session cookie!
+    await host.setPermissions({ principal: "principal-a", read: false });
+    const rReceiptRevoked = await rawHttpRequest(host.origin, receiptPath, { headers: { Cookie: aliceSess.cookie } });
+    expect([403, 404]).toContain(rReceiptRevoked.status);
+    await host.setPermissions({ principal: "principal-a", read: true });
+
+    const bobSess = await host.startBrowserSession({ username: "bob", password: "bob-pass" });
+    const rReceiptOther = await rawHttpRequest(host.origin, receiptPath, { headers: { Cookie: bobSess.cookie } });
+    expect(rReceiptOther.status).toBe(404);
+
+    // Codex L12: With --login false + Settlement enabled, receipts carry url: null (no browser session route)
+    const hostNoLogin = await startReferenceHost({ settlement: true, login: false, execDelayMs: 5 });
+    const oNoLogin = await openAllowance(hostNoLogin, { maxAmount: "1.00", windowSeconds: null });
+    expect(oNoLogin.res.status).toBe(200);
+    expect(oNoLogin.allowance.receiptUrl).toBeNull();
+    const sumNoLogin = (await apiReq(hostNoLogin, "/billing/summary")).json;
+    assertBillingSummaryInvariants(sumNoLogin, { baseUrl: hostNoLogin.baseUrl, expectedPrincipal: "principal-a" });
+    expect(sumNoLogin.latestReceipts.length).toBeGreaterThanOrEqual(1);
+    expect(sumNoLogin.latestReceipts.every((r) => r.url === null)).toBe(true);
+    await hostNoLogin.stop();
+
+    // 3. Codex M11: Raw JSON non-integer windowSeconds: 1.0000000000000001 -> 400 invalid-request (zero wallet debit!)
+    const walletBeforeM11 = parseDecimal((await host.getWallet("principal-a")).balance);
+    const rBadFloatInt = await apiReq(host, "/allowances", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("m11-float") },
+      rawBody: `{"method":"${METHOD_SHARED_CREDIT}","asset":"USD","maxAmount":"1.00","windowSeconds":1.0000000000000001}`,
+    });
+    expect(rBadFloatInt.status).toBe(400);
+    expect(rBadFloatInt.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+    expect(parseDecimal((await host.getWallet("principal-a")).balance)).toBe(walletBeforeM11);
+
+    // 4. Codex M4: kv-cent-metered (billingPrecision: 2, unitQuantity: 1000, unitPrice: 0.007)
+    // Two split readings of 500 in the SAME (resourceUid, componentId, periodStart, periodEnd) bucket:
+    // naive sum of individual ceils would be $0.01 + $0.01 = $0.02, while exact ceil((500+500)*0.007/1000, 2) = $0.01!
+    const alwCent = (
+      await openAllowance(host, { method: METHOD_CORP_INVOICE, maxAmount: "5.00", windowSeconds: null })
+    ).allowance;
+    const rCentKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("m4-cent") },
+      body: {
+        form: FORM_KV,
+        name: "cent-metered-kv",
+        spec: { key: "cmk", value: "v" },
+        settlement: { offering: { id: "kv-cent-metered", revision: "r1" }, allowanceId: alwCent.id },
+      },
+    });
+    const centUid = (await waitOp(host, rCentKv.json.id)).resourceUid;
+
+    await host.advanceClock(5);
+    const bStartRaw = (await host.getClock()).now;
+    const bStartZ = bStartRaw.replace(/\.\d+Z$/, "Z");
+    const bStartMs = bStartZ.replace(/Z$/, ".000Z");
+    await host.advanceClock(60);
+    const bEndRaw = (await host.getClock()).now;
+    const bEndZ = bEndRaw.replace(/\.\d+Z$/, "Z");
+    const bEndMs = bEndZ.replace(/Z$/, ".000Z");
+
+    // Submit the two 500-unit readings with equivalent RFC 3339 forms (...Z vs ...000Z) in the same bucket!
+    await host.recordUsage({
+      allowanceId: alwCent.id,
+      resourceUid: centUid,
+      componentId: "storage",
+      quantity: "500",
+      periodStart: bStartZ,
+      periodEnd: bEndZ,
+      measurementId: "meas-cent-split-1",
+    });
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwCent.id}`)).json.chargedAmount)).toBe(parseDecimal("0.01"));
+
+    await host.recordUsage({
+      allowanceId: alwCent.id,
+      resourceUid: centUid,
+      componentId: "storage",
+      quantity: "500",
+      periodStart: bStartMs,
+      periodEnd: bEndMs,
+      measurementId: "meas-cent-split-2",
+    });
+    const alwCentAfterSplit2 = (await apiReq(host, `/allowances/${alwCent.id}`)).json;
+    assertAllowanceInvariants(alwCentAfterSplit2, { baseUrl: host.baseUrl });
+    expect(parseDecimal(alwCentAfterSplit2.chargedAmount)).toBe(parseDecimal("0.01"));
+    const centUsage2 = await fetchAllUsage(host, alwCent.id, { resourceUid: centUid });
+    expect(centUsage2.reduce((acc, u) => acc + parseDecimal(u.amount), 0n)).toBe(parseDecimal("0.01"));
+
+    // Third split reading of 1000 in same bucket -> total qty 2000 -> ceil(0.014, 2) = exact $0.02!
+    await host.recordUsage({
+      allowanceId: alwCent.id,
+      resourceUid: centUid,
+      componentId: "storage",
+      quantity: "1000",
+      periodStart: bStartZ,
+      periodEnd: bEndZ,
+      measurementId: "meas-cent-split-3",
+    });
+    expect(parseDecimal((await apiReq(host, `/allowances/${alwCent.id}`)).json.chargedAmount)).toBe(parseDecimal("0.02"));
+
+    // 5. Codex L18: POST /resources/{uid}/billing with unreadable allowanceId + stale Expected-Generation -> 422 (NOT 412)!
+    const alwB = (await openAllowance(host, { token: TOK_B, maxAmount: "1.00", windowSeconds: null })).allowance;
+    const rBillUnreadableStale = await apiReq(host, `/resources/${centUid}/billing`, {
+      method: "POST",
+      token: TOK_A,
+      headers: { "Idempotency-Key": freshKey("l18-bill"), "Expected-Generation": "999" },
+      body: { allowanceId: alwB.id },
+    });
+    expect(rBillUnreadableStale.status).toBe(422);
+    expect(rBillUnreadableStale.json.type).toBe(`${PROBLEM_PREFIX}reference-not-found`);
+
+    // 6. Codex M5: On confirmed Resource in active exit grace, setExportUnavailable(uid, true) ->
+    // authorized ?refresh=true hits 503 -> advance clock -> clear setExportUnavailable(uid, false) -> exitDeadline extended!
+    const alwExit = (await openAllowance(host, { maxAmount: "1.00", windowSeconds: null })).allowance;
+    const rExitKv = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("m5-kv") },
+      body: {
+        form: FORM_KV,
+        name: "export-unavail-kv",
+        spec: { key: "euk", value: "v" },
+        settlement: { offering: { id: "kv-standard", revision: "r1" }, allowanceId: alwExit.id },
+      },
+    });
+    const exitUid = (await waitOp(host, rExitKv.json.id)).resourceUid;
+
+    const rExitClose = await apiReq(host, `/allowances/${alwExit.id}/close`, {
+      method: "POST",
+      headers: { "Idempotency-Key": freshKey("m5-cl") },
+    });
+    expect([200, 202]).toContain(rExitClose.status);
+    const initialDeadlineStr = (await apiReq(host, `/resources/${exitUid}`)).json.settlement.exitDeadline;
+    expect(initialDeadlineStr).not.toBeNull();
+    const initialDeadlineMs = Date.parse(initialDeadlineStr);
+
+    await host.setExportUnavailable(exitUid, true);
+    await host.advanceClock(10);
+
+    const rRef503 = await apiReq(host, `/resources/${exitUid}?refresh=true`);
+    expect(rRef503.status).toBe(503);
+    expect(rRef503.json.type).toBe(`${PROBLEM_PREFIX}temporarily-unavailable`);
+
+    await host.advanceClock(300);
+    await host.setExportUnavailable(exitUid, false);
+
+    const rRefRecovered = await apiReq(host, `/resources/${exitUid}?refresh=true`);
+    expect(rRefRecovered.status).toBe(200);
+    const extendedDeadlineMs = Date.parse(rRefRecovered.json.settlement.exitDeadline);
+    expect(extendedDeadlineMs).toBeGreaterThan(initialDeadlineMs);
+    expect(extendedDeadlineMs).toBeGreaterThanOrEqual(initialDeadlineMs + 300 * 1000);
+
+    // Codex M5 (target-unreachable): a 503 from target-unreachable on authorized ?refresh=true during active exit grace ALSO extends exitDeadline!
+    await host.setFaults("target-unreachable", 1);
+    await host.advanceClock(10);
+    const rUnreach503 = await apiReq(host, `/resources/${exitUid}?refresh=true`);
+    expect(rUnreach503.status).toBe(503);
+    expect(rUnreach503.json.type).toBe(`${PROBLEM_PREFIX}temporarily-unavailable`);
+
+    await host.advanceClock(60);
+    const rAfterUnreach = await apiReq(host, `/resources/${exitUid}?refresh=true`);
+    expect(rAfterUnreach.status).toBe(200);
+    expect(Date.parse(rAfterUnreach.json.settlement.exitDeadline)).toBeGreaterThan(extendedDeadlineMs);
+  }, 30000);
 });
 
 // ===========================================================================
@@ -4146,6 +5640,26 @@ async function startMutatingProxy(targetOrigin, mutations = {}) {
               }
             }
 
+            // Mutation 5 (Codex M8): tamper price/unitPrice on GET /offerings/{id}/revisions/{revision}
+            if (
+              mutations.tamperRevisionPrice &&
+              req.method === "GET" &&
+              /\/offerings\/[^/]+\/revisions\/[^/]+$/.test(u.pathname) &&
+              outStatus === 200
+            ) {
+              const revObj = JSON.parse(outBuf.toString("utf8"));
+              if (Array.isArray(revObj.components) && revObj.components.length > 0) {
+                if (revObj.components[0].kind === "action") {
+                  revObj.components[0].price = "9.99";
+                } else if (revObj.components[0].kind === "metered") {
+                  revObj.components[0].unitPrice = "9.99";
+                }
+              } else {
+                revObj.exitGraceSeconds = (revObj.exitGraceSeconds || 86400) + 1;
+              }
+              outBuf = Buffer.from(JSON.stringify(revObj), "utf8");
+            }
+
             outHeaders["content-length"] = String(outBuf.length);
             res.writeHead(outStatus, outHeaders);
             res.end(outBuf);
@@ -4189,6 +5703,7 @@ describe("Mutation Self-Tests", () => {
       return200OnNoopPut: false,
       omitNoStore: false,
       priceDeleteOnOffering: false,
+      tamperRevisionPrice: false,
     };
     const proxy = await startMutatingProxy(host.origin, mutations);
     try {
@@ -4199,6 +5714,8 @@ describe("Mutation Self-Tests", () => {
         readOnlyToken: TOK_RO,
         allowLocalHttp: true,
         disposable: true,
+        absentRevision: "rev-does-not-exist-999",
+        maxPollDelayMs: 50,
       };
 
       const baseCore = await runCoreConformance(baseOpts);
@@ -4242,6 +5759,13 @@ describe("Mutation Self-Tests", () => {
       mutations.priceDeleteOnOffering = false;
       expect(m4.ok).toBe(false);
       expect(m4.results.find((r) => r.id === "settlement-offerings")?.status).toBe("fail");
+
+      // Mutation 5 (Codex M8): tamperRevisionPrice -> settlement-offerings fails (even in read-only mode!)
+      mutations.tamperRevisionPrice = true;
+      const m5 = await runSettlementConformance({ ...baseOpts, disposable: false });
+      mutations.tamperRevisionPrice = false;
+      expect(m5.ok).toBe(false);
+      expect(m5.results.find((r) => r.id === "settlement-offerings")?.status).toBe("fail");
     } finally {
       await proxy.close();
     }

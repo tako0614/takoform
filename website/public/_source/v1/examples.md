@@ -296,6 +296,7 @@ Content-Type: application/json
       "pricing": "metered",
       "asset": "USD",
       "taxMode": "exclusive",
+      "billingPrecision": 8,
       "components": [
         { "id": "create-fee", "kind": "action", "action": "create", "price": "0.01" },
         {
@@ -398,9 +399,11 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000021
 
 Assume the create succeeds with `resourceUid: "res_02"`. At any time,
 `GET /v1/billing/summary` returns current period spend, available balance, and
-receipts across all Allowances in one request, and
-`GET /v1/allowances/alw_01/usage?resourceUid=res_02` lists itemized usage for
-`res_02`.
+typed receipts (`kind: "funding" | "invoice" | "credit_note"`) across all
+Allowances in one request, `GET /v1/offerings/kv-standard/revisions/r1` reads
+the exact bound Offering revision even after newer revisions publish, and
+`GET /v1/allowances/alw_01/usage?resourceUid=res_02&from=2026-12-01T00:00:00Z`
+lists itemized usage for `res_02`.
 
 ### 2.3 Safe exit
 

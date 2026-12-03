@@ -1,6 +1,6 @@
 ---
 title: Implementing a Host
-description: Guide for building a conforming takoform.com/v1 Host with 10 Core routes, 4-route direct login, 3-state Operations, and optional 9-route commercial Settlement.
+description: Guide for building a conforming takoform.com/v1 Host with 10 Core routes, 4-route direct login, 3-state Operations, and optional 10-route commercial Settlement.
 ---
 
 # Implementing a Host
@@ -15,19 +15,19 @@ Authoritative rules live in the [Core Protocol](/spec/v1/http) and the optional
 
 Every Core Host implements ten mandatory routes:
 
-- `GET /.well-known/takoform` (unauthenticated, ignores `Authorization`)
-- `GET {root}/me` (authenticated `PrincipalInfo`: `principal`, `label`,
-  optional `actor`, optional `sessionId`)
-- `GET {root}/forms` (unauthenticated when `publicForms` is `true`)
+- `GET /.well-known/takoform`, unauthenticated and ignoring `Authorization`
+- `GET {root}/me`, returning authenticated `PrincipalInfo` with `principal`,
+  `label`, optional `actor`, and optional `sessionId`
+- `GET {root}/forms`, unauthenticated when `publicForms` is `true`
 - `POST {root}/resources` and `GET {root}/resources`
-- `GET {root}/resources/{uid}` (including `?refresh=true`),
+- `GET {root}/resources/{uid}` including `?refresh=true`,
   `PUT {root}/resources/{uid}`, and `DELETE {root}/resources/{uid}`
 - `GET {root}/operations` and `GET {root}/operations/{id}`
 
-Discovery uses flat top-level fields (`api: "takoform.com/v1"`, `baseUrl`,
+Discovery uses flat top-level fields: `api: "takoform.com/v1"`, `baseUrl`,
 optional `name`, optional `documentation`, `authentication`, `publicForms`,
-`login`, `privateInputs`, optional `settlement`, `extensions` map, and `limits`
-with optional `operationTimeoutSeconds`). Unknown routes, including `/login*`
+`login`, `privateInputs`, optional `settlement`, an `extensions` map, and
+`limits` with optional `operationTimeoutSeconds`. Unknown routes, including `/login*`
 when `Discovery.login` is `false` or Settlement routes when
 `Discovery.settlement` is absent, return `404 not-found`. Unknown top-level
 request members or unknown or repeated query parameters return
@@ -52,31 +52,51 @@ Serve every route over HTTPS per RFC 9325, unless bound only to local loopback
 configured for local loopback `http`. Loopback `http` Hosts and Hosts with
 `authentication.schemes: []` must validate `Host` against `baseUrl`'s authority
 (`400 invalid-request`) and reject cross-origin browser requests (`Origin`
-outside an allowlist, `Sec-Fetch-Site: cross-site` unless paired with an
-allowlisted `Origin`, or repeated `Sec-Fetch-Site` headers) with
-`403 forbidden` before reading any body. Send `Cache-Control: no-store` on
-every response except `GET /.well-known/takoform`, public `GET {root}/forms`,
-and routes declared public by an enabled profile such as public
-`GET {root}/offerings`.
+outside an allowlist, repeated or combined `Origin` headers,
+`Sec-Fetch-Site: cross-site` unless paired with an allowlisted `Origin`, or
+repeated `Sec-Fetch-Site` headers) with `403 forbidden` before reading any
+body. Authenticate API routes through HTTP `Authorization` credentials instead
+of ambient browser cookies, and send `Cache-Control: no-store` on every
+response except `GET /.well-known/takoform`, public `GET {root}/forms`, and
+routes declared public by an enabled profile such as public
+`GET {root}/offerings` and `GET {root}/offerings/{id}/revisions/{revision}`.
+
+Hosts supporting browser Clients may handle CORS preflight `OPTIONS` requests
+carrying `Origin` and `Access-Control-Request-Method` without authentication
+and without target lookup so preflight never discloses target existence. Return
+`204` for permitted origins, never reflect arbitrary origins with
+`Access-Control-Allow-Credentials: true`, allow `Authorization`,
+`Content-Type`, `Idempotency-Key`, `Expected-Generation`, and
+`Payment-Credential` when used, and send
+`Access-Control-Expose-Headers: Retry-After` alongside CORS headers on
+discovery, public catalogs, and error responses.
 
 Accept `Content-Type: application/json` with an optional case-insensitive
-`charset=utf-8` parameter on requests carrying a body, returning HTTP `415` for
-other media types and HTTP `413` for bodies exceeding `limits.maxRequestBytes`.
-Reject a body on bodyless routes and a missing body on body-requiring routes
-with `400 invalid-request`. Parse UTF-8 JSON with your standard library, reject
-malformed JSON or non-object roots with `400 invalid-request`, and drive
+`charset=utf-8` parameter on Core routes carrying a body, returning HTTP `415`
+for other media types and HTTP `413` for bodies exceeding
+`limits.maxRequestBytes`. Extensions that define additional HTTP routes must
+place them under `{root}/ext/...` and advertise them in `Discovery.extensions`;
+such routes may define binary or streaming media types and separate size
+limits, while transport and origin guards, `Cache-Control: no-store`, `{root}`
+credential scoping, and Principal isolation still apply to every route under
+`{root}`. Reject a body on bodyless routes and a missing body on body-requiring
+routes with `400 invalid-request`. Parse UTF-8 JSON with your standard library,
+reject malformed JSON or non-object roots with `400 invalid-request`, and drive
 request validation through authorization and execution plus idempotency checks
 from that same parsed object. Path parameters follow RFC 3986 UTF-8
-percent-decoding: configure standard HTTP routers and reverse proxies (such as
-`ServeMux`, `axum`, `FastAPI`, or `nginx`) so raw `..`, `%2F`/`%2f`, and
+percent-decoding: configure standard HTTP routers and reverse proxies such as
+`ServeMux`, `axum`, `FastAPI`, or `nginx` so raw `..`, `%2F`/`%2f`, and
 invalid percent-encodings like `%ZZ` are never normalized into a valid route
 and instead fail with `400 invalid-request`, or `404 not-found` if rejected
 before application routing. Query parameters follow standard `URLSearchParams`
-parsing.
+parsing. `Identifier` equality, including `Resource.name` uniqueness and filter
+matching, is case-sensitive exact match; protocol string sort keys `form`,
+`uid`, and `id` use unsigned ASCII and Unicode code-point order; invalid
+`?name=` or other typed filter syntax must fail with `400 invalid-request`.
 
 Validate plain headers directly without an RFC 9651 library:
 
-- `Idempotency-Key` matches `^[A-Za-z0-9._:-]{16,128}$` (no quotes) on every
+- `Idempotency-Key` matches `^[A-Za-z0-9._:-]{16,128}$` with no quotes on every
   state-changing route except `/login*`, and is ignored on read routes and
   `/login*`.
 - `Expected-Generation` matches `^[1-9][0-9]{0,14}$` on Resource `PUT`,
@@ -103,14 +123,13 @@ responses in `detail`.
 
 ## 3. Principal isolation and 4-route Direct Login
 
-The Principal is the single boundary for tenant isolation, Resource naming,
-references, and Settlement billing, covering Operations as well. Multi-tenant
-Hosts must isolate mutually untrusted Principals so one Principal cannot read
-or modify another Principal's Resources, Operations, login sessions, or
-Settlement records, and cannot reference or collide with them. Self-service
-Hosts must provide a programmatic onboarding path, recommended via
-`Discovery.login: true`, so Clients never need to visit a web console to
-manually mint API keys.
+The Principal is the single boundary for tenant isolation, naming, references,
+Operations, and Settlement billing. Multi-tenant Hosts must isolate mutually
+untrusted Principals so one Principal cannot read or modify another Principal's
+Resources, Operations, login sessions, or Settlement records, and cannot
+reference or collide with them. Self-service Hosts must provide a programmatic
+onboarding path, recommended via `Discovery.login: true`, so Clients never need
+to visit a web console to manually mint API keys.
 
 When `Discovery.login` is `true`, include `"Bearer"` in
 `authentication.schemes`, send `Cache-Control: no-store` on all four routes
@@ -128,8 +147,9 @@ permission matrices. See [Direct login](/spec/v1/http#32-direct-login):
   `verificationUrl` on `baseUrl`'s exact origin over `https`, or loopback
   `http` only on loopback `baseUrl`, with no userinfo, no control characters,
   and no dot segments; that confirmation route may then redirect the browser to
-  an identity provider. Authenticate the user, rate-limit `userCode` entry
-  separately from `/poll`, display `clientName`, require CSRF-protected user
+  an identity provider. Send `Content-Security-Policy: frame-ancestors 'none'`
+  on `verificationUrl`, authenticate the user, rate-limit `userCode` entry and
+  anonymous `/login` initiation separately from `/poll`, display `clientName`, require CSRF-protected user
   confirmation matching `userCode` without auto-approving on `GET`, allow
   denial, and optionally handle first-time signup, account recovery, or
   organization choice. Local or Host-verified instant login may return `200`
@@ -165,73 +185,101 @@ credentials.
 Commit Resource mutations, Operation creation, and `Idempotency-Key`
 registration in one durable transaction before changing the execution target.
 
-- `Resource.form` is immutable. Reject `PUT` when `FormSupport.update` is
-  `false`, when an immutable `spec` member changes, or when `spec` violates the
-  Form with `422 invalid-spec`.
+- `Resource.form` is immutable, and delisting a Form from `GET {root}/forms`
+  stops new creation while preserving lifecycle operations and exit obligations
+  for existing live Resources. Accept any valid `Identifier` for `Resource.name`
+  without rejecting valid names over execution-target limits. Reject `PUT` when
+  `FormSupport.update` is `false`, when an immutable `spec` member changes, or
+  when `spec` violates the Form with `422 invalid-spec`.
 - Safe no-op `PUT`: when `phase` is `idle`, `confirmed` is non-null, normalized
   `request.spec` equals `confirmed.spec`, `privateInputs` is absent, `force` is
-  not `true`, and profile preconditions succeed with no profile change, return
-  `204 No Content` with no new generation, no Operation, and `$0` charge
-  (registering `Idempotency-Key` to replay `204`).
+  not `true`, `extensions` is absent or requests no extension change, and
+  profile preconditions succeed with no profile change, return `204 No Content`
+  with no new generation, no Operation, and `$0` charge, registering
+  `Idempotency-Key` to replay `204`.
+- If a managed entity is already absent in the execution target, `DELETE` must
+  treat target cleanup as satisfied and succeed so Resources converge after
+  out-of-band deletions.
 - `GET {root}/resources/{uid}?refresh=true` reads live execution-target state
   without mutating it or creating an Operation, and without touching holds or
   billing usage. Reject with `409 resource-busy` carrying `operationId` while
   `pending` or `deleting` and `503 temporarily-unavailable` if the target is
   unreachable; fence stale reads against newer confirmed data.
 - `GET {root}/resources` supports `name`, `clientReference`, `form`,
-  `interface`, `phase`, `references`, and (when Settlement is enabled)
-  `allowanceId`, filtering out unreadable items before paginating.
-- `GET {root}/operations` lists readable Operations most recent first
-  (`createdAt` descending, ties by `id` descending) with optional `resourceUid`
-  and `status` filters, preserving read authorization after Resource deletion.
+  `interface`, `phase`, `references`, and when Settlement is enabled
+  `allowanceId`, filtering out unreadable items before paginating as live
+  keyset traversals.
+- `GET {root}/operations` lists readable Operations ordered by `createdAt`
+  descending and ties by `id` descending, with optional `resourceUid`,
+  `status`, and `clientReference` filters, preserving read authorization after
+  Resource deletion.
 - Enforce the four Operation safety invariants: never report `effect: "none"`
   unless the target was proven untouched; reload interrupted or uncertain
   Operations as `status: "pending"`, `reconciling: true`, `effect: "unknown"`;
-  allow at most one non-terminal Operation per `uid` (`409 resource-busy`); and
-  atomically commit `confirmed`, `observed`, `output`, `observedAt`, staged
+  allow at most one non-terminal Operation per `uid` with `409 resource-busy`;
+  and atomically commit `confirmed`, `observed`, `output`, `observedAt`, staged
   `privateInputs`, `phase: "idle"`, and `lastError: null` on success, or
   `status: "failed"`, `effect`, `error`, `phase: "error"`, and
   `Resource.lastError` on failure. Fence and fail stuck Operations permanently
-  when `limits.operationTimeoutSeconds` expires.
+  when `limits.operationTimeoutSeconds` expires. Count `pending` and `error`
+  Resources in Principal admission quotas while reserving headroom for replay,
+  reconciliation, and free `DELETE`.
 - Validate every `{ "resourceUid": Identifier }` reference in normalized `spec`
   for live readability and `reference` permission (`422 reference-not-found`),
   any declared mutating target permission (`403 forbidden`), static Form or
   Interface match and acyclicity (`422 invalid-spec`), and confirmed
   non-deleting readiness (`409 dependency-conflict` or `409 resource-busy`).
-  Keep live reference locks for `confirmed.spec`, `Resource.spec`, and any
-  unresolved references from a prior failed action (`effect: "partial"` or
-  `"unknown"`) until target reconciliation or a succeeded action proves the
-  target no longer uses them. Serialize reference updates against concurrent
-  deletions per Principal.
+  Keep live reference locks for `confirmed.spec`, `Resource.spec` while `phase`
+  is `pending` or `deleting`, and unresolved references from a prior failed
+  action with `effect: "partial"` or `"unknown"` until target reconciliation or
+  a succeeded action proves the target no longer uses them. When `phase` is
+  `error` with `effect: "none"` and execution is fenced, unconfirmed references
+  in `Resource.spec` must release deterministically. Serialize reference updates
+  against concurrent deletions per Principal.
 - Exclude `privateInputs` from Resources, Operations, problem responses, and
   logs. Stage `PUT` secret replacements until success, distinguish omitted
-  `privateInputs` from `{}` in idempotency checks, and store only a keyed
-  `HMAC-SHA-256` digest over deterministic JSON using a Host-held secret stored
-  outside the idempotency table. Retain registered keys and resulting
-  Operations for at least `limits.replayWindowSeconds` after completion.
+  `privateInputs` from `{}` in idempotency checks, and store only a versioned
+  keyed `HMAC-SHA-256` digest over deterministic JSON using a Host-held secret
+  stored outside the idempotency table so keys rotate without breaking retained
+  records while destroying a compromised key fails verification with
+  `409 idempotency-conflict`. Retain registered keys and resulting Operations
+  for at least `limits.replayWindowSeconds` after completion. To satisfy
+  data-protection erasure rules alongside replay or statutory billing retention,
+  keep display and identity profiles separate from opaque identifiers in replay
+  and usage records, store comparison digests instead of raw request bodies
+  where sufficient, and warn users not to place personal data in immutable
+  `Resource.name` or `clientReference` values.
 
-## 5. Implement the 9 Settlement routes
+## 5. Implement the 10 Settlement routes
 
-Add commercial billing by advertising `Discovery.settlement` (`publicOfferings`,
-`taxMode`, `termsUrl`, `reconcileLimitSeconds`, `usageDelayLimitSeconds`, and
-`paymentMethods`) and implementing the nine Settlement routes under
-[Settlement Profile](/spec/v1/settlement). Perform all monetary math in exact
-decimal or rational arithmetic using plain `DecimalAmount` strings (up to 8
-decimal places), never binary floating-point.
+Add commercial billing by advertising `Discovery.settlement` with
+`publicOfferings`, `taxMode`, `termsUrl`, `reconcileLimitSeconds`,
+`usageDelayLimitSeconds`, and `paymentMethods`, and implementing the ten
+Settlement routes under [Settlement Profile](/spec/v1/settlement). Perform all
+monetary math in exact decimal or rational arithmetic using plain
+`DecimalAmount` strings of up to 8 decimal places, never binary floating-point.
 
 ### Offerings and billing summary
 
-- Serve `GET {root}/offerings` (public when `publicOfferings` is `true`,
-  filterable by `form`, `interface`, `asset`, and `pricing`). Keep every
-  published `(id, revision)` immutable, prohibit `delete` action prices, allow
-  `pricing: "free"` Offerings to create without an Allowance, and set
-  `exitGraceSeconds` to at least `86400` seconds on public data-bearing Forms.
+- Serve active revisions at `GET {root}/offerings`, filterable by `form`,
+  `interface`, `asset`, and `pricing`, plus immutable revision lookup at
+  `GET {root}/offerings/{id}/revisions/{revision}`; both routes are public when
+  `publicOfferings` is `true`. Keep every published `(id, revision)` immutable
+  and readable while active or referenced by any live Resource or retained
+  Allowance or `UsageRecord`. Declare `billingPrecision` from `0` to `8` for
+  upward prorated interval rounding, allow `acceptedMethods: []` only on
+  `"free"` Offerings while an omitted field accepts every method matching
+  `asset`, prohibit `delete` action prices, allow `pricing: "free"` Offerings
+  to create without an Allowance, and set `exitGraceSeconds` to at least
+  `86400` seconds on public data-bearing Forms.
 - Serve `GET {root}/billing/summary` returning per-currency `estimatedSpend`
-  and `billedSpend` scoped to `[periodStart, periodEnd)`, `availableBalance`,
-  `activeAllowances`, and `latestReceipts` carrying `subtotal`, `taxAmount`,
-  `total`, and `url`. Receipt URLs follow safe browser URL syntax and may point
-  to external HTTPS receipt origins. Omit currencies the caller cannot view or
-  return `403 forbidden`.
+  and `billedSpend` scoped to `[periodStart, periodEnd)`, `availableBalance`
+  reflecting headroom across active Allowances on this Host,
+  `activeAllowances`, and `latestReceipts` carrying `kind` set to `funding`,
+  `invoice`, or `credit_note`, plus `subtotal`, `taxAmount`, `total`, and
+  `url`. Receipt URLs follow safe browser URL syntax and may point to external
+  HTTPS receipt origins. Omit currencies the caller cannot view or return
+  `403 forbidden`.
 
 ### Allowances, ongoing billing, and crash safety
 
@@ -256,9 +304,13 @@ decimal places), never binary floating-point.
   `chargedAmount - billedAmount` on your regular billing cycle without closing
   the Allowance or disrupting Resources, updating `billedAmount`, `receiptUrl`,
   and `/billing/summary`.
-- Return `200` on synchronous confirmation, `202` with `Retry-After` and
-  `nextAction` on interactive checkout, or `402 payment-failed` on immediate
-  rail decline without registering `Idempotency-Key`. A `redirect`
+- Return `200` on synchronous confirmation, `202` with `Retry-After` on
+  asynchronous or interactive checkout (`nextAction: null` when server-side
+  confirmation finishes without human action, or non-null `nextAction` when
+  external or human action is required), or `402 payment-failed` on immediate
+  rail decline without registering `Idempotency-Key`. On idempotent replay of
+  an accepted async `/fund` top-up, return `202` while pending, `200` if
+  confirmed, and `402 payment-failed` if that attempt failed. A `redirect`
   `nextAction.url` uses safe browser URL syntax and may point to an external
   HTTPS checkout origin. Durably bind each asynchronous checkout or top-up to
   one unique attempt identity covering `Principal`, `Allowance`, attempt ID,
@@ -300,33 +352,44 @@ decimal places), never binary floating-point.
 - Serve `POST {root}/resources/{uid}/billing` on all Forms, including
   `update: false`, requiring `Idempotency-Key` and `Expected-Generation`.
   Support switches to another Allowance, a newer Offering revision, or an
-  unbound `"free"` Offering with `allowanceId: null`; cut off metered accrual
-  on the prior Allowance at the switch timestamp, atomically update
-  `Resource.settlement`, increment `generation`, clear `exitDeadline`, resume
-  `paused: false`, and return `200` with the updated `Resource`.
+  unbound `"free"` Offering with `allowanceId: null`. When `offering` is omitted
+  or repeats the Resource's already-bound `(id, revision)`, reuse that bound
+  Offering snapshot even if the revision was retired so rotating Allowances
+  never fails on retired Offerings. Cut off metered accrual on the prior
+  Allowance at the switch timestamp, atomically update `Resource.settlement`,
+  increment `generation`, clear `exitDeadline`, resume `paused: false`, and
+  return `200` with the updated `Resource`.
 - Serve append-only `GET {root}/allowances/{id}/usage` ordered chronologically
-  and filterable by `resourceUid`, summing to `chargedAmount`. Deduplicate
-  metered inputs via durable measurement identity or a monotonic cursor so each
-  measurement contributes at most once, attribute every `[periodStart, periodEnd)`
-  interval to the Allowance and Offering revision active during that interval
-  by splitting or rejecting intervals crossing a `/billing` switch, and
-  preserve the earliest accepted `DELETE` cutoff across retried deletes. Only a
-  succeeded recovery `PUT` clears that stopped cutoff, while retaining history
-  to reject late readings from the stopped interval. Truncate positive metered
-  charges exceeding `availableAmount`, absorb the excess, and move an `active`
-  Allowance to `exhausted` with `stoppedAt = now`.
+  and filterable by `resourceUid`, `from` (`recordedAt >= from`), and `to`
+  (`recordedAt < to`; fail invalid syntax or `from > to` with `400`), summing
+  to `chargedAmount`. Deduplicate metered inputs via durable measurement
+  identity or a monotonic cursor so each measurement contributes at most once,
+  attribute every `[periodStart, periodEnd)` interval to the Allowance and
+  Offering revision active during that interval by splitting or rejecting
+  intervals crossing a `/billing` switch, and preserve the earliest accepted
+  `DELETE` cutoff across retried deletes. Only a succeeded recovery `PUT`
+  clears that stopped cutoff, while retaining history to reject late readings
+  from the stopped interval. Truncate positive metered charges exceeding
+  `availableAmount`, absorb the excess, and move an `active` Allowance to
+  `exhausted` with `stoppedAt = now`.
 - On `exhausted`, `closing`, or `closed` Allowances, expose the effective exit
   deadline directly in `Resource.settlement.exitDeadline`: at least
   `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds` for Resources confirmed
   before `stoppedAt` or whose pre-`stoppedAt` `create` later confirms, extended
   across `exhausted`, `closing`, and `closed` whenever an in-flight non-delete
-  Operation blocks `/billing` or `?refresh=true`. Unconfirmed Resources with no
-  pre-`stoppedAt` `create` receive no exit grace. Keep `GET`, including
-  `?refresh=true` once idle, Form data export, `/billing` switches, and free
-  `DELETE` open until `exitDeadline`. Where a Form permits pausing active
-  compute after `stoppedAt`, set `paused: true` and resume `paused: false` on
+  Operation blocks `/billing` or `?refresh=true`, and extended whenever Host
+  unavailability or throughput limits prevent a timely authorized export from
+  finishing. Unconfirmed Resources with no pre-`stoppedAt` `create` receive no
+  exit grace. Keep `GET`, including `?refresh=true` once idle, Form data
+  export, `/billing` switches, and free `DELETE` open until `exitDeadline`.
+  Where a Form permits pausing active compute after `stoppedAt`, set
+  `paused: true` and resume a billing-imposed pause (`paused: false`) on
   reactivation via `/fund` or switching to an active Allowance or unbound
-  `"free"` Offering via `/billing`.
+  `"free"` Offering via `/billing`. A Host may restrict affected actions only
+  as necessary for a binding legal obligation or evidenced ongoing abuse;
+  funding recovery clears only billing pauses, lawful export and unaffected
+  Resources stay open, and a payment dispute alone never authorizes early
+  destruction.
 
 ## 6. Test against the conformance suite
 

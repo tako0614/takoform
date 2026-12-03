@@ -2,8 +2,8 @@
 const entries = [
   { path: "/", label: "Overview", text: "What Takoform v1 is and how Forms, Interfaces, Meters, Hosts, and Clients work together." },
   { path: "/spec/v1/", label: "Specification (takoform.com/v1)", text: "Normative Core HTTP API, optional Settlement Profile, and Authoring rules." },
-  { path: "/start/", label: "Getting started", text: "Walk through discovery, resource lifecycle, observation, and optional HTTP 402 settlement." },
-  { path: "/conformance/", label: "Conformance probe", text: "Run black-box conformance and two-Host migration tests." },
+  { path: "/start/", label: "Getting started", text: "Walk through discovery, direct login, Resource management, optional Settlement billing, and leaving a Host." },
+  { path: "/conformance/", label: "Conformance probe", text: "Run the black-box Core and Settlement conformance probe, crash-recovery suite, and requirement coverage report." },
 ];
 
 function openSearch() {
