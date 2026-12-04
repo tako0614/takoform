@@ -216,7 +216,10 @@ describe("Probe Self-Verification", () => {
     expect(isExactUrl("https://FORMS.publisher.example/kv/1.0.0")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example:443/kv/1.0.0")).toBe(false);
     expect(isExactUrl("https://127.0.0.1/kv/1.0.0")).toBe(false);
-    expect(isExactUrl("https://forms.publisher.example/kv/")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example/kv/")).toBe(true);
+    expect(isExactUrl("https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example/kv//")).toBe(false);
+    expect("https://forms.publisher.example/kv" === "https://forms.publisher.example/kv/").toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv/%2e%2e/x")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv?a=1")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv#frag")).toBe(false);

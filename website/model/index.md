@@ -77,9 +77,10 @@ Forms, Interfaces, Meters, `ExactUrl` Payment Methods, and protocol extensions
 or problem types are named by exact HTTPS URLs (`ExactUrl`, max 2048 octets):
 lowercase `https`, lowercase ASCII DNS host with no IPv4 or IPv6 literal
 including numeric or hex forms, no userinfo, no `:443`, and no trailing dot,
-path starting with `/` without empty segments (`//`), `.` or `..` segments
-including `%2e` or `%2E`, or trailing `/` unless `/` (valid RFC 3986 path
-characters like `@` are allowed in path segments), and no query or fragment.
+path starting with `/` without empty segments (`//`) or `.`/`..` segments
+including `%2e` or `%2E` (a single trailing `/` is permitted and valid RFC 3986
+path characters like `@` are allowed in path segments), and no query or
+fragment.
 
 Comparison is character for character. Any normative change requires a new
 exact URL. Hosts never fetch any contract `ExactUrl` over the network to handle

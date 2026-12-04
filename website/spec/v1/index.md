@@ -177,10 +177,12 @@ An `ExactUrl` MUST satisfy:
   length at most 253 characters (no uppercase letters, no IPv4/IPv6 literal
   including integer or hex numeric host forms, no userinfo, no default port
   `:443`, no trailing `.`);
-- path begins with `/`, has no empty segments (`//`), has no `.` or `..`
-  segments (including percent-encoded `%2e`/`%2E` forms), contains only valid
-  UTF-8 when percent-decoded, and has no trailing `/` unless the path is `/`
-  (valid [RFC3986] path characters such as `@` are permitted in path segments);
+- path begins with `/`, has no empty interior segments (`//`), has no `.` or `..`
+  segments (including percent-encoded `%2e`/`%2E` forms), and contains only valid
+  UTF-8 when percent-decoded (a single trailing `/` is permitted for
+  directory-style documentation URLs, and valid [RFC3986] path characters such
+  as `@` are permitted in path segments; because comparison is exact character
+  for character, `/a` and `/a/` are distinct `ExactUrl` values);
 - no query component (`?`) and no fragment component (`#`);
 - total length at most 2048 octets.
 

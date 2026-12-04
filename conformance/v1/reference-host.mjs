@@ -592,10 +592,11 @@ function isValidExactUrl(s) {
     return false;
   }
 
-  if (pathname.length > 1 && pathname.endsWith("/")) return false;
-  const segs = pathname.slice(1).split("/");
+  if (pathname.includes("//")) return false;
+  const trimmedPath = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  const segs = trimmedPath === "/" ? [] : trimmedPath.slice(1).split("/");
   for (const seg of segs) {
-    if (pathname.length > 1 && seg === "") return false;
+    if (seg === "") return false;
     if (/^(?:\.|%2e){1,2}$/i.test(seg)) return false;
     if (!RFC3986_SEGMENT_RE.test(seg)) return false;
     try {

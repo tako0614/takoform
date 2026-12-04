@@ -181,10 +181,11 @@ export function isExactUrl(v) {
   if (/^[0-9]+$/.test(lastLabel) || /^0x[0-9a-f]+$/i.test(lastLabel)) return false;
   if (!parts.path.startsWith("/")) return false;
   if (parts.path.includes("//")) return false; // no empty path segments
-  if (parts.path.length > 1 && parts.path.endsWith("/")) return false;
   if (hasDotPathSegment(parts.path)) return false;
-  // Validate RFC 3986 path segment characters (pchar including '@', ':', sub-delims, pct-encoded valid UTF-8)
-  const segs = parts.path === "/" ? [] : parts.path.slice(1).split("/");
+  // Validate RFC 3986 path segment characters (pchar including '@', ':', sub-delims, pct-encoded valid UTF-8).
+  // A single trailing '/' is permitted for directory-style documentation URLs; '/a' and '/a/' remain distinct ExactUrls.
+  const trimmedPath = parts.path.length > 1 && parts.path.endsWith("/") ? parts.path.slice(0, -1) : parts.path;
+  const segs = trimmedPath === "/" ? [] : trimmedPath.slice(1).split("/");
   for (const seg of segs) {
     if (seg.length === 0) return false;
     if (!/^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+$/.test(seg)) return false;
