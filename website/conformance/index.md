@@ -91,19 +91,22 @@ Allowance and resource tests cover standing Allowances with
 `windowSeconds: null`, timed Allowances, and zero-cap Allowances with
 `maxAmount: "0"` scoped to the Principal. Funding tests exercise synchronous
 `200`, async `202` with `nextAction: null` or `{ kind: "redirect", url }`,
-immediate `402 payment-failed` declines plus `402` replay on failed async
-`/fund`, ongoing periodic billing with `billedAmount` and `receiptUrl`,
-`POST {root}/allowances/{id}/fund` top-ups and reactivation, and
-`POST {root}/allowances/{id}/close`. Further checks cover `pricing: "free"`
-Offerings without an Allowance, `UpdateResource.settlement.expectedOffering`
-compare-and-swap returning `409 offering-changed`, atomic
-`POST {root}/resources/{uid}/billing` switching on all Forms including
-retaining retired Offerings when rotating Allowances, `heldAmount` reservations
-releasing at `$0` on failed Operations or past `reconcileLimitSeconds`,
-append-only `GET {root}/allowances/{id}/usage` filtering by `resourceUid`,
-`from`, and `to`, visible `Resource.settlement.exitDeadline` including
-Host-throttled export extensions, `paused` compute resume, and always-free
-`DELETE`.
+immediate `402 payment-failed` declines plus `402` replay on failed async open
+or `/fund`, ongoing periodic billing with `billedAmount` and `receiptUrl`,
+`POST {root}/allowances/{id}/fund` top-ups including `409` on retired Payment
+Methods and reactivation, and `POST {root}/allowances/{id}/close`. Further
+checks cover `pricing: "free"` Offerings without an Allowance, pre-Settlement
+unbound Resource grandfathering, retired-Offering `409 offering-changed` on new
+bindings, atomic `POST {root}/resources/{uid}/billing` switching on all Forms
+that increments `generation` to guard concurrent `PUT`s via
+`Expected-Generation` and retains retired Offerings when rotating Allowances,
+`heldAmount` reservations releasing at `$0` on failed Operations or past
+`reconcileLimitSeconds`, boundary-partitioned append-only
+`GET {root}/allowances/{id}/usage` filtering by `resourceUid`, `from`, and
+`to`, `exhausted` transitions requiring `availableAmount == "0"` and
+`heldAmount == "0"`, visible `Resource.settlement.exitDeadline` set to `null`
+while unconfirmed and extended on Host-throttled export, `paused` compute
+resume, and always-free `DELETE`.
 
 ## Probe your own Host
 

@@ -33,7 +33,7 @@ export const PROTOCOL_VERSION = "takoform.com/v1";
 export const PROBLEM_PREFIX = "https://takoform.com/v1/problems/";
 
 const DECIMAL_SCALE = 100_000_000n; // 10^8 exact scale for DecimalAmount (<= 8 fractional digits)
-const DECIMAL_RE = /^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$/;
+const DECIMAL_RE = /^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$/;
 const MAX_ALLOWANCE_CEILING_SCALED = 999_999_999_999_999_999_9999_9999n; // 999999999999999999.99999999 (18 int digits)
 const ISO4217_RE = /^[A-Z]{3}$/;
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -177,6 +177,8 @@ export function isExactUrl(v) {
     if (label.length < 1 || label.length > 63) return false;
     if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
   }
+  const lastLabel = dnsLabels[dnsLabels.length - 1];
+  if (/^[0-9]+$/.test(lastLabel) || /^0x[0-9a-f]+$/i.test(lastLabel)) return false;
   if (!parts.path.startsWith("/")) return false;
   if (parts.path.includes("//")) return false; // no empty path segments
   if (parts.path.length > 1 && parts.path.endsWith("/")) return false;
@@ -194,6 +196,7 @@ export function isExactUrl(v) {
   }
   try {
     const u = new URL(v);
+    if (IPV4_RE.test(u.hostname)) return false;
     return u.protocol === "https:" && !u.username && !u.password;
   } catch {
     return false;
@@ -216,7 +219,7 @@ export function isBaseUrl(v, { allowLocalHttp = false, expectedOrigin = null } =
   if (!parts) return false;
   if (parts.query !== "" || parts.fragment !== "") return false;
   if (!parts.authority || parts.authority.includes("@")) return false;
-  if (parts.path.endsWith("/") || parts.path.includes("//")) return false;
+  if (parts.path.endsWith("/")) return false;
   if (parts.path.length > 0 && hasDotPathSegment(parts.path)) return false;
 
   let u;
@@ -284,21 +287,21 @@ export function isVerificationUrl(v, { baseUrl } = {}) {
 }
 
 /**
- * Hosted payment redirect URL validator (settlement.md §3.1, §4.2).
- * Validates safe browser URL syntax (no fragment) while allowing external HTTPS checkout origins.
+ * Hosted payment redirect URL validator (README.md §3 SafeBrowserUrl, settlement.md §3.1, §4.2).
+ * Validates SafeBrowserUrl syntax (# fragments permitted) while allowing external HTTPS checkout origins.
  */
 export function isRedirectUrl(v, { baseUrl } = {}) {
   const baseIsHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp, allowFragment: false });
+  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp });
 }
 
 /**
- * Receipt/invoice URL validator (settlement.md §3.1, §3.3).
- * Validates safe browser URL syntax (no fragment) while allowing external HTTPS receipt origins.
+ * Receipt/invoice URL validator (README.md §3 SafeBrowserUrl, settlement.md §3.1, §3.3).
+ * Validates SafeBrowserUrl syntax (# fragments permitted) while allowing external HTTPS receipt origins.
  */
 export function isReceiptUrl(v, { baseUrl } = {}) {
   const baseIsHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
-  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp, allowFragment: false });
+  return isSafeHttpUrl(v, { allowLocalHttp: baseIsHttp });
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +573,12 @@ export function assertResourceInvariants(r, { settlementEnabled = false } = {}) 
   assert(isTimestamp(r.createdAt), `Resource.createdAt invalid: ${JSON.stringify(r.createdAt)}`);
   if (r.settlement !== undefined) {
     assertResourceSettlementInvariants(r.settlement);
+    if (r.confirmed === null) {
+      assert(
+        r.settlement.exitDeadline === null,
+        `Unconfirmed Resource (confirmed: null) must have exitDeadline: null (got ${JSON.stringify(r.settlement.exitDeadline)})`
+      );
+    }
   } else if (settlementEnabled) {
     // Settlement Hosts may omit Resource.settlement only on non-settlement resources
   }
@@ -644,7 +653,7 @@ export function assertSettlementDiscoveryInvariants(s, { baseUrl } = {}) {
   assert(s.taxMode === "exclusive" || s.taxMode === "inclusive", `settlement.taxMode invalid: ${JSON.stringify(s.taxMode)}`);
   const allowLocalHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
   assert(
-    isSafeHttpUrl(s.termsUrl, { allowLocalHttp, allowFragment: false }),
+    isSafeHttpUrl(s.termsUrl, { allowLocalHttp }),
     `settlement.termsUrl invalid: ${JSON.stringify(s.termsUrl)}`
   );
   assert(isInteger(s.reconcileLimitSeconds) && s.reconcileLimitSeconds >= 1, "reconcileLimitSeconds >= 1");
@@ -743,32 +752,30 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null,
     }
   }
   assert(isInteger(o.exitGraceSeconds) && o.exitGraceSeconds >= 1, "Offering.exitGraceSeconds >= 1");
-  if (o.acceptedMethods !== undefined) {
+  assert(
+    Array.isArray(o.acceptedMethods) && o.acceptedMethods.every((m) => isExactUrl(m)),
+    "Offering.acceptedMethods is required and must be ExactUrl[]"
+  );
+  if (o.acceptedMethods.length === 0) {
     assert(
-      Array.isArray(o.acceptedMethods) && o.acceptedMethods.every((m) => isExactUrl(m)),
-      "Offering.acceptedMethods must be ExactUrl[]"
+      o.pricing === "free",
+      `Offering.acceptedMethods may be [] only when pricing is "free" (got pricing=${JSON.stringify(o.pricing)})`
     );
-    if (o.acceptedMethods.length === 0) {
+  }
+  const seenAccepted = new Set();
+  for (const meth of o.acceptedMethods) {
+    assert(!seenAccepted.has(meth), `Duplicate method in Offering.acceptedMethods: ${meth}`);
+    seenAccepted.add(meth);
+    if (Array.isArray(paymentMethods)) {
       assert(
-        o.pricing === "free",
-        `Offering.acceptedMethods may be [] only when pricing is "free" (got pricing=${JSON.stringify(o.pricing)})`
+        paymentMethods.some((pm) => pm.method === meth && pm.asset === o.asset),
+        `Offering.acceptedMethods entry ${JSON.stringify(meth)} is not advertised in Discovery.settlement.paymentMethods for asset ${JSON.stringify(o.asset)}`
       );
-    }
-    const seenAccepted = new Set();
-    for (const meth of o.acceptedMethods) {
-      assert(!seenAccepted.has(meth), `Duplicate method in Offering.acceptedMethods: ${meth}`);
-      seenAccepted.add(meth);
-      if (Array.isArray(paymentMethods)) {
-        assert(
-          paymentMethods.some((pm) => pm.method === meth && pm.asset === o.asset),
-          `Offering.acceptedMethods entry ${JSON.stringify(meth)} is not advertised in Discovery.settlement.paymentMethods for asset ${JSON.stringify(o.asset)}`
-        );
-      }
     }
   }
   const allowLocalHttp = typeof baseUrl === "string" && baseUrl.startsWith("http://");
   assert(
-    isSafeHttpUrl(o.termsUrl, { allowLocalHttp, allowFragment: false }),
+    isSafeHttpUrl(o.termsUrl, { allowLocalHttp }),
     `Offering.termsUrl invalid: ${JSON.stringify(o.termsUrl)}`
   );
 }
@@ -790,17 +797,13 @@ export function assertOfferingsSemanticallyEqual(expected, actual) {
       `Offering snapshot mismatch on immutable field "${field}": expected ${JSON.stringify(expected[field])}, got ${JSON.stringify(actual[field])}`
     );
   }
-  if (expected.acceptedMethods === undefined && actual.acceptedMethods === undefined) {
-    // both omitted
-  } else {
-    assert(
-      Array.isArray(expected.acceptedMethods) &&
-        Array.isArray(actual.acceptedMethods) &&
-        expected.acceptedMethods.length === actual.acceptedMethods.length &&
-        expected.acceptedMethods.every((m, idx) => m === actual.acceptedMethods[idx]),
-      `Offering snapshot mismatch on immutable field "acceptedMethods": expected ${JSON.stringify(expected.acceptedMethods)}, got ${JSON.stringify(actual.acceptedMethods)}`
-    );
-  }
+  assert(
+    Array.isArray(expected.acceptedMethods) &&
+      Array.isArray(actual.acceptedMethods) &&
+      expected.acceptedMethods.length === actual.acceptedMethods.length &&
+      expected.acceptedMethods.every((m, idx) => m === actual.acceptedMethods[idx]),
+    `Offering snapshot mismatch on immutable field "acceptedMethods": expected ${JSON.stringify(expected.acceptedMethods)}, got ${JSON.stringify(actual.acceptedMethods)}`
+  );
   assert(
     Array.isArray(expected.components) &&
       Array.isArray(actual.components) &&
@@ -1896,6 +1899,19 @@ export async function runCoreConformance(options = {}) {
           maxPages,
           maxPollDelayMs,
         });
+        if (ifaceForms.length === 0) {
+          const rRecheckForm = await client.req(`/forms?form=${encodeURIComponent(formWithIface.form)}`, {
+            noAuth: discovery.publicForms,
+          });
+          assert(
+            rRecheckForm.status === 200 && Array.isArray(rRecheckForm.json?.items),
+            `GET /forms?form=${formWithIface.form} recheck failed: ${rRecheckForm.status}`
+          );
+          assert(
+            !rRecheckForm.json.items.some((f) => f.form === formWithIface.form && f.interfaces.includes(iface)),
+            `GET /forms?interface=${iface} returned [] even though ${formWithIface.form} is still published with that interface`
+          );
+        }
         for (let i = 0; i < ifaceForms.length; i++) {
           assertFormSupportInvariants(ifaceForms[i], { discoveryPrivateInputs: discovery.privateInputs });
           assert(
@@ -3243,11 +3259,25 @@ export async function runSettlementConformance(options = {}) {
           );
           if (formWithIface) {
             const iface = formWithIface.interfaces[0];
+            const sampleForIface = offerings.find((o) => o.form === formWithIface.form);
             const ifaceOfferings = await listAllPages(client, `/offerings?interface=${encodeURIComponent(iface)}`, {
               token: discovery.settlement.publicOfferings ? null : token,
               maxPages,
               maxPollDelayMs,
             });
+            if (ifaceOfferings.length === 0 && sampleForIface) {
+              const rRecheckOff = await client.req(`/offerings?form=${encodeURIComponent(sampleForIface.form)}`, {
+                noAuth: discovery.settlement.publicOfferings,
+              });
+              assert(
+                rRecheckOff.status === 200 && Array.isArray(rRecheckOff.json?.items),
+                `GET /offerings?form=${sampleForIface.form} recheck failed: ${rRecheckOff.status}`
+              );
+              assert(
+                !rRecheckOff.json.items.some((o) => o.id === sampleForIface.id),
+                `GET /offerings?interface=${iface} returned [] even though Offering ${sampleForIface.id} (Form ${sampleForIface.form}) is still published`
+              );
+            }
             const formIfaceCache = new Map(catalogForms.map((f) => [f.form, f.interfaces]));
             for (let i = 0; i < ifaceOfferings.length; i++) {
               const o = ifaceOfferings[i];
@@ -3306,19 +3336,34 @@ export async function runSettlementConformance(options = {}) {
             ? { Authorization: "Bearer invalid-ignored-on-public-offerings" }
             : {},
         });
-        assert(
-          rRev.status === 200,
-          `GET /offerings/${sample.id}/revisions/${sample.revision} returned ${rRev.status}: ${rRev.text}`
-        );
-        if (!discovery.settlement.publicOfferings) {
-          assertNoStore(rRev, "private GET /offerings/{id}/revisions/{revision}");
+        if (rRev.status === 404) {
+          assertProblem(rRev, 404, `${PROBLEM_PREFIX}not-found`);
+          const rRecheckActive = await client.req(`/offerings?form=${encodeURIComponent(sample.form)}`, {
+            noAuth: discovery.settlement.publicOfferings,
+          });
+          assert(
+            rRecheckActive.status === 200 && Array.isArray(rRecheckActive.json?.items),
+            `GET /offerings?form=${sample.form} recheck failed: ${rRecheckActive.status}`
+          );
+          assert(
+            !rRecheckActive.json.items.some((o) => o.id === sample.id && o.revision === sample.revision),
+            `GET /offerings/${sample.id}/revisions/${sample.revision} returned 404 while that revision is still active`
+          );
+        } else {
+          assert(
+            rRev.status === 200,
+            `GET /offerings/${sample.id}/revisions/${sample.revision} returned ${rRev.status}: ${rRev.text}`
+          );
+          if (!discovery.settlement.publicOfferings) {
+            assertNoStore(rRev, "private GET /offerings/{id}/revisions/{revision}");
+          }
+          assertOfferingInvariants(rRev.json, {
+            baseUrl: discovery.baseUrl,
+            settlementTaxMode: discovery.settlement.taxMode,
+            paymentMethods: discovery.settlement.paymentMethods,
+          });
+          assertOfferingsSemanticallyEqual(sample, rRev.json);
         }
-        assertOfferingInvariants(rRev.json, {
-          baseUrl: discovery.baseUrl,
-          settlementTaxMode: discovery.settlement.taxMode,
-          paymentMethods: discovery.settlement.paymentMethods,
-        });
-        assertOfferingsSemanticallyEqual(sample, rRev.json);
 
         // Non-Identifier revision segment can never be published on any conforming Host -> MUST return 404 not-found!
         const rRevInvalid404 = await client.req(
@@ -3793,7 +3838,7 @@ export async function runSettlementConformance(options = {}) {
       rec.skip("settlement-async-next-action", ["SETT-ALW-02"], "No non-autonomous Payment Method advertised");
     }
 
-    // 6. Resource binding, omitted-settlement rejection, free Offerings, zero-cap included Offerings, expectedOffering CAS, /billing switch, Usage ledger, free DELETE
+    // 6. Resource binding, omitted-settlement rejection, free Offerings, zero-cap included Offerings, generation-guarded /billing switch, Usage ledger, free DELETE
     const targetFormUrl = fixtures?.form || FORM_KV;
     const useCustomSettlementFixture = Boolean(fixtures?.form && fixtures?.createSpec);
     const hasPricedTargetOffering = Boolean(
@@ -3999,26 +4044,24 @@ export async function runSettlementConformance(options = {}) {
             `Usage ledger sum (${formatDecimal(sumA)}) !== chargedAmount (${alwANow.chargedAmount})`
           );
 
-          // expectedOffering CAS checked BEFORE no-op 204!
-          const rWrongOff = await client.req(`/resources/${kvUid}`, {
+          // PUT takes no Settlement-specific request members (unknown top-level settlement -> 400 invalid-request);
+          // safe no-op PUT incurs $0 charge, and /billing increments Resource.generation guarding subsequent PUTs via Expected-Generation!
+          const rUnknownSettOnPut = await client.req(`/resources/${kvUid}`, {
             method: "PUT",
-            headers: { "Idempotency-Key": freshKey("cas-off"), "Expected-Generation": "1" },
+            headers: { "Idempotency-Key": freshKey("put-unk-sett"), "Expected-Generation": "1" },
             body: {
               spec: createSpec,
-              settlement: { expectedOffering: { id: targetOff.id, revision: "r-wrong-cas" } },
+              settlement: { offering: { id: targetOff.id, revision: targetOff.revision } },
             },
           });
-          assertProblem(rWrongOff, 409, `${PROBLEM_PREFIX}offering-changed`);
+          assertProblem(rUnknownSettOnPut, 400, `${PROBLEM_PREFIX}invalid-request`);
 
           const rMatchNoop = await client.req(`/resources/${kvUid}`, {
             method: "PUT",
             headers: { "Idempotency-Key": freshKey("noop-off"), "Expected-Generation": "1" },
-            body: {
-              spec: createSpec,
-              settlement: { expectedOffering: { id: targetOff.id, revision: targetOff.revision } },
-            },
+            body: { spec: createSpec },
           });
-          assert(rMatchNoop.status === 204, `Expected 204 no-op with matching expectedOffering, got ${rMatchNoop.status}`);
+          assert(rMatchNoop.status === 204, `Expected 204 no-op PUT, got ${rMatchNoop.status}`);
           const alwAAfterNoop = (await client.req(`/allowances/${alwA.id}`)).json;
           assert(
             parseDecimal(alwAAfterNoop.chargedAmount) === parseDecimal(alwANow.chargedAmount),
@@ -4045,6 +4088,14 @@ export async function runSettlementConformance(options = {}) {
           assertResourceInvariants(rSwitch.json, { settlementEnabled: true });
           assert(rSwitch.json.settlement.allowanceId === alwB.id, "Billing switch did not update allowanceId");
           assert(rSwitch.json.generation === 2, "POST /resources/{uid}/billing must increment generation to 2");
+
+          // Stale Expected-Generation: "1" after /billing switch MUST fail with 412 generation-mismatch
+          const rStaleAfterBilling = await client.req(`/resources/${kvUid}`, {
+            method: "PUT",
+            headers: { "Idempotency-Key": freshKey("put-post-bill-stale"), "Expected-Generation": "1" },
+            body: { spec: createSpec },
+          });
+          assertProblem(rStaleAfterBilling, 412, `${PROBLEM_PREFIX}generation-mismatch`);
 
           const rDel = await client.req(`/resources/${kvUid}`, {
             method: "DELETE",

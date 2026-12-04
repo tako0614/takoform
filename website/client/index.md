@@ -53,8 +53,9 @@ redirect URIs, console API keys, or per-session permission matrices via
    `LoginApproved` with a `Bearer` token and no polling needed.
 2. On `202` (`LoginPending`), validate `verificationUrl` before opening or
    displaying it: it must belong to `baseUrl`'s exact origin using `https` (or
-   loopback `http` only when `baseUrl` uses loopback `http`), with no userinfo,
-   no control characters, and no dot segments (the Host's confirmation route on
+   loopback `http` only when `baseUrl` uses loopback `http`), allowing `#`
+   fragments while rejecting userinfo along with ASCII control characters and
+   dot segments including `%2e` or `%2E` (the Host's confirmation route on
    `baseUrl`'s origin may then redirect your browser to an identity provider).
    Display `userCode` so the user can verify the login matches their device.
 3. Poll `POST {root}/login/{id}/poll` with `{ pollSecret }` in the JSON body
@@ -103,11 +104,13 @@ decimal or rational math instead of binary floating-point: each metered
 interval charges `"0"` when `quantity` or `unitPrice` is `"0"`, otherwise
 rounding `(quantity * unitPrice) / unitQuantity` upward via `ceil` once per
 Meter aggregation interval to `Offering.billingPrecision` decimal places from
-`0` to `8`.
+`0` to `8`. Each `/billing` switch or Allowance `stoppedAt` boundary partitions
+`[periodStart, periodEnd)` into disjoint active `(Allowance, Offering)`
+segments, and each active segment rounds independently.
 
 | Field | Why it matters |
 | --- | --- |
-| `Offering.pricing` and `acceptedMethods` | `"free"` needs no Allowance; `"included"` binds to a zero-cap (`maxAmount: "0"`) or active Allowance; `"metered"` draws from a funded Allowance. Omitted `acceptedMethods` allows every advertised method matching `asset`, while `[]` is permitted only on `"free"`. |
+| `Offering.pricing` and `acceptedMethods` | `"free"` needs no Allowance; `"included"` binds to a zero-cap (`maxAmount: "0"`) or active Allowance; `"metered"` draws from a funded Allowance. Every Offering declares an explicit `acceptedMethods` list of `ExactUrl` values, with `[]` permitted only on `"free"`. |
 | `Offering.billingPrecision`, `taxMode`, and `termsUrl` | Declares interval `ceil` decimal precision (`0..8`), whether prices exclude or include sales tax, VAT, or consumption tax, and links to commercial terms. |
 | `Offering.exitGraceSeconds` | Sets the minimum protection period after `Allowance.stoppedAt` for confirmed Resources (recommended at least `86400` seconds for data-bearing Forms). |
 | `PaymentMethodSupport.refundPolicy` | Discloses upfront whether unused prepaid funds refund as `"full"`, `"minus_rail_fee"`, `"credit_only"`, or `"none"`. |
@@ -174,13 +177,13 @@ billing without forced expiry.
   `GET {root}/allowances/{id}` retaining the last positive `Retry-After` with
   bounded jitter. Whenever external or human action is needed, including a 3DS2
   step-up even on an `autonomous: true` method, `nextAction` is non-null. Both
-  `nextAction.url` for `"redirect"` and `receiptUrl` must satisfy safe browser
-  URL syntax: `https`, or loopback `http` only when `baseUrl` uses loopback
-  `http`, without userinfo, control characters, or dot segments. Both URLs may
-  point to external HTTPS payment or receipt origins. Validate those URLs
-  before opening them with `noopener,noreferrer`, never send Host API
-  credentials to external origins, and poll `GET {root}/allowances/{id}` until
-  `active` or `closed`.
+  `nextAction.url` for `"redirect"` and `receiptUrl` must satisfy
+  `SafeBrowserUrl` syntax: `https`, or loopback `http` only when `baseUrl` uses
+  loopback `http`, allowing `#` fragments while rejecting userinfo along with
+  ASCII control characters and dot segments including `%2e` or `%2E`. Both URLs may point to
+  external HTTPS payment or receipt origins. Validate those URLs before opening
+  them with `noopener,noreferrer`, never send Host API credentials to external
+  origins, and poll `GET {root}/allowances/{id}` until `active` or `closed`.
 - `402 payment-failed` indicates an immediate rail decline with a human-readable
   `detail`; no `Idempotency-Key` was registered, so you may retry with another
   method.
@@ -192,21 +195,24 @@ Top up or extend an `active` or `exhausted` Allowance with
 `POST {root}/allowances/{id}/fund` carrying `{ addAmount?, extendSeconds? }`;
 omit `extendSeconds` on standing Allowances. Standing Allowances can top up
 repeatedly via `/fund` whenever `minAmount <= addAmount <= maxAmount` and
-`availableAmount + addAmount <= maxAmount`. On idempotent replay of an accepted
-asynchronous top-up, the Host returns `202` while pending, `200` if confirmed,
-and `402 payment-failed` if that top-up attempt failed. When a top-up confirms
-on an `exhausted` Allowance with sufficient `availableAmount`, the Allowance
-returns to `active`, clears `stoppedAt`, and resumes any billing-imposed
-compute pause.
+`availableAmount + addAmount <= maxAmount`, unless the Payment Method has been
+retired (`409 allowance-state-conflict` on `addAmount > 0`, while existing
+Allowances stay usable and closeable). On idempotent replay of an accepted
+asynchronous `POST /allowances` open or `/fund` top-up, the Host returns `202`
+while pending, `200` if confirmed, and `402 payment-failed` if that attempt
+failed. When a top-up confirms on an `exhausted` Allowance with sufficient
+`availableAmount`, the Allowance returns to `active`, clears `stoppedAt`, and
+resumes any billing-imposed compute pause.
 
 On a Settlement Host, `CreateResource.settlement` is always required on
 `POST {root}/resources` with `{ offering: { id, revision }, allowanceId? }`;
 omit `allowanceId` or set it to `null` only when `offering.pricing` is `"free"`.
-On `PUT`, pass optional `settlement: { expectedOffering }` so a concurrent
-billing change fails with `409 offering-changed` instead of charging an
-unexpected tariff. To switch a live Resource without downtime, including on
-`update: false` Forms, to another Allowance, a newer Offering revision, or an
-unbound `"free"` Offering with `allowanceId: null` or omitted, call
+`PUT` takes no Settlement-specific fields because
+`POST {root}/resources/{uid}/billing` increments `Resource.generation`, so
+`Expected-Generation` already guards concurrent updates against tariff changes.
+To switch a live Resource without downtime, including on `update: false` Forms,
+to another Allowance, a newer Offering revision, or an unbound `"free"`
+Offering with `allowanceId: null` or omitted, call
 `POST {root}/resources/{uid}/billing` with `Idempotency-Key`,
 `Expected-Generation`, and `{ allowanceId?, offering? }`. Omitting `offering`
 or naming the Resource's already-bound `(id, revision)` keeps that bound

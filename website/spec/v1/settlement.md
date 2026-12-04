@@ -60,20 +60,18 @@ open sets.
 - `AssetCode` is an uppercase three-letter [ISO4217] currency code
   (`^[A-Z]{3}$`, such as `"USD"`, `"JPY"`) or an `ExactUrl` for a non-ISO asset.
 - `DecimalAmount` is a non-negative base-10 decimal string matching
-  `^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$` (up to 55 integer digits and 8
-  fractional digits, max 64 characters, for example `"0"`, `"10.00"`,
-  `"0.000007"`), with no sign, no exponent, and no unnecessary leading zeros.
-  Individual Allowance spending ceilings (`PaymentMethodSupport.maxAmount`,
+  `^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$` (up to 26 integer digits and 8
+  fractional digits — 34 significant digits, compatible with IEEE `decimal128`,
+  `i128`, and SQL `DECIMAL(38,8)`, for example `"0"`, `"10.00"`, `"0.000007"`),
+  with no sign, no exponent, and no unnecessary leading zeros. Individual
+  Allowance spending ceilings (`PaymentMethodSupport.maxAmount`,
   `OpenAllowance.maxAmount`, `FundAllowance.addAmount`, and cumulative
   `Allowance.maxAmount`) MUST stay at or below 18 integer digits
-  (`999999999999999999.99999999`), guaranteeing that cumulative period totals,
-  multi-Allowance `BillingSummary` aggregates, and gross tax-inclusive totals
-  always remain representable within `DecimalAmount`. Hosts MUST perform all
-  monetary arithmetic in exact decimal or rational arithmetic, never binary
-  floating-point, and MUST reject `POST /allowances` or
-  `POST /allowances/{id}/fund` with `invalid-spec` (`422`) before authorizing
-  payment if the resulting Allowance's cumulative `maxAmount` would exceed 18
-  integer digits.
+  (`999999999999999999.99999999`). Hosts MUST perform all monetary arithmetic
+  in exact decimal or rational arithmetic, never binary floating-point, and
+  MUST reject any funding or billing operation before mutating state or
+  authorizing payment if a resulting cap, receipt total, or summary aggregate
+  would exceed its bound.
 - `taxMode` is `"exclusive"` (published prices exclude applicable sales tax,
   VAT, or consumption tax, which the Host or Payment Method calculates based on
   the customer's jurisdiction and reports separately in `taxAmount`) or
@@ -96,22 +94,16 @@ open sets.
   aggregation interval: when `quantity` is `"0"` or `unitPrice` is `"0"`, the
   pre-cap charge is `"0"`; otherwise it rounds upward (`ceil`) once per
   interval to `Offering.billingPrecision` decimal places (`0` to `8`) of
-  `(quantity * unitPrice) / unitQuantity`. When a Resource switches only its
-  `Allowance` via `/billing` within one Meter interval under the same Offering
-  `(id, revision)`, the Host MUST compute that single-interval `ceil` charge
-  once over the interval's total billable quantity and allocate it across the
-  active Allowance bindings proportionally by sub-interval quantity (determined
-  by the Meter specification via exact sub-interval readings or
-  time-proportional proration over the interval; rounding earlier bindings'
-  shares down via `floor` at `billingPrecision` and assigning the exact
-  residual to the latest active binding in that interval so the sum equals the
-  single-interval `ceil`). When the Offering `(id, revision)` itself
-  changes or an Allowance is stopped during part of the interval, the interval
-  partitions at the tariff-change or stop boundary and each active tariff
-  segment rounds independently over its own billable quantity. Each charge is
-  capped at the Allowance's remaining `availableAmount`; any unpaid excess is
-  absorbed by the Host. Rail rounding to currency minor units and residual
-  handling are declared by each Payment Method specification.
+  `(quantity * unitPrice) / unitQuantity`. Every `/billing` switch or Allowance
+  stop boundary (`stoppedAt`) partitions `[periodStart, periodEnd)` into
+  disjoint active `(Allowance, Offering)` segments (skipping stopped intervals
+  and unbound `"free"` intervals), and each active segment rounds independently
+  over its own whole-integer sub-interval quantity (determined by the Meter
+  specification via exact sub-interval readings or time-proportional integer
+  allocation preserving non-zero active quantities). Each charge is capped at
+  the Allowance's remaining `availableAmount`; any unpaid excess is absorbed by
+  the Host. Rail rounding to currency minor units and residual handling are
+  declared by each Payment Method specification.
 
 ## 3. Discovery, Offerings, and billing summary
 
@@ -148,11 +140,8 @@ type SettlementDiscovery = {
 - Every payment-facing browser URL in this profile (`Discovery.settlement.termsUrl`,
   `Offering.termsUrl`, `NextAction.url`, `ReceiptSummary.url`,
   `Allowance.receiptUrl`, and `AllowanceSettlement.receiptUrl`, when non-null)
-  MUST satisfy safe browser URL syntax (`https`, or loopback `http` only when
-  `baseUrl` uses loopback `http`, no userinfo, no fragment, no ASCII control
-  characters, no `.`/`..` path segments, max 2048 octets). Clients MUST validate
-  URL syntax before opening any such URL (using `noopener,noreferrer` in
-  browsers) and MUST NOT send Host API credentials to external origins.
+  MUST satisfy `SafeBrowserUrl`
+  ([Overview, Section 3](/spec/v1/#3-exact-url-identities)).
 - `reconcileLimitSeconds` and `usageDelayLimitSeconds` MUST each be at least `1`.
 - `(method, asset)` pairs in `paymentMethods` MUST be unique.
 - For `"authorize_capture"` methods (such as finite-lifetime card holds),
@@ -206,7 +195,7 @@ type Offering = {
   billingPrecision: Integer; // decimal places 0..8 used for interval ceil rounding
   components: TariffComponent[];
   exitGraceSeconds: Integer;
-  acceptedMethods?: ExactUrl[];
+  acceptedMethods: ExactUrl[];
   termsUrl: string;
 };
 ```
@@ -216,18 +205,14 @@ type Offering = {
   `Offering.billingPrecision` MUST be an integer in `0` to `8` inclusive.
   Within an Offering, `TariffComponent.id` values MUST be unique, with at most
   one `"create"` and one `"update"` action component.
-- When `acceptedMethods` is omitted on an active Offering published on
-  `GET {root}/offerings`, every currently advertised `PaymentMethodSupport`
-  matching `Offering.asset` is accepted for new bindings. When present on an
-  active Offering, `acceptedMethods` MUST be a duplicate-free subset of `method`
-  values advertised in `Discovery.settlement.paymentMethods` for
-  `Offering.asset`; `[]` means no Allowance-backed method is accepted
-  (permitted only when `pricing` is `"free"`). Historical revisions retained on
-  `GET {root}/offerings/{id}/revisions/{revision}` preserve the
-  `acceptedMethods` value as originally published even if a method is later
-  retired, and an already-bound Resource's snapshot preserves the methods valid
-  when bound (retiring a Payment Method prevents opening new Allowances with
-  that method without breaking in-place `PUT` on existing funded Allowances).
+- On active Offerings published on `GET {root}/offerings`, `acceptedMethods`
+  MUST be a duplicate-free subset of `method` values advertised in
+  `Discovery.settlement.paymentMethods` for `Offering.asset`; `[]` means no
+  Allowance-backed method is accepted (permitted only when `pricing` is
+  `"free"`). Historical revisions retained on
+  `GET {root}/offerings/{id}/revisions/{revision}` preserve `acceptedMethods`
+  as originally published, and existing bound Resources consult their pinned
+  Offering revision directly.
 - Every `(id, revision)` is immutable once published. Changing any price,
   component, `billingPrecision`, or `exitGraceSeconds` requires a new
   `revision`. Hosts MUST retain every published `(id, revision)` readable via
@@ -413,8 +398,11 @@ Read-only Principals without funding authority receive `nextAction: null` and
    - `(method, asset)` MUST match a `PaymentMethodSupport` `M` (`invalid-spec`).
    - `M.minAmount <= maxAmount <= M.maxAmount` (`invalid-spec`).
    - If `windowSeconds` is `null` or omitted, `M.supportsStanding` MUST be
-     `true` (`invalid-spec`). If non-null, `windowSeconds >= 1` and, when
-     `M.maxWindowSeconds` is non-null, `windowSeconds <= M.maxWindowSeconds`.
+     `true` (`invalid-spec`). If non-null, `windowSeconds >= 1`,
+     `windowSeconds <= M.maxWindowSeconds` when `M.maxWindowSeconds` is
+     non-null, and the resulting `windowExpiresAt` MUST be representable as a
+     4-digit-year `Timestamp` (at most `9999-12-31T23:59:59.999Z`;
+     `invalid-spec` otherwise).
    - Before activating an Allowance, the Host MUST verify backing funds,
      credit, or entitlement through the Payment Method. Synchronous funding
      confirmation (such as existing balance, card-on-file, postpaid credit, or
@@ -459,12 +447,16 @@ Read-only Principals without funding authority receive `nextAction: null` and
      `windowExpiresAt`, and MUST NOT already have another asynchronous top-up
      in progress (`allowance-state-conflict` `409` otherwise). At least one of
      `addAmount > 0` or `extendSeconds >= 1` MUST be supplied (`invalid-spec`).
-   - `addAmount > 0` requires `M.supportsTopUp: true`,
+   - `addAmount > 0` requires the Allowance's Payment Method to remain active
+     in `Discovery.settlement.paymentMethods` (`allowance-state-conflict` `409`
+     if retired; existing Allowances remain usable and closeable under their
+     pinned `refundPolicy`), `M.supportsTopUp: true`,
      `M.minAmount <= addAmount <= M.maxAmount`, and
      `availableAmount + addAmount <= M.maxAmount` (`invalid-spec`).
    - `extendSeconds` is rejected on standing Allowances (`windowExpiresAt` is
-     `null`) and, when `M.maxWindowSeconds` is non-null, MUST satisfy
-     `(windowExpiresAt + extendSeconds) - windowStartedAt <= M.maxWindowSeconds`
+     `null`), MUST keep the extended `windowExpiresAt` representable as a
+     4-digit-year `Timestamp`, and when `M.maxWindowSeconds` is non-null MUST
+     satisfy `(windowExpiresAt + extendSeconds) - windowStartedAt <= M.maxWindowSeconds`
      (`invalid-spec`). On confirmation, `windowExpiresAt` advances by
      `extendSeconds` and `windowSeconds` updates to
      `(windowExpiresAt - windowStartedAt)`.
@@ -477,10 +469,9 @@ Read-only Principals without funding authority receive `nextAction: null` and
      top-up confirmation or failure, `nextAction` clears to `null`; on
      confirmation, `failureMessage` clears to `null`.
    - When a top-up confirms on an `"exhausted"` Allowance (with `windowExpiresAt`
-     `null` or in the future) and `availableAmount > 0` (whenever any live
-     non-halted bound Resource has a positive-price metered component), the
-     Allowance transitions back to `"active"`, clears `stoppedAt`, and resumes
-     any Host-paused compute ([Section 7](#7-exit-protection)).
+     `null` or in the future) and `availableAmount > 0`, the Allowance
+     transitions back to `"active"`, clears `stoppedAt`, and resumes any
+     Host-paused compute ([Section 7](#7-exit-protection)).
    - Responds `200` with updated `Allowance` on synchronous confirmation, `202`
      with `Retry-After` and `Allowance` (carrying `nextAction` when external or
      human action is required, without changing `"active"` status) on async
@@ -504,8 +495,9 @@ Read-only Principals without funding authority receive `nextAction: null` and
    Allowance.
 
    An Allowance also enters `"closing"` automatically when `windowExpiresAt` is
-   reached (`"expired"`), when `"exhausted"` and the latest `exitDeadline`
-   across its bound Resources passes (`"expired"`), or on documented Host
+   reached (`"expired"`), when `"exhausted"` and every bound confirmed
+   Resource's `exitDeadline` has passed (or at `stoppedAt` if zero live
+   confirmed Resources remain bound; `"expired"`), or on documented Host
    termination (`"host_terminated"`). Each transition out of `"active"` records
    `stoppedAt` per [Section 4.1](#41-allowance-object-and-lifecycle). While
    `"closing"`, no new bindings, holds, or post-`stoppedAt` metered usage are
@@ -561,17 +553,13 @@ On a Settlement Host:
     allowanceId?: Identifier | null; // required non-null unless offering.pricing === "free"
   };
   ```
-- `UpdateResource.settlement`: OPTIONAL on `PUT {root}/resources/{uid}`:
-  ```typescript
-  type UpdateResourceSettlement = {
-    expectedOffering?: { id: Identifier; revision: Identifier };
-  };
-  ```
-  If `expectedOffering` is supplied and differs from the Resource's current
-  `Resource.settlement.offering`, the Host MUST respond `offering-changed`
-  (`409`) so a concurrent billing change never silently charges an unexpected
-  tariff (evaluated after `Expected-Generation` `412` and before safe no-op
-  `204`).
+- Existing live Resources created before Settlement was enabled
+  (`Resource.settlement` absent) remain operable under Core `GET`, `PUT`, and
+  `DELETE` without Settlement checks until the Principal opts in via
+  `POST {root}/resources/{uid}/billing`.
+- `PUT {root}/resources/{uid}` takes no Settlement-specific request members
+  (because `POST {root}/resources/{uid}/billing` increments `Resource.generation`,
+  `Expected-Generation` already guards against concurrent tariff changes).
 - `Resource.settlement` on bound Resources:
   ```typescript
   type ResourceSettlement = {
@@ -590,8 +578,9 @@ On a Settlement Host:
   `Resource.settlement.allowanceId` equals the value; an unknown or unreadable
   Allowance returns an empty page).
 
-Funding and Offering checks on `POST /resources`, `PUT /resources/{uid}` (not
-no-op `204`), and `POST /resources/{uid}/billing`:
+Funding and Offering checks on `POST /resources`, bound `PUT /resources/{uid}`
+(not no-op `204` and not pre-Settlement unbound Resources), and
+`POST /resources/{uid}/billing`:
 
 1. Offering validity (ALWAYS required, including for `"free"` Offerings without
    an Allowance): for new Offering bindings (`POST /resources`, or
@@ -601,18 +590,17 @@ no-op `204`), and `POST /resources/{uid}/billing`:
    unknown `id`, `offering-changed` `409` if retired or different revision,
    `invalid-spec` `422` if wrong `form`). In-place `PUT`, and
    `POST /resources/{uid}/billing` when omitting `offering` or naming the
-   Resource's already-bound `(id, revision)`, reuse the Resource's bound
-   Offering snapshot and MUST NOT fail solely because that revision was later
+   Resource's already-bound `(id, revision)`, reuse the Resource's pinned
+   Offering revision and MUST NOT fail solely because that revision was later
    retired.
 2. Allowance and payment-method checks (skipped only when the target Offering
    has `pricing: "free"` and `allowanceId` is omitted or `null`): Allowance
    exists, Principal can read and charge it (`reference-not-found` `422` if
    unreadable, `forbidden` `403` without charge permission), and
    `Allowance.status` is `"active"` (`allowance-state-conflict` `409`). The
-   Offering MUST match `Allowance.asset` and accept `Allowance.method` (using
-   the currently advertised method set for new bindings, or the bound snapshot's
-   methods for existing bindings; with account entitlement verified for
-   `"included"` Offerings).
+   Offering MUST match `Allowance.asset` and include `Allowance.method` in its
+   `acceptedMethods` (with account entitlement verified for `"included"`
+   Offerings).
 3. Headroom check (skipped when `pricing: "free"` and `allowanceId` is omitted
    or `null`): let `actionCost` be the `create` price on `POST /resources` and
    on `PUT /resources/{uid}` while `Resource.confirmed` is `null` (no `create`
@@ -678,12 +666,7 @@ type OperationSettlement = {
   `unknown`), or if the Operation remains unresolved past
   `reconcileLimitSeconds`, atomically release the hold at `$0` charge (and if
   `reconcileLimitSeconds` already released the hold, never charge even if the
-  Operation later succeeds). Whenever releasing a hold restores
-  `availableAmount > 0` on an `"exhausted"` Allowance whose window has not
-  expired (and which has not entered `"closing"` or `"closed"`), the Host MUST
-  reactivate the Allowance to `"active"`, clear `stoppedAt`, clear
-  `exitDeadline` and any billing-imposed `paused` state on bound Resources, and
-  retain the completed stopped interval in historical stopped-interval tracking.
+  Operation later succeeds).
 
 ## 6. Usage ledger
 
@@ -725,32 +708,33 @@ type UsageRecord = {
   underlying metered measurement MUST contribute at most once (via durable
   measurement identity or monotonic cumulative meter cursor), and metered usage
   MUST be attributed to the Allowance and Offering revision active during the
-  half-open interval `[periodStart, periodEnd)` using the single-interval
-  allocation and tariff/stop partition rules in
-  [Section 2](#2-money-tax-and-rounding) (rejecting usage before Resource
-  creation; a point reading with `periodStart` equal to `periodEnd` at an exact
-  `/billing` switch timestamp attributes to the new binding starting at that
-  timestamp).
+  half-open interval `[periodStart, periodEnd)` using the boundary-partition
+  rule in [Section 2](#2-money-tax-and-rounding) (rejecting usage before
+  Resource creation; a point reading with `periodStart` equal to `periodEnd` at
+  an exact `/billing` switch timestamp attributes to the new binding starting
+  at that timestamp).
 - `Allowance.chargedAmount` MUST equal the exact sum of `UsageRecord.amount`
   across all entries on that Allowance.
 - Metered accrual MUST NOT extend into any stopped interval of an Allowance
   (past `Allowance.stoppedAt`, including historical stopped intervals retained
-  even if the Allowance later reactivates via `/fund` or hold release), past a
-  `/billing` switch timestamp on the prior Allowance, or past the earliest
-  accepted `DELETE {root}/resources/{uid}` cutoff while deletion remains
-  unrecovered (subsequent retried `DELETE` attempts MUST NOT advance that
-  cutoff; only a subsequent succeeded `PUT` clears the stopped cutoff, while
-  retaining history so late readings from the stopped interval remain
-  rejected).
+  even if the Allowance later reactivates via `/fund`), past a `/billing` switch
+  timestamp on the prior Allowance, or past the earliest accepted
+  `DELETE {root}/resources/{uid}` cutoff while deletion remains unrecovered
+  (subsequent retried `DELETE` attempts MUST NOT advance that cutoff; only a
+  subsequent succeeded `PUT` clears the stopped cutoff, while retaining history
+  so late readings from the stopped interval remain rejected).
 - If a positive pre-cap metered charge strictly exceeds `availableAmount`,
   truncate `amount` to `availableAmount` (which may be `"0"` when headroom is
-  already `"0"`), absorb any unpaid excess at the Host's cost, and transition
-  an `"active"` Allowance to `"exhausted"` (`stoppedAt = now`), leaving
-  `availableAmount` equal to `"0"` (even if outstanding holds remain). An exact
-  fill with zero unpaid overflow (`preCapCharge == availableAmount`),
-  outstanding holds alone without an overflowing positive metered charge, and
-  zero-cost metered intervals (pre-cap charge of `0`, such as `quantity: "0"`
-  or `unitPrice: "0"`) MUST NOT trigger exhaustion.
+  already `"0"`), absorb any unpaid excess at the Host's cost, and if
+  `heldAmount` is `"0"` transition an `"active"` Allowance to `"exhausted"`
+  (`stoppedAt = now`), leaving `availableAmount` equal to `"0"`. (While
+  transient `heldAmount > 0`, the Allowance remains `"active"` so failed holds
+  return spendable headroom cleanly without spurious exhaustion or implicit
+  unpausing; once holds settle to `"0"`, any subsequent overflow transitions to
+  `"exhausted"`.) An exact fill with zero unpaid overflow
+  (`preCapCharge == availableAmount`), outstanding holds alone, and zero-cost
+  metered intervals (pre-cap charge of `0`, such as `quantity: "0"` or
+  `unitPrice: "0"`) MUST NOT trigger exhaustion.
 
 ## 7. Exit protection
 
@@ -762,17 +746,17 @@ For every live Resource bound to an Allowance whose `status` is `"exhausted"`,
   `Allowance.stoppedAt` subsequently confirms, the Host MUST protect the
   Resource until at least
   `max(Allowance.stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended
-  across `"exhausted"`, `"closing"`, and `"closed"` Allowances whenever an
-  in-flight non-delete Operation blocks `/billing` or `?refresh=true` so the
-  Principal retains a usable exit window after Host-imposed blocking ends, and
-  MUST expose the effective deadline directly in
-  `Resource.settlement.exitDeadline`. Where an in-flight Operation blocks the
-  Form's only refresh or export path, the Host MUST bound reconciliation
+  whenever an in-flight non-delete Operation blocks `/billing` or
+  `?refresh=true` so the Principal retains a usable exit window after
+  Host-imposed blocking ends, and MUST expose the effective deadline directly
+  in `Resource.settlement.exitDeadline`. Where an in-flight Operation blocks
+  the Form's only refresh or export path, the Host MUST bound reconciliation
   fencing (via `operationTimeoutSeconds` and `reconcileLimitSeconds`) or keep a
   Form-defined export path usable during reconciliation so exit cannot be
-  frustrated indefinitely. Unconfirmed Resources (`confirmed` is `null` with no
-  pending `create` or recovery `update` accepted before `stoppedAt`) receive no
-  exit grace past `stoppedAt`.
+  frustrated indefinitely. While `Resource.confirmed` is `null`,
+  `Resource.settlement.exitDeadline` MUST be `null`, and unconfirmed Resources
+  (with no pending `create` or recovery `update` accepted before `stoppedAt`)
+  receive no exit grace past `stoppedAt`.
 - Financial close at `windowExpiresAt` or on `/close` MUST NOT shorten any
   confirmed Resource's `exitDeadline`.
 - Until `exitDeadline` passes, the Host MUST keep `GET {root}/resources/{uid}`
@@ -786,10 +770,9 @@ For every live Resource bound to an Allowance whose `status` is `"exhausted"`,
 - Where the Form explicitly allows compute pausing, a Host MAY pause active
   compute on a confirmed Resource after `stoppedAt` while keeping stored data
   exportable, setting `Resource.settlement.paused` to `true`. Whenever the
-  Allowance returns to `"active"` (via `/fund` or hold release) or the Resource
-  moves to an `"active"` Allowance or unbound `"free"` Offering (via
-  `/billing`), the Host MUST resume a billing-imposed compute pause
-  (`paused: false`).
+  Allowance returns to `"active"` (via `/fund`) or the Resource moves to an
+  `"active"` Allowance or unbound `"free"` Offering (via `/billing`), the Host
+  MUST resume a billing-imposed compute pause (`paused: false`).
 - A Host MAY restrict affected actions to the extent and for the duration
   necessary to comply with a binding legal obligation or contain evidenced,
   ongoing abuse. Funding recovery clears only a billing-imposed pause; the Host

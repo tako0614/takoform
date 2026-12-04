@@ -126,10 +126,28 @@ function readGitFreezeManifest(rootDir, baseRef) {
     return baseRef ? { error: `cannot read --base ${baseRef}: no .git directory in ${rootDir}` } : { manifest: null };
   }
   const ref = baseRef || "HEAD";
+  if (baseRef) {
+    const revCheck = spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
+      cwd: rootDir,
+      encoding: "utf8",
+    });
+    if (revCheck.status !== 0) {
+      return { error: `cannot resolve --base ${baseRef} to a valid git commit` };
+    }
+  }
   const res = spawnSync("git", ["show", `${ref}:${FREEZE_PATH}`], { cwd: rootDir, encoding: "utf8" });
   if (res.status !== 0 || !res.stdout) {
     if (baseRef) {
-      return { error: `cannot read ${FREEZE_PATH} at --base ${baseRef} (${(res.stderr || "").trim() || "not found"})` };
+      // Distinguish a valid base commit predating the first introduction of spec/v1.freeze.json
+      // from a commit where spec/v1.freeze.json previously existed and was deleted.
+      const hist = spawnSync("git", ["log", "-n", "1", "--format=%H", ref, "--", FREEZE_PATH], {
+        cwd: rootDir,
+        encoding: "utf8",
+      });
+      if (hist.status === 0 && !hist.stdout.trim()) {
+        return { manifest: null };
+      }
+      return { error: `${FREEZE_PATH} existed in history prior to --base ${baseRef} but is missing at ${baseRef}` };
     }
     return { manifest: null };
   }

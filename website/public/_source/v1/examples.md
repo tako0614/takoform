@@ -320,6 +320,7 @@ Content-Type: application/json
         }
       ],
       "exitGraceSeconds": 86400,
+      "acceptedMethods": ["https://payment-methods.example/card-checkout/1.0.0"],
       "termsUrl": "https://billing.example/terms/kv-standard"
     }
   ],

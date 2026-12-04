@@ -119,8 +119,8 @@ It uses plain decimal price strings like `"0.01"` with `Offering.billingPrecisio
 repeated top-ups and ongoing periodic billing (`billedAmount <= chargedAmount`
 excluding unapplied prepaid deposits, plus `receiptUrl`), standard
 `nextAction: { kind: "redirect", url }` checkout flows, `402 payment-failed` on
-immediate decline or failed async top-up replay, `pricing: "free"` Offerings
-without an Allowance (`allowanceId` omitted or `null`), visible
+immediate decline or failed async open or top-up replay, `pricing: "free"`
+Offerings without an Allowance (`allowanceId` omitted or `null`), visible
 `Resource.settlement.exitDeadline` with `paused` compute resume, `$0` failed
 Operations, and free `DELETE`. Cryptographic `402` and push-based payment
 mechanics live inside Payment Method specifications under

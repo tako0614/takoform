@@ -151,9 +151,9 @@ A conforming Meter specification MUST:
    UTF-8 byte-seconds, HTTP requests, or CPU milliseconds), how non-negative
    integer quantities are measured, the fixed aggregation interval and
    boundary alignment used for reporting so interval splitting cannot alter
-   rounded totals, and how sub-interval quantities are attributed across an
-   Allowance-only `/billing` switch (exact sub-interval readings or
-   time-proportional proration over the interval).
+   rounded totals, and how sub-interval integer quantities are assigned at
+   `/billing` switch or stop boundaries (exact sub-interval readings or
+   time-proportional integer allocation preserving non-zero active quantities).
 
 A Meter defines only what is measured, never a currency or price.
 

@@ -210,9 +210,9 @@ by immutable `(id, revision)` with `pricing` set to `metered`, `free`, or
 `included`, `asset`, `billingPrecision` from `0` to `8` decimal places for
 upward prorated interval rounding, `taxMode` set to `exclusive` or `inclusive`
 where exclusive tax is computed per jurisdiction and reported separately in
-`taxAmount`, plain decimal `components`, `exitGraceSeconds`, optional
-`acceptedMethods` where omission accepts all methods matching `asset` and `[]`
-is allowed only on `"free"`, and `termsUrl`. On `POST {root}/resources`,
+`taxAmount`, plain decimal `components`, `exitGraceSeconds`, an explicit
+`acceptedMethods` list of `ExactUrl` values where `[]` is allowed only on
+`"free"`, and `termsUrl`. On `POST {root}/resources`,
 `CreateResource.settlement` is required, with `allowanceId` omitted or `null`
 only when `pricing` is `"free"`; `delete` is never priced. See
 [Offerings and Tariffs](/spec/v1/settlement#32-offerings-and-tariffs).
@@ -220,13 +220,14 @@ only when `pricing` is `"free"`; `delete` is never priced. See
 ## DecimalAmount
 
 A non-negative base-10 decimal string matching
-`^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$` with up to 55 integer digits, up to 8
-fractional digits, and at most 64 characters, such as `"0"`, `"10.00"`, or
-`"0.000007"`, paired with an `AssetCode` defined as an ISO 4217 3-letter
-currency code or exact HTTPS URL. Individual Allowance spending ceilings stay
-at or below 18 integer digits so cumulative totals and billing summaries never
-overflow. Hosts perform all monetary math in exact decimal or rational
-arithmetic, never binary floating-point. See
+`^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$` with up to 26 integer digits and 8
+fractional digits for 34 significant digits compatible with IEEE `decimal128`,
+`i128`, and SQL `DECIMAL(38,8)`, such as `"0"`, `"10.00"`, or `"0.000007"`,
+paired with an `AssetCode` defined as an ISO 4217 3-letter currency code or
+exact HTTPS URL. Individual Allowance spending ceilings stay at or below 18
+integer digits so cumulative totals and billing summaries never overflow. Hosts
+perform all monetary math in exact decimal or rational arithmetic, never binary
+floating-point. See
 [Settlement Profile Section 2](/spec/v1/settlement#2-money-tax-and-rounding).
 
 ## Billing Summary
@@ -251,11 +252,14 @@ repeatedly via `/fund` and support ongoing periodic billing with `billedAmount`
 and `receiptUrl` without forced expiry or Resource moves; zero-cap Allowances
 with `maxAmount: "0"` bind `pricing: "included"` Offerings without overage.
 Interactive checkout uses `nextAction: { kind: "redirect", url }` following
-safe browser URL syntax and allowing external HTTPS checkout origins, immediate
-rail declines return `402 payment-failed`, and closing drains holds and final
-metering before freezing `settlement` with `finalAmount`, `taxAmount`,
-`billedAmount`, `refundedAmount`, and `receiptUrl` per the disclosed
-`refundPolicy`. See
+`SafeBrowserUrl` syntax, allowing `#` fragments and external HTTPS checkout
+origins while rejecting userinfo along with ASCII control characters and dot
+segments including `%2e` or `%2E`. An active Allowance moves to `exhausted` only when
+positive metered overflow leaves `availableAmount` and `heldAmount` both `"0"`;
+immediate rail declines and failed async open or `/fund` replays return
+`402 payment-failed`, and closing drains holds and final metering before
+freezing `settlement` with `finalAmount`, `taxAmount`, `billedAmount`,
+`refundedAmount`, and `receiptUrl` per the disclosed `refundPolicy`. See
 [Allowance object and lifecycle](/spec/v1/settlement#41-allowance-object-and-lifecycle).
 
 ## Hold
@@ -280,9 +284,11 @@ Ledger amounts sum to `Allowance.chargedAmount`. See
 ## Exit
 
 The Settlement rules protecting live Resources bound to an `exhausted`,
-`closing`, or `closed` Allowance. Confirmed Resources and pending `create`s or
-recovery `PUT`s accepted before `stoppedAt` that later confirm expose their
-effective deadline directly in `Resource.settlement.exitDeadline`: at least
+`closing`, or `closed` Allowance. While `Resource.confirmed` is `null`,
+`Resource.settlement.exitDeadline` stays `null`; confirmed Resources and
+pending `create`s or recovery `PUT`s accepted before `stoppedAt` that later
+confirm expose their effective deadline directly in
+`Resource.settlement.exitDeadline`: at least
 `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
 `exhausted`, `closing`, and `closed` whenever an in-flight non-delete Operation
 blocks `/billing` or `?refresh=true` or when Host unavailability or throughput

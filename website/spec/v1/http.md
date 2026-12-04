@@ -96,17 +96,18 @@ present if decoded content has at least one octet; empty content
   `limits.maxRequestBytes` MUST fail with `413` while streaming before JSON
   parsing or side effects.
 - Routes that take no body MUST reject a present body with `invalid-request`
-  (`400`) ahead of media-type and content-encoding checks.
-- On body-accepting routes, an absent body on a body-requiring route MUST fail
-  with `invalid-request` (`400`) ahead of media-type checks; any present body
-  MUST use `Content-Type: application/json` (optional `charset=utf-8` parameter
-  allowed, matched case-insensitively) and supported content encoding, failing
-  with HTTP `415 Unsupported Media Type` otherwise.
-- After authentication ([Section 10.2](#102-order-of-evaluation)), a Host MUST
-  reject malformed UTF-8 JSON, a non-object JSON root, or duplicate decoded
-  object member names at any nesting depth with `invalid-request` (`400`).
-  Validation, authorization, execution, and idempotency MUST use the same
-  parsed JSON object.
+  (`400`).
+- On body-accepting routes, a present body MUST use
+  `Content-Type: application/json` (optional `charset=utf-8` parameter allowed,
+  matched case-insensitively) and supported content encoding, failing with HTTP
+  `415 Unsupported Media Type` otherwise; an absent body on a body-requiring
+  route MUST fail with `invalid-request` (`400`).
+- Clients MUST NOT send duplicate member names within a JSON object. After
+  authentication ([Section 10.2](#102-order-of-evaluation)), a Host MUST parse
+  the UTF-8 JSON body once and reject malformed UTF-8 JSON or a non-object JSON
+  root with `invalid-request` (`400`); Hosts MAY reject duplicate member names
+  (`400`) or accept the last decoded value, and validation, authorization,
+  execution, and idempotency MUST all consume that single parsed object.
 - A Host MUST reject unknown top-level members in request objects (including
   members for disabled profiles such as `settlement` when
   `Discovery.settlement` is absent) and missing or syntactically malformed Core
@@ -176,7 +177,7 @@ type Discovery = {
 | `api` | MUST be `"takoform.com/v1"`. Clients MUST reject a `Discovery` document whose `api` is not `"takoform.com/v1"`. |
 | `baseUrl` | Absolute URI on the discovery origin with no userinfo, no trailing `/`, no `.`/`..` segments (including `%2e`/`%2E`), and no query or fragment. On non-loopback deployments, scheme MUST be `https` with no explicit `:443`. On loopback-only Hosts, scheme MAY be `http` with host `127.0.0.1`, `[::1]`, or `localhost` (no explicit `:80`). Clients MUST validate these rules and reject loopback `http` unless explicitly opted in. |
 | `name` | Optional human-readable Host name (at most 128 Unicode scalar values). |
-| `documentation`, `authentication.documentation` | Optional URLs (RECOMMENDED on public Hosts; MAY be omitted on local Hosts). When present, each MUST use `https` (or loopback `http` when `baseUrl` uses loopback `http`), with no userinfo, no control characters, and no `.`/`..` segments. |
+| `documentation`, `authentication.documentation` | Optional `SafeBrowserUrl` links ([Overview, Section 3](/spec/v1/#3-exact-url-identities); RECOMMENDED on public Hosts; MAY be omitted on local Hosts). |
 | `authentication.schemes` | Accepted HTTP authentication scheme identifiers (such as `"Bearer"`). MUST include `"Bearer"` when `login` is `true`. Empty array means no authentication is required, restricted per [Section 3.1](#31-authorization-and-visibility). |
 | `publicForms` | `true` if `GET {root}/forms` requires no authentication. |
 | `login` | `true` if direct login routes ([Section 3.2](#32-direct-login)) are enabled. |
@@ -325,13 +326,11 @@ Routes when `Discovery.login` is `true` (every response MUST include
      MUST have at least 256 bits of cryptographic entropy and MUST NOT appear
      in `verificationUrl`, logs, or error responses, `pollIntervalSeconds` MUST
      be at least `1`, and `expiresAt` SHOULD be short-lived (for example, at
-     most 900 seconds). `verificationUrl` MUST use `https` (or loopback `http`
-     only when `baseUrl` uses loopback `http`), MUST belong to `baseUrl`'s
-     origin (the confirmation route on `baseUrl`'s origin MAY redirect the
-     browser to an identity provider after landing), and MUST have no userinfo
-     (`@` in authority), no ASCII control characters, and no `.`/`..` path
-     segments (including `%2e`/`%2E`); Clients MUST validate these rules before
-     opening or displaying `verificationUrl`. On `verificationUrl`, the Host
+     most 900 seconds). `verificationUrl` MUST satisfy `SafeBrowserUrl`
+     ([Overview, Section 3](/spec/v1/#3-exact-url-identities)) and MUST belong
+     to `baseUrl`'s origin (the confirmation route on `baseUrl`'s origin MAY
+     redirect the browser to an identity provider after landing); Clients MUST
+     validate these rules before opening or displaying `verificationUrl`. On `verificationUrl`, the Host
      MUST authenticate the user, rate-limit `userCode` entry separately from
      `/poll`, display `clientName`, require explicit CSRF-protected
      confirmation that `userCode` matches a login initiated on the user's own
@@ -550,7 +549,6 @@ type UpdateResource = {
   spec: Record<string, unknown>;
   privateInputs?: Record<string, string>;
   force?: boolean;
-  // profile members (such as `settlement`) are accepted only when enabled in Discovery
   extensions?: Record<ExactUrl, unknown>;
 };
 ```
@@ -558,24 +556,19 @@ type UpdateResource = {
 `Expected-Generation` MUST match `^[1-9][0-9]{0,14}$` (missing or malformed
 produces `invalid-request` `400`; mismatch against `Resource.generation`
 produces `generation-mismatch` `412`). Routes that do not require
-`Expected-Generation` MUST ignore it. After target visibility/authorization,
-body-reference visibility, and registered `Idempotency-Key` handling
-([Section 10.2](#102-order-of-evaluation)), the Host MUST evaluate
-`Expected-Generation` (`412 generation-mismatch`) before profile preconditions
-such as Settlement `expectedOffering` (`409 offering-changed`), and evaluate
-both before safe no-op `204` detection.
+`Expected-Generation` MUST ignore it.
 
 - `Resource.form` is immutable. If `FormSupport.update` is `false`, or if any
   immutable `spec` member differs from `confirmed.spec` (or `Resource.spec`
   while `confirmed` is `null`), or if `spec` violates the Form, the Host MUST
   respond with `invalid-spec` (`422`).
-- Safe no-op: when `phase` is `"idle"`, `confirmed` is non-null, normalized
-  `request.spec` equals `confirmed.spec`, `privateInputs` is absent, `force` is
-  not `true`, `extensions` is absent or requests no extension change, and all
-  profile preconditions (such as Settlement `expectedOffering`) succeed with no
-  profile change requested, the Host MUST respond `204 No Content` with no new
-  generation, no Operation, and no charge (registering `Idempotency-Key` to
-  replay `204`). Clients wanting explicit re-execution or drift repair send
+- Safe no-op: when `FormSupport.update` is `true`, `phase` is `"idle"`,
+  `confirmed` is non-null, normalized `request.spec` equals `confirmed.spec`,
+  `privateInputs` is absent, `force` is not `true`, `extensions` is absent or
+  requests no extension change, and all preconditions (such as
+  `Expected-Generation`) succeed, the Host MUST respond `204 No Content` with
+  no new generation, no Operation, and no charge (registering `Idempotency-Key`
+  to replay `204`). Clients wanting explicit re-execution or drift repair send
   `force: true`.
 - When `privateInputs` is absent, the update uses existing confirmed private
   inputs (or the most recent accepted unconfirmed inputs while `confirmed` is
@@ -626,20 +619,20 @@ nested, or array-item paths; extra members inside a reference object produce
    satisfies Form readiness/exclusivity rules (`dependency-conflict` `409`, or
    `resource-busy` `409` if Form-locked).
 
-A live Resource's live references include all references in `confirmed.spec`
-(when non-null), all references in `Resource.spec` while `phase` is `"pending"`
-or `"deleting"`, and any unresolved references tracked from prior failed
-actions (`phase: "error"` with `effect: "partial"` or `"unknown"`) until target
-reconciliation or a subsequent succeeded action positively establishes that the
-execution target no longer uses them. Hosts MUST track unresolved references
-per action: when a fenced action fails with `effect: "none"`, it MUST release
-only unconfirmed references introduced solely by that action and MUST NOT
-release any earlier unresolved `"partial"` or `"unknown"` claim even if the
-retried action requested the same target. Live references prevent deleting the
-target (`dependency-conflict`) and bind to `uid`, never redirecting if a
-released `name` is reused. Hosts MUST serialize reference acceptance against
-concurrent deletion and reference updates within the Principal's namespace so
-the committed reference graph stays acyclic.
+A live Resource's live references are the union of three sets: references in
+`confirmed.spec` (when non-null), references in `Resource.spec` while a
+provisioning action (`create` or `update`) is `"pending"`, and unresolved
+references from prior uncertain failures (`effect: "partial"` or `"unknown"`).
+When a fenced provisioning action fails with `effect: "none"`, the pending set
+is dropped without altering earlier unresolved references; when it fails with
+`effect: "partial"` or `"unknown"`, its references are added to the unresolved
+set; when a subsequent action succeeds (or reconciliation positively confirms
+target state), `confirmed` is updated and the unresolved set is cleared.
+`DELETE` (`phase: "deleting"`) adds no new references. Live references prevent
+deleting the target (`dependency-conflict`) and bind to `uid`, never
+redirecting if a released `name` is reused. Hosts MUST serialize reference
+acceptance against concurrent deletion and reference updates within the
+Principal's namespace so the committed reference graph stays acyclic.
 
 ## 6. Operations
 
@@ -825,26 +818,23 @@ MUST NOT assume rejection; it retries with the same `Idempotency-Key` within
 
 ### 10.2 Order of evaluation
 
-A Host MUST preserve these four ordering invariants:
+A Host MUST preserve these four security and idempotency invariants:
 
-1. Transport protection (`Host`/`Origin`) and declared `maxRequestBytes`
-   (`413`) run before reading request bodies; streamed bodies exceeding
-   `maxRequestBytes` fail with `413` while reading before JSON parsing or side
-   effects.
+1. Transport protection (`Host`/`Origin`) and `maxRequestBytes` (`413`) run
+   before buffering or parsing request bodies.
 2. Authentication (`401 unauthenticated`) on protected routes (excluding
    optional CORS preflight `OPTIONS` per [Section 1.1](#11-http)) runs before
    JSON parsing, idempotency lookup, or target lookup.
-3. Syntactic framing checks (bodyless rejection `400`, media type `415`, JSON
-   and duplicate-key parsing `400`, malformed `Idempotency-Key` or malformed
-   `Expected-Generation` where required) run before idempotency lookup; URI
-   target visibility (`404`) runs before exposing key-specific conflict or
-   replay state, and registered `Idempotency-Key` handling runs before checking
-   mutable target state (`412 generation-mismatch`, `409 resource-busy`).
-4. Target visibility and authorization (`404 not-found`, `403 forbidden`) and
-   body-reference visibility (`422 reference-not-found`, `403 forbidden`) run
-   before target-dependent mutable state errors (`412 generation-mismatch`,
-   `409 resource-busy`, `409 dependency-conflict`, `409 offering-changed`), and
-   rejected requests perform no business side effects and register no key.
+3. URI target visibility (`404 not-found`, except for a registered `DELETE` key
+   whose resulting Operation remains readable) runs before exposing
+   key-specific conflict/replay state or target-dependent errors (`409`, `412`),
+   and registered `Idempotency-Key` handling runs before mutable target checks
+   (`412 generation-mismatch`, `409 resource-busy`).
+4. Rejected requests perform no business side effects and register no key. When
+   an authorized request violates multiple independent client preconditions
+   simultaneously (for example, both missing body and wrong media type, or both
+   stale `Expected-Generation` and an invalid body reference), a Host MAY return
+   any applicable `4xx` problem without disclosing unreadable targets.
 
 ## 11. Conformance test areas
 

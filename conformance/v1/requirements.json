@@ -179,7 +179,7 @@
       "id": "CORE-ERR-02",
       "class": "core",
       "section": "http.md#102-order-of-evaluation",
-      "text": "Evaluation order preserves all four invariants: Host/Origin and maxRequestBytes before body parsing; auth 401 before JSON/idempotency/target lookup; syntactic header checks and registered Idempotency-Key handling before mutable target state; target visibility/auth before target state errors (412/409)."
+      "text": "Evaluation order preserves all four security and idempotency invariants: Host/Origin and maxRequestBytes before body parsing; auth 401 before JSON/idempotency/target lookup; URI target visibility 404 and registered Idempotency-Key handling before mutable target checks (412/409); rejected requests cause no side effects and register no key."
     },
     {
       "id": "CORE-EXT-01",
@@ -251,7 +251,7 @@
       "id": "SETT-BIND-02",
       "class": "settlement",
       "section": "settlement.md#51-binding-resources-on-create-and-update",
-      "text": "UpdateResource.settlement.expectedOffering CAS rejects mismatches with 409 offering-changed before no-op 204 checks, while in-place PUT uses the Resource's already-bound Offering snapshot even after that revision is retired."
+      "text": "PUT {root}/resources/{uid} takes no Settlement-specific request members (rejecting unknown top-level settlement with 400 invalid-request), relies on Expected-Generation against /billing generation increments to guard concurrent tariff changes (412), uses the Resource's already-bound Offering snapshot even after that revision is retired, and operates pre-Settlement unbound Resources under Core rules until bound via /billing."
     },
     {
       "id": "SETT-BIND-03",
@@ -275,13 +275,13 @@
       "id": "SETT-LEDGER-02",
       "class": "settlement",
       "section": "settlement.md#6-usage-ledger",
-      "text": "Metered accrual uses exact decimal ceil rounding, halts at stoppedAt and at the earliest unrecovered DELETE cutoff across retried deletes (resuming only after recovery PUT while rejecting stopped-interval readings), truncates excess positive charges to availableAmount transitioning active to exhausted, and never exhausts on zero-cost metered intervals (such as quantity: \"0\")."
+      "text": "Metered accrual partitions intervals uniformly across /billing switches and stoppedAt boundaries using exact decimal ceil rounding per active segment, halts at stoppedAt and at the earliest unrecovered DELETE cutoff across retried deletes (resuming only after recovery PUT while rejecting stopped-interval readings), truncates excess positive charges to availableAmount transitioning active to exhausted only when heldAmount is 0, and never exhausts on zero-cost metered intervals (such as quantity: \"0\")."
     },
     {
       "id": "SETT-EXIT-01",
       "class": "settlement",
       "section": "settlement.md#7-exit-protection",
-      "text": "Confirmed Resources (and creates or recovery PUT updates accepted before stoppedAt that subsequently confirm) on exhausted/closing/closed Allowances expose Resource.settlement.exitDeadline >= max(stoppedAt, firstConfirmedAt) + exitGraceSeconds extended across blocking Operations and Host-imposed unavailability or throttled export delays, remain readable (?refresh=true), movable (/billing), and freely deletable until exitDeadline, resume paused compute automatically on /fund, hold-release reactivation, or /billing, and unconfirmed Resources receive zero exit grace past stoppedAt."
+      "text": "Confirmed Resources (and creates or recovery PUT updates accepted before stoppedAt that subsequently confirm) on exhausted/closing/closed Allowances expose Resource.settlement.exitDeadline >= max(stoppedAt, firstConfirmedAt) + exitGraceSeconds extended across blocking Operations and Host-imposed unavailability or throttled export delays, remain readable (?refresh=true), movable (/billing), and freely deletable until exitDeadline, resume paused compute automatically on /fund or /billing, and unconfirmed Resources keep exitDeadline null with zero exit grace past stoppedAt."
     }
   ]
 }

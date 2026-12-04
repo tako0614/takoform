@@ -156,4 +156,44 @@ describe("check-spec", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("allows valid --base commit predating freeze manifest while rejecting missing ref or deleted manifest", () => {
+    const dir = makeTempRepo();
+    const { spawnSync } = require("node:child_process");
+    const { unlinkSync } = require("node:fs");
+    const git = (args) => {
+      const r = spawnSync("git", args, {
+        cwd: dir,
+        encoding: "utf8",
+        env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.com" },
+      });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    try {
+      git(["init", "-q"]);
+      writeFileSync(join(dir, "README.md"), "# Initial\n", "utf8");
+      git(["add", "README.md"]);
+      git(["commit", "-q", "-m", "initial without freeze"]);
+      const preFreezeSha = git(["rev-parse", "HEAD"]);
+
+      // Valid commit predating spec/v1.freeze.json -> first introduction allowed
+      expect(validateFreezeManifest(dir, { baseRef: preFreezeSha })).toEqual([]);
+      // Unreadable / non-existent ref -> fails closed
+      expect(validateFreezeManifest(dir, { baseRef: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" }).some((p) => p.includes("cannot resolve --base"))).toBe(true);
+
+      // Introduce freeze manifest, commit, then delete it at a later commit -> fails closed against that base
+      git(["add", "spec/"]);
+      git(["commit", "-q", "-m", "add freeze"]);
+      const savedManifest = require("node:fs").readFileSync(join(dir, "spec/v1.freeze.json"), "utf8");
+      unlinkSync(join(dir, "spec/v1.freeze.json"));
+      git(["add", "-A"]);
+      git(["commit", "-q", "-m", "delete freeze"]);
+      const deletedSha = git(["rev-parse", "HEAD"]);
+      writeFileSync(join(dir, "spec/v1.freeze.json"), savedManifest, "utf8");
+      expect(validateFreezeManifest(dir, { baseRef: deletedSha }).some((p) => p.includes("existed in history prior to --base"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

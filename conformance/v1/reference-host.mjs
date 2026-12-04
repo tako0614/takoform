@@ -68,7 +68,7 @@ const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{16,128}$/;
 const EXPECTED_GEN_RE = /^[1-9][0-9]{0,14}$/;
 const LIMIT_RE = /^[1-9][0-9]{0,15}$/;
-const DECIMAL_RE = /^(0|[1-9][0-9]{0,54})(\.[0-9]{1,8})?$/;
+const DECIMAL_RE = /^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$/;
 const NON_NEG_INT_STR_RE = /^(0|[1-9][0-9]{0,17})$/;
 const ISO4217_RE = /^[A-Z]{3}$/;
 const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
@@ -76,7 +76,7 @@ const RFC3986_SEGMENT_RE = /^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9a-fA-F]{2})*$/
 
 const SCALE = 100_000_000n;
 const MAX_ALLOWANCE_SCALED = 10n ** 26n - 1n; // 999999999999999999.99999999 (18 integer + 8 fractional digits)
-const MAX_DECIMAL_SCALED = 10n ** 63n - 1n; // 55 integer + 8 fractional digits (max 64 chars)
+const MAX_DECIMAL_SCALED = 10n ** 34n - 1n; // 26 integer + 8 fractional digits (34-digit decimal128)
 const DEFAULT_WALLET_SCALED = 50n * SCALE; // "50.00" USD
 const MAX_RFC3339_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 const BROWSER_SESSION_COOKIE = "takoform_browser_session";
@@ -182,6 +182,7 @@ const PAYMENT_METHODS = [
 ];
 
 const PAYMENT_METHOD_MAP = new Map(PAYMENT_METHODS.map((m) => [`${m.method}\0${m.asset}`, m]));
+const ALL_USD_METHODS = PAYMENT_METHODS.filter((m) => m.asset === "USD").map((m) => m.method);
 
 const OFFERING_TEMPLATES = [
   {
@@ -191,6 +192,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       { id: "create-fee", kind: "action", action: "create", price: "0.02" },
     ],
@@ -203,6 +205,7 @@ const OFFERING_TEMPLATES = [
     taxMode: "exclusive",
     billingPrecision: 2,
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       {
         id: "storage",
@@ -220,6 +223,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       {
         id: "storage",
@@ -237,6 +241,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       { id: "create-fee", kind: "action", action: "create", price: "0.01" },
       { id: "update-fee", kind: "action", action: "update", price: "0.005" },
@@ -256,6 +261,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       { id: "create-fee", kind: "action", action: "create", price: "0.01" },
     ],
@@ -267,6 +273,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [],
     components: [],
   },
   {
@@ -286,6 +293,7 @@ const OFFERING_TEMPLATES = [
     asset: "USD",
     taxMode: "exclusive",
     exitGraceSeconds: 86400,
+    acceptedMethods: [...ALL_USD_METHODS],
     components: [
       { id: "create-fee", kind: "action", action: "create", price: "0.01" },
     ],
@@ -503,12 +511,16 @@ function parseRfc3339Utc(str) {
   return ms;
 }
 
+function ownGet(map, key) {
+  return map != null && typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
 function isSpecInteger(v) {
-  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 }
 
 function hasUnpairedSurrogate(str) {
@@ -565,12 +577,20 @@ function isValidExactUrl(s) {
     if (portNum === 443 || portNum < 1 || portNum > 65535) return false;
   }
 
-  // Host must be lowercase DNS name (<= 253 octets), no IP literal, no trailing dot
+  // Host must be lowercase DNS name (<= 253 octets), no IPv4/IPv6/numeric/hex literal, no trailing dot
   if (host.length > 253) return false;
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(host)) {
     return false;
   }
-  if (/^\d+(?:\.\d+){3}$/.test(host)) return false;
+  const hostLabels = host.split(".");
+  const lastLabel = hostLabels[hostLabels.length - 1];
+  if (/^[0-9]+$/.test(lastLabel) || /^0x[0-9a-f]+$/i.test(lastLabel)) return false;
+  try {
+    const parsedUrl = new URL(s);
+    if (/^\d+(?:\.\d+){3}$/.test(parsedUrl.hostname)) return false;
+  } catch {
+    return false;
+  }
 
   if (pathname.length > 1 && pathname.endsWith("/")) return false;
   const segs = pathname.slice(1).split("/");
@@ -582,6 +602,46 @@ function isValidExactUrl(s) {
       decodeURIComponent(seg);
     } catch {
       return false;
+    }
+  }
+  return true;
+}
+
+function isValidSafeBrowserUrl(s, allowLoopbackHttp = false) {
+  if (typeof s !== "string" || hasUnpairedSurrogate(s)) return false;
+  if (Buffer.byteLength(s, "utf8") > 2048) return false;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return false;
+  }
+  if (u.username || u.password) return false;
+  if (u.protocol === "https:") {
+    if (!s.startsWith("https://")) return false;
+  } else if (
+    allowLoopbackHttp &&
+    u.protocol === "http:" &&
+    (u.hostname === "127.0.0.1" || u.hostname === "[::1]" || u.hostname === "localhost")
+  ) {
+    if (!s.startsWith("http://")) return false;
+  } else {
+    return false;
+  }
+  const rawAfterScheme = s.slice(u.protocol.length + 2);
+  const slashIdx = rawAfterScheme.search(/[/?#\\]/);
+  const rawAuthority = slashIdx === -1 ? rawAfterScheme : rawAfterScheme.slice(0, slashIdx);
+  if (rawAuthority.includes("@")) return false;
+  if (slashIdx !== -1 && rawAfterScheme[slashIdx] === "\\") return false;
+  if (slashIdx !== -1 && rawAfterScheme[slashIdx] === "/") {
+    const rawPath = rawAfterScheme.slice(slashIdx).split(/[?#]/)[0];
+    if (rawPath.includes("\\")) return false;
+    for (const seg of rawPath.slice(1).split("/")) {
+      if (/^(?:\.|%2e){1,2}$/i.test(seg)) return false;
     }
   }
   return true;
@@ -601,6 +661,7 @@ function sha256Buf(str) {
 
 function canonicalJson(val) {
   if (val === null || typeof val !== "object") {
+    if (typeof val === "number" && Object.is(val, -0)) return "0";
     return JSON.stringify(val);
   }
   if (Array.isArray(val)) {
@@ -627,61 +688,23 @@ function escapeHtml(str) {
     .replaceAll("'", "&#39;");
 }
 
-const PARSED_JSON_META = new WeakMap();
-
-function parseExactJsonNumberLexeme(lex) {
-  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(lex);
-  if (!m) {
-    return { isExactNonNegSafeInt: false, canonical: lex };
-  }
-  const sign = m[1];
-  const intPart = m[2];
-  const fracPart = m[3] || "";
-  const expBig = m[4] ? BigInt(m[4]) : 0n;
-
-  const combined = intPart + fracPart;
-  let firstNonZero = 0;
-  while (firstNonZero < combined.length && combined.charCodeAt(firstNonZero) === 0x30) {
-    firstNonZero += 1;
-  }
-  if (firstNonZero === combined.length) {
-    return {
-      isExactNonNegSafeInt: sign === "",
-      canonical: "0",
-    };
-  }
-
-  let lastNonZero = combined.length - 1;
-  while (lastNonZero > firstNonZero && combined.charCodeAt(lastNonZero) === 0x30) {
-    lastNonZero -= 1;
-  }
-  const sig = combined.slice(firstNonZero, lastNonZero + 1);
-  const trailingZerosRemoved = BigInt(combined.length - 1 - lastNonZero);
-  const decimalShift = expBig - BigInt(fracPart.length) + trailingZerosRemoved;
-
-  const canonical = decimalShift >= 0n && BigInt(sig.length) + decimalShift <= 20n
-    ? `${sign}${sig}${"0".repeat(Number(decimalShift))}`
-    : `${sign}${sig}e${decimalShift.toString()}`;
-  let isExactNonNegSafeInt = false;
-  if (sign === "" && decimalShift >= 0n && BigInt(sig.length) + decimalShift <= 16n) {
-    const val = BigInt(sig) * (10n ** decimalShift);
-    if (val >= 0n && val <= 9007199254740991n) {
-      isExactNonNegSafeInt = true;
+function exceedsJsonDepth(val, depth) {
+  if (depth > MAX_JSON_DEPTH) return true;
+  if (val === null || typeof val !== "object") return false;
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (exceedsJsonDepth(item, depth + 1)) return true;
     }
+    return false;
   }
-  return { isExactNonNegSafeInt, canonical };
+  for (const v of Object.values(val)) {
+    if (exceedsJsonDepth(v, depth + 1)) return true;
+  }
+  return false;
 }
 
-function isExactSpecIntegerField(obj, fieldName) {
-  if (!isPlainObject(obj) || !isSpecInteger(obj[fieldName])) return false;
-  const meta = PARSED_JSON_META.get(obj);
-  if (meta && meta.nonIntegerPaths.has(`/${fieldName}`)) return false;
-  return true;
-}
-
-// Strict RFC 8259 JSON validator rejecting BOM, duplicate keys, and nesting > MAX_JSON_DEPTH,
-// while tracking exact non-integer JSON number lexemes and exact mathematical canonical form.
-function parseStrictJsonObject(rawBuf) {
+// Standard UTF-8 JSON.parse object parser rejecting BOM, non-object roots, and depth > MAX_JSON_DEPTH.
+function parseJsonObject(rawBuf) {
   if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) {
     return { ok: false, reason: "UTF-8 BOM is not allowed" };
   }
@@ -691,174 +714,19 @@ function parseStrictJsonObject(rawBuf) {
   } catch {
     return { ok: false, reason: "Invalid UTF-8 in JSON body" };
   }
-
-  let i = 0;
-  const n = text.length;
-  const nonIntegerPaths = new Set();
-  let topLevelCanonicalEntries = null;
-
-  function skipWs() {
-    while (i < n) {
-      const c = text.charCodeAt(i);
-      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
-        i += 1;
-      } else {
-        break;
-      }
-    }
-  }
-
-  function scanString() {
-    if (text.charCodeAt(i) !== 0x22) throw new Error("Expected string");
-    const start = i;
-    i += 1;
-    while (i < n) {
-      const c = text.charCodeAt(i);
-      if (c === 0x22) {
-        i += 1;
-        return JSON.parse(text.slice(start, i));
-      }
-      if (c === 0x5c) {
-        i += 1;
-        if (i >= n) throw new Error("Unterminated escape");
-        const esc = text.charCodeAt(i);
-        if (esc === 0x75) {
-          if (i + 4 >= n || !/^[0-9a-fA-F]{4}$/.test(text.slice(i + 1, i + 5))) {
-            throw new Error("Invalid unicode escape");
-          }
-          i += 5;
-        } else if (
-          esc === 0x22 || esc === 0x5c || esc === 0x2f ||
-          esc === 0x62 || esc === 0x66 || esc === 0x6e ||
-          esc === 0x72 || esc === 0x74
-        ) {
-          i += 1;
-        } else {
-          throw new Error("Invalid escape character");
-        }
-      } else if (c < 0x20) {
-        throw new Error("Unescaped control character");
-      } else {
-        i += 1;
-      }
-    }
-    throw new Error("Unterminated string");
-  }
-
-  function scanValue(depth, ptr) {
-    if (depth > MAX_JSON_DEPTH) {
-      throw new Error("JSON nesting depth exceeded");
-    }
-    skipWs();
-    if (i >= n) throw new Error("Unexpected end of JSON");
-    const c = text.charCodeAt(i);
-    if (c === 0x7b) {
-      i += 1;
-      skipWs();
-      const keys = new Set();
-      const entries = [];
-      if (i < n && text.charCodeAt(i) === 0x7d) {
-        i += 1;
-        if (depth === 0) topLevelCanonicalEntries = entries;
-        return "{}";
-      }
-      while (true) {
-        skipWs();
-        const key = scanString();
-        if (keys.has(key)) {
-          throw new Error(`Duplicate key: ${key}`);
-        }
-        keys.add(key);
-        skipWs();
-        if (i >= n || text.charCodeAt(i) !== 0x3a) throw new Error("Expected colon");
-        i += 1;
-        const childPtr = `${ptr}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
-        const valCanon = scanValue(depth + 1, childPtr);
-        entries.push([key, valCanon]);
-        skipWs();
-        if (i >= n) throw new Error("Unterminated object");
-        const sep = text.charCodeAt(i);
-        if (sep === 0x7d) {
-          i += 1;
-          entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-          if (depth === 0) topLevelCanonicalEntries = entries;
-          return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${v}`).join(",")}}`;
-        }
-        if (sep !== 0x2c) throw new Error("Expected comma or closing brace");
-        i += 1;
-      }
-    } else if (c === 0x5b) {
-      i += 1;
-      skipWs();
-      const items = [];
-      if (i < n && text.charCodeAt(i) === 0x5d) {
-        i += 1;
-        return "[]";
-      }
-      let idx = 0;
-      while (true) {
-        items.push(scanValue(depth + 1, `${ptr}/${idx}`));
-        idx += 1;
-        skipWs();
-        if (i >= n) throw new Error("Unterminated array");
-        const sep = text.charCodeAt(i);
-        if (sep === 0x5d) {
-          i += 1;
-          return `[${items.join(",")}]`;
-        }
-        if (sep !== 0x2c) throw new Error("Expected comma or closing bracket");
-        i += 1;
-      }
-    } else if (c === 0x22) {
-      return JSON.stringify(scanString());
-    } else if (c === 0x74) {
-      if (text.slice(i, i + 4) !== "true") throw new Error("Invalid literal");
-      i += 4;
-      return "true";
-    } else if (c === 0x66) {
-      if (text.slice(i, i + 5) !== "false") throw new Error("Invalid literal");
-      i += 5;
-      return "false";
-    } else if (c === 0x6e) {
-      if (text.slice(i, i + 4) !== "null") throw new Error("Invalid literal");
-      i += 4;
-      return "null";
-    } else {
-      const m = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
-      if (!m) throw new Error("Invalid JSON token");
-      const lex = m[0];
-      i += lex.length;
-      const numInfo = parseExactJsonNumberLexeme(lex);
-      if (!numInfo.isExactNonNegSafeInt) {
-        nonIntegerPaths.add(ptr);
-      }
-      return numInfo.canonical;
-    }
-  }
-
+  let parsed;
   try {
-    skipWs();
-    if (i >= n || text.charCodeAt(i) !== 0x7b) {
-      return { ok: false, reason: "JSON root must be an object" };
-    }
-    const exactCanonical = scanValue(0, "");
-    skipWs();
-    if (i !== n) {
-      return { ok: false, reason: "Trailing characters after JSON object" };
-    }
-    const parsed = JSON.parse(text);
-    if (!isPlainObject(parsed)) {
-      return { ok: false, reason: "JSON root must be an object" };
-    }
-    const exactCanonicalNoPrivate = `{${(topLevelCanonicalEntries || [])
-      .filter(([k]) => k !== "privateInputs")
-      .map(([k, v]) => `${JSON.stringify(k)}:${v}`)
-      .join(",")}}`;
-    PARSED_JSON_META.set(parsed, { nonIntegerPaths, exactCanonical, exactCanonicalNoPrivate });
-    return { ok: true, value: parsed };
+    parsed = JSON.parse(text);
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : "Invalid JSON" };
   }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, reason: "JSON root must be an object" };
+  }
+  if (exceedsJsonDepth(parsed, 0)) {
+    return { ok: false, reason: "JSON nesting depth exceeded" };
+  }
+  return { ok: true, value: parsed };
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +896,7 @@ function persistJsonAtomic(stateDir, filename, obj) {
 }
 
 function buildOfferingObject(tpl, revNum) {
-  const obj = {
+  return {
     id: tpl.id,
     revision: `r${revNum}`,
     form: tpl.form,
@@ -1038,12 +906,9 @@ function buildOfferingObject(tpl, revNum) {
     billingPrecision: tpl.billingPrecision ?? 8,
     components: tpl.components.map((c) => ({ ...c })),
     exitGraceSeconds: tpl.exitGraceSeconds,
+    acceptedMethods: [...tpl.acceptedMethods],
     termsUrl: `https://terms.host.example/v1/offerings/${tpl.id}`,
   };
-  if (tpl.acceptedMethods !== undefined) {
-    obj.acceptedMethods = [...tpl.acceptedMethods];
-  }
-  return obj;
 }
 
 function createInitialHostState() {
@@ -1111,8 +976,8 @@ function migrateOrValidateHostState(state, stateDir) {
   for (const [opId, op] of Object.entries(state.operations || {})) {
     if (!isPlainObject(op)) continue;
     if (!Object.hasOwn(op, "clientReference")) {
-      const liveR = state.resources?.[op.resourceUid];
-      const delR = state.deletedResources?.[op.resourceUid];
+      const liveR = ownGet(state.resources, op.resourceUid);
+      const delR = ownGet(state.deletedResources, op.resourceUid);
       if (liveR && Object.hasOwn(liveR, "clientReference")) {
         op.clientReference = liveR.clientReference;
       } else if (delR && Object.hasOwn(delR, "clientReference")) {
@@ -1124,7 +989,7 @@ function migrateOrValidateHostState(state, stateDir) {
   }
   for (const rcpt of state.receipts || []) {
     if (!rcpt.kind) {
-      const alw = state.allowances?.[rcpt.allowanceId];
+      const alw = ownGet(state.allowances, rcpt.allowanceId);
       if (!alw) {
         throw new Error(`Incompatible legacy host-state.json: receipt ${rcpt.id} references unknown allowance and lacks kind`);
       }
@@ -1141,9 +1006,13 @@ function migrateOrValidateHostState(state, stateDir) {
   }
   const tplMap = new Map(OFFERING_TEMPLATES.map((t) => [t.id, t]));
   for (const off of Object.values(state.offeringHistory || {})) {
-    if (off && typeof off.billingPrecision !== "number") {
-      const tpl = tplMap.get(off.id);
+    if (!off) continue;
+    const tpl = tplMap.get(off.id);
+    if (typeof off.billingPrecision !== "number") {
       off.billingPrecision = tpl?.billingPrecision ?? 8;
+    }
+    if (!Array.isArray(off.acceptedMethods)) {
+      off.acceptedMethods = tpl ? [...tpl.acceptedMethods] : [];
     }
   }
   if (!isPlainObject(state.exportUnavailable)) state.exportUnavailable = {};
@@ -1241,8 +1110,12 @@ function startHost(config) {
   const { state, targetState, railState, hmacKey } = loadOrCreateStores(config.stateDir);
   state.recordedMeasurements = Object.assign(Object.create(null), state.recordedMeasurements || {});
   if (!Array.isArray(state.delistedForms)) state.delistedForms = [];
+  const startupTplMap = new Map(OFFERING_TEMPLATES.map((t) => [t.id, t]));
   for (const off of Object.values(state.offeringHistory || {})) {
-    if (off && typeof off.billingPrecision !== "number") off.billingPrecision = 8;
+    if (!off) continue;
+    const tpl = startupTplMap.get(off.id);
+    if (typeof off.billingPrecision !== "number") off.billingPrecision = tpl?.billingPrecision ?? 8;
+    if (!Array.isArray(off.acceptedMethods)) off.acceptedMethods = tpl ? [...tpl.acceptedMethods] : [];
   }
 
   // Startup profile lifecycle guard (http.md §2): forbid disabling Settlement while bound live Resources,
@@ -1361,12 +1234,12 @@ function startHost(config) {
   function getCurrentOfferings() {
     return OFFERING_TEMPLATES
       .map((tpl) => {
-        const rev = state.offeringRevisions[tpl.id] || 1;
+        const rev = ownGet(state.offeringRevisions, tpl.id) || 1;
         const key = `${tpl.id}@r${rev}`;
-        if (!state.offeringHistory[key]) {
+        if (!ownGet(state.offeringHistory, key)) {
           state.offeringHistory[key] = buildOfferingObject(tpl, rev);
         }
-        return state.offeringHistory[key];
+        return ownGet(state.offeringHistory, key);
       })
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
@@ -1374,12 +1247,12 @@ function startHost(config) {
   function findCurrentOfferingById(id) {
     const tpl = OFFERING_TEMPLATES.find((t) => t.id === id);
     if (!tpl) return null;
-    const rev = state.offeringRevisions[tpl.id] || 1;
+    const rev = ownGet(state.offeringRevisions, tpl.id) || 1;
     const key = `${tpl.id}@r${rev}`;
-    if (!state.offeringHistory[key]) {
+    if (!ownGet(state.offeringHistory, key)) {
       state.offeringHistory[key] = buildOfferingObject(tpl, rev);
     }
-    return state.offeringHistory[key];
+    return ownGet(state.offeringHistory, key);
   }
 
   function actionCostScaled(offering, action) {
@@ -1403,30 +1276,12 @@ function startHost(config) {
     );
   }
 
-  function resolveOfferingAcceptedMethods(offering) {
-    if (Array.isArray(offering.resolvedAcceptedMethods)) {
-      return offering.resolvedAcceptedMethods;
-    }
-    if (Array.isArray(offering.acceptedMethods)) {
-      return offering.acceptedMethods;
-    }
-    return PAYMENT_METHODS.filter((m) => m.asset === offering.asset).map((m) => m.method);
-  }
-
-  function freezeOfferingSnapshot(offering) {
-    const snap = JSON.parse(JSON.stringify(offering));
-    if (!Array.isArray(snap.resolvedAcceptedMethods)) {
-      snap.resolvedAcceptedMethods = resolveOfferingAcceptedMethods(offering);
-    }
-    return snap;
-  }
-
   // -------------------------------------------------------------------------
   // Fault Injection Helper
   // -------------------------------------------------------------------------
 
   function consumeFault(point) {
-    const rem = state.faults[point] || 0;
+    const rem = ownGet(state.faults, point) || 0;
     if (rem <= 0) return false;
     if (rem === 1) {
       delete state.faults[point];
@@ -1446,7 +1301,7 @@ function startHost(config) {
   }
 
   function defaultLabelForPrincipal(principal) {
-    return DEFAULT_LABELS[principal] || principal;
+    return ownGet(DEFAULT_LABELS, principal) || principal;
   }
 
   function isReadOnlyIdentity(auth) {
@@ -1454,8 +1309,9 @@ function startHost(config) {
   }
 
   function hasIncludedEntitlement(principal) {
-    if (typeof state.entitlements[principal] === "boolean") {
-      return state.entitlements[principal];
+    const val = ownGet(state.entitlements, principal);
+    if (typeof val === "boolean") {
+      return val;
     }
     return principal === "principal-a";
   }
@@ -1573,11 +1429,11 @@ function startHost(config) {
   // -------------------------------------------------------------------------
 
   function getWalletBalanceScaled(principal) {
-    if (railState.wallets[principal] === undefined) {
+    if (ownGet(railState.wallets, principal) === undefined) {
       railState.wallets[principal] = DEFAULT_WALLET_SCALED.toString();
       saveRailState();
     }
-    return BigInt(railState.wallets[principal]);
+    return BigInt(ownGet(railState.wallets, principal));
   }
 
   function executeRailIntent(intent) {
@@ -1658,7 +1514,8 @@ function startHost(config) {
         set.add(r.uid);
       }
     }
-    if (res.phase === "pending" || res.phase === "deleting") {
+    // Only pending provisioning actions (create/update) hold unconfirmed spec references; DELETE adds none (http.md §5.6)
+    if (res.phase === "pending") {
       for (const r of extractSpecReferences(res.form, res.spec)) {
         set.add(r.uid);
       }
@@ -1690,7 +1547,7 @@ function startHost(config) {
       if (curr === sourceUid) return true;
       if (visited.has(curr)) continue;
       visited.add(curr);
-      const node = state.resources[curr];
+      const node = ownGet(state.resources, curr);
       if (!node) continue;
       for (const nextUid of getLiveReferencedUids(node)) {
         stack.push(nextUid);
@@ -1842,7 +1699,7 @@ function startHost(config) {
     const targetUids = [];
 
     for (const ref of refs) {
-      const target = state.resources[ref.uid];
+      const target = ownGet(state.resources, ref.uid);
       if (!target || !canReferenceResource(auth, target)) {
         return { ok: false, problem: "reference-not-found", detail: `Referenced resource not found: ${ref.field}` };
       }
@@ -1865,7 +1722,7 @@ function startHost(config) {
     }
 
     for (const ref of refs) {
-      const target = state.resources[ref.uid];
+      const target = ownGet(state.resources, ref.uid);
       if (target.confirmed === null || target.phase === "deleting") {
         return { ok: false, problem: "dependency-conflict", detail: `Referenced resource is not confirmed or is deleting: ${ref.field}` };
       }
@@ -1902,8 +1759,8 @@ function startHost(config) {
         allowanceId: res.settlement.allowanceId,
         offering: { ...res.settlement.offering },
         exitGraceSeconds: res.settlement.exitGraceSeconds,
-        exitDeadline: res.settlement.exitDeadline,
-        paused: res.settlement.paused,
+        exitDeadline: res.confirmed === null ? null : res.settlement.exitDeadline,
+        paused: res.confirmed === null ? false : res.settlement.paused,
       };
     }
     if (res.extensions && isPlainObject(res.extensions) && Object.keys(res.extensions).length > 0) {
@@ -2018,17 +1875,7 @@ function startHost(config) {
       res.settlement.paused = isFormComputePausable(res.form);
     } else {
       res.settlement.paused = false;
-      const op = state.operations[res.lastOperation];
-      const hasPendingPreStopProvision =
-        op &&
-        (op.action === "create" || op.action === "update") &&
-        op.status === "pending" &&
-        op.createdAtMs <= stopMs;
-      if (!hasPendingPreStopProvision) {
-        const existingMs = res.settlement.exitDeadline ? Date.parse(res.settlement.exitDeadline) : null;
-        const effectiveMs = existingMs !== null && existingMs > stopMs ? existingMs : stopMs;
-        res.settlement.exitDeadline = toIso(effectiveMs);
-      }
+      res.settlement.exitDeadline = null;
     }
   }
 
@@ -2182,17 +2029,18 @@ function startHost(config) {
 
   function isPendingIdempotencyRecord(rec) {
     if (rec.kind === "operation") {
-      const op = state.operations[rec.targetId];
+      const op = ownGet(state.operations, rec.targetId);
       return Boolean(op && op.status === "pending");
     }
     if (rec.kind === "allowance-open" || rec.kind === "allowance-fund") {
       const attemptId = rec.extra?.attemptId || null;
-      if (attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)) {
-        return state.checkoutAttempts[attemptId].status === "pending";
+      const att = ownGet(state.checkoutAttempts, attemptId);
+      if (att) {
+        return att.status === "pending";
       }
     }
     if (rec.kind === "allowance-close") {
-      const alw = state.allowances[rec.targetId];
+      const alw = ownGet(state.allowances, rec.targetId);
       return Boolean(alw && alw.status === "closing");
     }
     return false;
@@ -2200,14 +2048,14 @@ function startHost(config) {
 
   function cancelPendingCheckoutAttempts(alw) {
     if (alw.activeAttemptId) {
-      const att = state.checkoutAttempts[alw.activeAttemptId];
+      const att = ownGet(state.checkoutAttempts, alw.activeAttemptId);
       if (att && att.status === "pending") {
         att.status = "cancelled";
         extendIdempotencyRetentionForAttempt(att.attemptId);
       }
     }
     if (alw.pendingTopUp && alw.pendingTopUp.attemptId) {
-      const att = state.checkoutAttempts[alw.pendingTopUp.attemptId];
+      const att = ownGet(state.checkoutAttempts, alw.pendingTopUp.attemptId);
       if (att && att.status === "pending") {
         att.status = "cancelled";
         extendIdempotencyRetentionForAttempt(att.attemptId);
@@ -2422,16 +2270,14 @@ function startHost(config) {
 
   function releaseOperationHold(op) {
     if (!op.settlement || op.settlement.status !== "held") return;
-    const alw = state.allowances[op.settlement.allowanceId];
+    const alw = ownGet(state.allowances, op.settlement.allowanceId);
     const holdAmt = parseDecimal(op.settlement.holdAmount);
     op.settlement.status = "released";
     op.holdReleased = true;
     if (alw) {
       const curHeld = BigInt(alw.heldScaled);
       alw.heldScaled = (curHeld >= holdAmt ? curHeld - holdAmt : 0n).toString();
-      if (alw.status === "exhausted" && allowanceAvailableScaled(alw) > 0n) {
-        maybeReactivateExhaustedAllowance(alw);
-      } else if (alw.status === "closing" && canFinalizeClosingAllowance(alw)) {
+      if (alw.status === "closing" && canFinalizeClosingAllowance(alw)) {
         finalizeAllowanceClose(alw);
       }
     }
@@ -2440,7 +2286,7 @@ function startHost(config) {
   function captureOperationHold(op, res) {
     if (!op.settlement || op.settlement.status !== "held") return;
     if (op.holdReleased) return;
-    const alw = state.allowances[op.settlement.allowanceId];
+    const alw = ownGet(state.allowances, op.settlement.allowanceId);
     if (!alw) return;
     const holdAmt = parseDecimal(op.settlement.holdAmount);
     const curHeld = BigInt(alw.heldScaled);
@@ -2481,7 +2327,7 @@ function startHost(config) {
 
   function computeObservedAndOutputFromTarget(res) {
     if (res.form === FORM_KV) {
-      const entry = targetState.kvEntries[res.uid];
+      const entry = ownGet(targetState.kvEntries, res.uid);
       if (!entry) {
         return { observed: { entryExists: false }, output: {} };
       }
@@ -2492,7 +2338,7 @@ function startHost(config) {
     }
 
     if (res.form === FORM_NOTE) {
-      const note = targetState.notes[res.uid];
+      const note = ownGet(targetState.notes, res.uid);
       if (!note) {
         return { observed: { present: false }, output: {} };
       }
@@ -2503,11 +2349,11 @@ function startHost(config) {
     }
 
     if (res.form === FORM_GREETING) {
-      const g = targetState.greetings[res.uid];
+      const g = ownGet(targetState.greetings, res.uid);
       if (!g) {
         return { observed: { ready: false }, output: {} };
       }
-      const src = targetState.kvEntries[g.sourceUid];
+      const src = ownGet(targetState.kvEntries, g.sourceUid);
       const output = g.signature !== undefined ? { text: g.text, signature: g.signature } : { text: g.text };
       return {
         observed: {
@@ -2521,7 +2367,7 @@ function startHost(config) {
     }
 
     if (res.form === FORM_LINK) {
-      const node = targetState.linkNodes[res.uid];
+      const node = ownGet(targetState.linkNodes, res.uid);
       if (!node) {
         return { observed: { present: false }, output: {} };
       }
@@ -2535,12 +2381,12 @@ function startHost(config) {
 
   function applyTargetAction(res, op) {
     // Idempotent against target-state.json if already applied before crash-after-target-effect
-    if (targetState.appliedOps[op.id]) {
-      const prev = targetState.appliedOps[op.id];
-      if (prev.ok) {
+    const prevApplied = ownGet(targetState.appliedOps, op.id);
+    if (prevApplied) {
+      if (prevApplied.ok) {
         return op.action === "delete" ? { ok: true } : { ok: true, ...computeObservedAndOutputFromTarget(res) };
       }
-      return { ok: false, code: prev.code, message: prev.message, effect: prev.effect };
+      return { ok: false, code: prevApplied.code, message: prevApplied.message, effect: prevApplied.effect };
     }
 
     if (op.action === "delete") {
@@ -2582,13 +2428,13 @@ function startHost(config) {
     }
 
     if (res.form === FORM_GREETING) {
-      const src = targetState.kvEntries[res.spec.source.resourceUid];
+      const src = ownGet(targetState.kvEntries, res.spec.source.resourceUid);
       if (!src) {
         return { ok: false, code: "execution_failed", message: "Source entry unavailable in target", effect: "none" };
       }
       let noteEntry = null;
       if (res.spec.note) {
-        noteEntry = targetState.notes[res.spec.note.resourceUid];
+        noteEntry = ownGet(targetState.notes, res.spec.note.resourceUid);
         if (!noteEntry) {
           return { ok: false, code: "execution_failed", message: "Note entry unavailable in target", effect: "none" };
         }
@@ -2713,7 +2559,7 @@ function startHost(config) {
 
       // Exit protection if create/update finishes on a stopped Allowance (preserving full grace from unblock!)
       if (config.settlement && res.settlement && res.settlement.allowanceId) {
-        const alw = state.allowances[res.settlement.allowanceId];
+        const alw = ownGet(state.allowances, res.settlement.allowanceId);
         if (alw && (alw.status === "exhausted" || alw.status === "closing" || alw.status === "closed") && alw.stoppedAtMs !== null) {
           applyExitProtectionToResource(res, alw.stoppedAtMs, op.action !== "delete");
         }
@@ -2766,7 +2612,7 @@ function startHost(config) {
       }
       // Mirror completeOperationSuccess: set/extend exitDeadline when a create/update fails on a stopped Allowance
       if (config.settlement && res.settlement && res.settlement.allowanceId) {
-        const alw = state.allowances[res.settlement.allowanceId];
+        const alw = ownGet(state.allowances, res.settlement.allowanceId);
         if (alw && (alw.status === "exhausted" || alw.status === "closing" || alw.status === "closed") && alw.stoppedAtMs !== null) {
           applyExitProtectionToResource(res, alw.stoppedAtMs, op.action !== "delete" && res.confirmed !== null);
         }
@@ -2781,9 +2627,9 @@ function startHost(config) {
 
   function executeOperation(opId) {
     pendingTimers.delete(opId);
-    const op = state.operations[opId];
+    const op = ownGet(state.operations, opId);
     if (!op || op.status !== "pending" || op.reconciling) return;
-    const res = state.resources[op.resourceUid];
+    const res = ownGet(state.resources, op.resourceUid);
     if (!res) return;
 
     // Mark executing durably in host-state.json before touching independent target-state.json
@@ -2958,7 +2804,7 @@ function startHost(config) {
           advanceExportBlockExtension(res, now);
           if (transitionedThisTick.has(res.settlement.allowanceId)) continue;
           if (res.phase !== "pending") continue;
-          const alw = state.allowances[res.settlement.allowanceId];
+          const alw = ownGet(state.allowances, res.settlement.allowanceId);
           if (alw && (alw.status === "exhausted" || alw.status === "closing" || alw.status === "closed")) {
             const curDl = Date.parse(res.settlement.exitDeadline);
             const extendedMs = Math.max(curDl + advanceMs, now + res.settlement.exitGraceSeconds * 1000);
@@ -2972,7 +2818,7 @@ function startHost(config) {
     for (const op of Object.values(state.operations)) {
       if (op.status === "pending" && op.reconciling) {
         if (now - op.createdAtMs >= config.operationTimeoutSeconds * 1000) {
-          const res = state.resources[op.resourceUid] || null;
+          const res = ownGet(state.resources, op.resourceUid) || null;
           completeOperationFailure(op, res, "unknown", "execution_failed", "Operation timed out");
         }
       }
@@ -2993,7 +2839,7 @@ function startHost(config) {
       for (const alw of Object.values(state.allowances)) {
         if (alw.status === "pending" && alw.pendingOpenExpiresAtMs !== null && now >= alw.pendingOpenExpiresAtMs) {
           if (alw.activeAttemptId) {
-            const att = state.checkoutAttempts[alw.activeAttemptId];
+            const att = ownGet(state.checkoutAttempts, alw.activeAttemptId);
             if (att && att.status === "pending") {
               att.status = "expired_locally";
               att.failureMessage = "Checkout expired";
@@ -3009,7 +2855,7 @@ function startHost(config) {
           finalizeAllowanceClose(alw);
         }
         if (alw.pendingTopUp && now >= alw.pendingTopUp.expiresAtMs) {
-          const att = state.checkoutAttempts[alw.pendingTopUp.attemptId];
+          const att = ownGet(state.checkoutAttempts, alw.pendingTopUp.attemptId);
           if (att && att.status === "pending") {
             att.status = "expired_locally";
             att.failureMessage = "Top-up checkout expired";
@@ -3128,7 +2974,7 @@ function startHost(config) {
   }
 
   function sendProblem(res, problemKey, detail, extra = {}, extraHeaders = {}) {
-    const spec = PROBLEMS[problemKey];
+    const spec = ownGet(PROBLEMS, problemKey);
     if (!spec) {
       throw new Error(`Unknown problem key: ${problemKey}`);
     }
@@ -3384,7 +3230,7 @@ function startHost(config) {
       return null;
     }
 
-    const parsed = parseStrictJsonObject(buf);
+    const parsed = parseJsonObject(buf);
     if (!parsed.ok) {
       sendProblem(res, "invalid-request", parsed.reason);
       return null;
@@ -3446,10 +3292,6 @@ function startHost(config) {
 
   function computeBodyHashWithoutPrivateInputs(body) {
     if (body === null) return sha256Hex("null");
-    const meta = PARSED_JSON_META.get(body);
-    if (meta && typeof meta.exactCanonicalNoPrivate === "string") {
-      return sha256Hex(meta.exactCanonicalNoPrivate);
-    }
     const copy = {};
     for (const [k, v] of Object.entries(body)) {
       if (k === "privateInputs") continue;
@@ -3482,22 +3324,22 @@ function startHost(config) {
 
   function canReadIdempotencyResult(auth, rec) {
     if (rec.kind === "operation") {
-      const op = state.operations[rec.targetId];
+      const op = ownGet(state.operations, rec.targetId);
       if (!op) return false;
       return canReadOperation(auth, op);
     }
     if (rec.kind === "noop-update") {
-      const r = state.resources[rec.targetId] || state.deletedResources[rec.targetId];
+      const r = ownGet(state.resources, rec.targetId) || ownGet(state.deletedResources, rec.targetId);
       if (!r) return false;
       return evalResourcePerms(auth, r.owner, r.uid).read;
     }
     if (rec.kind === "resource-billing") {
-      const r = state.resources[rec.targetId];
+      const r = ownGet(state.resources, rec.targetId);
       if (!r) return false;
       return canReadResource(auth, r);
     }
     if (rec.kind === "allowance-open" || rec.kind === "allowance-fund" || rec.kind === "allowance-close") {
-      const alw = state.allowances[rec.targetId];
+      const alw = ownGet(state.allowances, rec.targetId);
       if (!alw) return false;
       return canReadAllowance(auth, alw);
     }
@@ -3506,7 +3348,7 @@ function startHost(config) {
 
   function checkIdempotencyReplay(auth, key, method, decodedPath, queryCanonical, expectedGeneration, body, res) {
     const mapKey = `${auth.principal}\0${key}`;
-    const rec = state.idempotency[mapKey];
+    const rec = ownGet(state.idempotency, mapKey);
     if (!rec) return { hit: false };
 
     if (!isPendingIdempotencyRecord(rec) && state.nowMs > rec.expiresAtMs) {
@@ -3534,7 +3376,7 @@ function startHost(config) {
 
     if (!same) {
       const extra = {};
-      if (rec.kind === "operation" && state.operations[rec.targetId]) {
+      if (rec.kind === "operation" && ownGet(state.operations, rec.targetId)) {
         extra.operationId = rec.targetId;
       }
       sendProblem(res, "idempotency-conflict", "Idempotency-Key already used with different request", extra);
@@ -3543,7 +3385,7 @@ function startHost(config) {
 
     // 3. Replay current outcome
     if (rec.kind === "operation") {
-      const op = state.operations[rec.targetId];
+      const op = ownGet(state.operations, rec.targetId);
       if (op.status === "pending") {
         sendJson(res, 202, formatOperation(op), { "Retry-After": "1" });
       } else {
@@ -3558,17 +3400,15 @@ function startHost(config) {
     }
 
     if (rec.kind === "resource-billing") {
-      const r = state.resources[rec.targetId];
+      const r = ownGet(state.resources, rec.targetId);
       sendJson(res, 200, formatResource(r));
       return { hit: true };
     }
 
     if (rec.kind === "allowance-open") {
-      const alw = state.allowances[rec.targetId];
+      const alw = ownGet(state.allowances, rec.targetId);
       const attemptId = rec.extra?.attemptId || null;
-      const att = attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)
-        ? state.checkoutAttempts[attemptId]
-        : null;
+      const att = ownGet(state.checkoutAttempts, attemptId) || null;
       if (alw.status === "pending") {
         sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
       } else if (alw.wasEverActivated || (att && att.status === "confirmed")) {
@@ -3588,11 +3428,9 @@ function startHost(config) {
     }
 
     if (rec.kind === "allowance-fund") {
-      const alw = state.allowances[rec.targetId];
+      const alw = ownGet(state.allowances, rec.targetId);
       const attemptId = rec.extra?.attemptId || null;
-      const att = attemptId && Object.hasOwn(state.checkoutAttempts, attemptId)
-        ? state.checkoutAttempts[attemptId]
-        : null;
+      const att = ownGet(state.checkoutAttempts, attemptId) || null;
       if (att) {
         if (att.status === "pending") {
           sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
@@ -3613,7 +3451,7 @@ function startHost(config) {
     }
 
     if (rec.kind === "allowance-close") {
-      const alw = state.allowances[rec.targetId];
+      const alw = ownGet(state.allowances, rec.targetId);
       if (alw.status === "closing") {
         sendJson(res, 202, formatAllowance(alw, auth), { "Retry-After": "1" });
       } else {
@@ -4076,7 +3914,7 @@ function startHost(config) {
         sendProblem(res, "invalid-request", "Request body is required");
         return;
       }
-      const parsed = parseStrictJsonObject(bodyRes.buffer);
+      const parsed = parseJsonObject(bodyRes.buffer);
       if (!parsed.ok) {
         sendProblem(res, "invalid-request", parsed.reason);
         return;
@@ -4319,7 +4157,7 @@ function startHost(config) {
       return;
     }
 
-    const login = isValidIdentifier(loginId) ? state.logins[loginId] : null;
+    const login = isValidIdentifier(loginId) ? ownGet(state.logins, loginId) : null;
 
     if (login) {
       const entry = loginPollFailures.get(login.id);
@@ -4479,7 +4317,7 @@ function startHost(config) {
       return;
     }
 
-    const sess = isValidIdentifier(sessionId) ? state.sessions[sessionId] : null;
+    const sess = isValidIdentifier(sessionId) ? ownGet(state.sessions, sessionId) : null;
     if (!sess || !canReadSession(auth, sess)) {
       sendProblem(res, "not-found", "Session not found");
       return;
@@ -4631,7 +4469,7 @@ function startHost(config) {
       let targetAlw = null;
       const alwId = body.settlement.allowanceId;
       if (alwId !== undefined && alwId !== null) {
-        const alw = Object.hasOwn(state.allowances, alwId) ? state.allowances[alwId] : null;
+        const alw = ownGet(state.allowances, alwId);
         if (!alw || !canReadAllowance(auth, alw)) {
           sendProblem(res, "reference-not-found", "Allowance not found");
           return;
@@ -4683,7 +4521,7 @@ function startHost(config) {
           sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
           return;
         }
-        if (!resolveOfferingAcceptedMethods(off).includes(alw.method)) {
+        if (!Array.isArray(off.acceptedMethods) || !off.acceptedMethods.includes(alw.method)) {
           sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
           return;
         }
@@ -4740,7 +4578,7 @@ function startHost(config) {
     };
 
     if (config.settlement && chosenOffering) {
-      const offSnap = freezeOfferingSnapshot(chosenOffering);
+      const offSnap = JSON.parse(JSON.stringify(chosenOffering));
       const boundAlwId = chosenAllowance ? chosenAllowance.id : null;
       resourceRec.settlement = {
         allowanceId: boundAlwId,
@@ -4872,14 +4710,14 @@ function startHost(config) {
     }
 
     if (filterRefs !== null) {
-      const target = state.resources[filterRefs];
+      const target = ownGet(state.resources, filterRefs);
       if (!target || !canReadResource(auth, target)) {
         sendJson(res, 200, { items: [], nextCursor: null });
         return;
       }
     }
     if (filterAlw !== null) {
-      const alw = state.allowances[filterAlw];
+      const alw = ownGet(state.allowances, filterAlw);
       if (!alw || !canReadAllowance(auth, alw)) {
         sendJson(res, 200, { items: [], nextCursor: null });
         return;
@@ -4925,7 +4763,7 @@ function startHost(config) {
       }
     }
 
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    const r = isValidIdentifier(uid) ? ownGet(state.resources, uid) : null;
     if (!r || !canReadResource(auth, r)) {
       sendProblem(res, "not-found", "Resource not found");
       return;
@@ -4934,14 +4772,14 @@ function startHost(config) {
     if (refresh) {
       if (r.phase === "pending" || r.phase === "deleting") {
         const extra = {};
-        const op = state.operations[r.lastOperation];
+        const op = ownGet(state.operations, r.lastOperation);
         if (op && canReadOperation(auth, op)) {
           extra.operationId = op.id;
         }
         sendProblem(res, "resource-busy", "Cannot refresh while an Operation is in progress", extra);
         return;
       }
-      const isExportUnavail = Boolean(state.exportUnavailable && Object.hasOwn(state.exportUnavailable, r.uid) && state.exportUnavailable[r.uid]);
+      const isExportUnavail = Boolean(ownGet(state.exportUnavailable, r.uid));
       if (isExportUnavail || consumeFault("target-unreachable")) {
         if (r.confirmed !== null && r.settlement && r.settlement.exitDeadline) {
           const curDlMs = Date.parse(r.settlement.exitDeadline);
@@ -4993,7 +4831,7 @@ function startHost(config) {
     const body = framed.body;
 
     // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    const r = isValidIdentifier(uid) ? ownGet(state.resources, uid) : null;
     if (!r || !canReadResource(auth, r)) {
       sendProblem(res, "not-found", "Resource not found");
       return;
@@ -5008,7 +4846,6 @@ function startHost(config) {
     }
 
     const allowedKeys = new Set(["spec", "privateInputs", "force", "extensions"]);
-    if (config.settlement) allowedKeys.add("settlement");
     for (const k of Object.keys(body)) {
       if (!allowedKeys.has(k)) {
         sendProblem(res, "invalid-request", `Unknown top-level field: ${k}`);
@@ -5037,33 +4874,6 @@ function startHost(config) {
       }
     }
 
-    let expectedOffering = null;
-    if (config.settlement && body.settlement !== undefined) {
-      if (!isPlainObject(body.settlement)) {
-        sendProblem(res, "invalid-request", "settlement must be a JSON object");
-        return;
-      }
-      for (const k of Object.keys(body.settlement)) {
-        if (k !== "expectedOffering") {
-          sendProblem(res, "invalid-request", `Unknown settlement field: ${k}`);
-          return;
-        }
-      }
-      if (body.settlement.expectedOffering !== undefined) {
-        const eo = body.settlement.expectedOffering;
-        if (
-          !isPlainObject(eo) ||
-          Object.keys(eo).length !== 2 ||
-          !isValidIdentifier(eo.id) ||
-          !isValidIdentifier(eo.revision)
-        ) {
-          sendProblem(res, "invalid-request", "settlement.expectedOffering must be { id, revision }");
-          return;
-        }
-        expectedOffering = eo;
-      }
-    }
-
     if (!canWriteResource(auth, r)) {
       sendProblem(res, "forbidden", "Principal lacks write permission on this Resource");
       return;
@@ -5072,63 +4882,10 @@ function startHost(config) {
     // Body-reference visibility (422 reference-not-found) BEFORE Expected-Generation (412) and resource-busy (409)
     for (const ref of extractSpecReferences(r.form, body.spec)) {
       if (!validateRefObject(body.spec[ref.field])) continue;
-      const target = state.resources[ref.uid];
+      const target = ownGet(state.resources, ref.uid);
       if (!target || !canReferenceResource(auth, target)) {
         sendProblem(res, "reference-not-found", `Referenced resource not found: ${ref.field}`);
         return;
-      }
-    }
-
-    let hasExtensionChange = false;
-    if (body.extensions !== undefined && Object.keys(body.extensions).length > 0) {
-      const currentExts = isPlainObject(r.extensions) ? r.extensions : {};
-      for (const [extKey, extVal] of Object.entries(body.extensions)) {
-        if (!Object.hasOwn(currentExts, extKey) || !deepEqual(extVal, currentExts[extKey])) {
-          hasExtensionChange = true;
-          break;
-        }
-      }
-    }
-
-    let isDefiniteSafeNoop = false;
-    if (
-      expectedGen === r.generation &&
-      r.phase === "idle" &&
-      r.confirmed !== null &&
-      body.privateInputs === undefined &&
-      body.force !== true &&
-      !hasExtensionChange &&
-      (!config.settlement || !expectedOffering || (
-        r.settlement &&
-        r.settlement.offering.id === expectedOffering.id &&
-        r.settlement.offering.revision === expectedOffering.revision
-      ))
-    ) {
-      const formDefForNoop = getImplementedFormSupport(r.form);
-      if (formDefForNoop && formDefForNoop.update) {
-        const noopSpecRes = validateAndNormalizeSpec(r.form, body.spec, r.confirmed.spec, r.confirmedPrivateInputs, undefined);
-        if (noopSpecRes.ok && deepEqual(noopSpecRes.spec, r.confirmed.spec)) {
-          isDefiniteSafeNoop = true;
-        }
-      }
-    }
-
-    // Bound-Allowance readability/charge checks (422/403) BEFORE Expected-Generation (412) and resource-busy (409)
-    if (config.settlement && !isDefiniteSafeNoop) {
-      if (r.offeringSnapshot?.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
-        sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
-        return;
-      }
-      if (r.settlement && r.settlement.allowanceId !== null) {
-        const alw = state.allowances[r.settlement.allowanceId];
-        if (!alw || !canReadAllowance(auth, alw)) {
-          sendProblem(res, "reference-not-found", "Bound Allowance not found");
-          return;
-        }
-        if (!canFundAllowance(auth, alw)) {
-          sendProblem(res, "forbidden", "Principal lacks charge permission on bound Allowance");
-          return;
-        }
       }
     }
 
@@ -5138,7 +4895,7 @@ function startHost(config) {
     }
     if (r.phase === "pending" || r.phase === "deleting") {
       const extra = {};
-      const op = state.operations[r.lastOperation];
+      const op = ownGet(state.operations, r.lastOperation);
       if (op && canReadOperation(auth, op)) extra.operationId = op.id;
       sendProblem(res, "resource-busy", "Resource has an Operation in progress", extra);
       return;
@@ -5171,19 +4928,18 @@ function startHost(config) {
       return;
     }
 
-    // Check expectedOffering precondition AFTER Expected-Generation (412) and BEFORE safe no-op 204
-    if (config.settlement && expectedOffering) {
-      if (
-        !r.settlement ||
-        r.settlement.offering.id !== expectedOffering.id ||
-        r.settlement.offering.revision !== expectedOffering.revision
-      ) {
-        sendProblem(res, "offering-changed", "Resource bound Offering differs from expectedOffering");
-        return;
+    let hasExtensionChange = false;
+    if (body.extensions !== undefined && Object.keys(body.extensions).length > 0) {
+      const currentExts = isPlainObject(r.extensions) ? r.extensions : {};
+      for (const [extKey, extVal] of Object.entries(body.extensions)) {
+        if (!Object.hasOwn(currentExts, extKey) || !deepEqual(extVal, currentExts[extKey])) {
+          hasExtensionChange = true;
+          break;
+        }
       }
     }
 
-    // Safe no-op 204 check (only when extensions is absent or requests no change relative to stored r.extensions)
+    // Safe no-op 204 check (only when FormSupport.update is true and extensions requests no change)
     if (
       r.phase === "idle" &&
       r.confirmed !== null &&
@@ -5198,37 +4954,40 @@ function startHost(config) {
       return;
     }
 
-    // Settlement funding checks: charge "create" price if Resource.confirmed === null!
+    // Settlement funding checks (skipped for grandfathered pre-Settlement unbound Resources where r.settlement is absent/null!)
+    // Charge "create" price if Resource.confirmed === null!
     const billedAction = r.confirmed === null ? "create" : "update";
     let boundAllowance = null;
     let holdScaled = 0n;
-    if (config.settlement && r.offeringSnapshot?.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
-      sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
-      return;
-    }
-    if (config.settlement && r.settlement && r.settlement.allowanceId !== null) {
-      const alw = state.allowances[r.settlement.allowanceId];
-      if (!alw || !canReadAllowance(auth, alw)) {
-        sendProblem(res, "reference-not-found", "Bound Allowance not found");
+    if (config.settlement && r.settlement) {
+      if (r.offeringSnapshot?.pricing === "included" && !hasIncludedEntitlement(auth.principal)) {
+        sendProblem(res, "forbidden", "Principal is not eligible for this included Offering");
         return;
       }
-      if (!canFundAllowance(auth, alw)) {
-        sendProblem(res, "forbidden", "Principal lacks charge permission on bound Allowance");
-        return;
+      if (r.settlement.allowanceId !== null) {
+        const alw = ownGet(state.allowances, r.settlement.allowanceId);
+        if (!alw || !canReadAllowance(auth, alw)) {
+          sendProblem(res, "reference-not-found", "Bound Allowance not found");
+          return;
+        }
+        if (!canFundAllowance(auth, alw)) {
+          sendProblem(res, "forbidden", "Principal lacks charge permission on bound Allowance");
+          return;
+        }
+        if (alw.status !== "active") {
+          sendProblem(res, "allowance-state-conflict", "Bound Allowance is not active");
+          return;
+        }
+        const offSnap = r.offeringSnapshot;
+        holdScaled = offSnap ? actionCostScaled(offSnap, billedAction) : 0n;
+        const avail = allowanceAvailableScaled(alw);
+        const hasPosMetered = offSnap ? offeringHasPositiveMetered(offSnap) : false;
+        if (avail < holdScaled || (hasPosMetered && avail <= holdScaled)) {
+          sendProblem(res, "allowance-exhausted", "Insufficient Allowance balance");
+          return;
+        }
+        boundAllowance = alw;
       }
-      if (alw.status !== "active") {
-        sendProblem(res, "allowance-state-conflict", "Bound Allowance is not active");
-        return;
-      }
-      const offSnap = r.offeringSnapshot;
-      holdScaled = offSnap ? actionCostScaled(offSnap, billedAction) : 0n;
-      const avail = allowanceAvailableScaled(alw);
-      const hasPosMetered = offSnap ? offeringHasPositiveMetered(offSnap) : false;
-      if (avail < holdScaled || (hasPosMetered && avail <= holdScaled)) {
-        sendProblem(res, "allowance-exhausted", "Insufficient Allowance balance");
-        return;
-      }
-      boundAllowance = alw;
     }
 
     const opId = `op-${padSeq(state.nextOpSeq++)}`;
@@ -5306,22 +5065,23 @@ function startHost(config) {
 
     // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2),
     // while allowing identical replay of a completed DELETE on a readable deleted Resource.
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    const r = isValidIdentifier(uid) ? ownGet(state.resources, uid) : null;
     if (!r || !canReadResource(auth, r)) {
-      const delRes = !r && isValidIdentifier(uid) ? state.deletedResources[uid] : null;
+      const delRes = !r && isValidIdentifier(uid) ? ownGet(state.deletedResources, uid) : null;
       const mapKey = `${auth.principal}\0${idemKey}`;
       const rec = delRes && evalResourcePerms(auth, delRes.owner, delRes.uid).read
-        ? state.idempotency[mapKey]
+        ? ownGet(state.idempotency, mapKey)
         : null;
+      const delOp = rec ? ownGet(state.operations, rec.targetId) : null;
       const isOwnDeleteReplay = Boolean(
         rec &&
         rec.kind === "operation" &&
         rec.method === "DELETE" &&
         rec.path === parsedTarget.decodedPath &&
         rec.queryCanonical === parsedTarget.queryCanonical &&
-        state.operations[rec.targetId] &&
-        state.operations[rec.targetId].action === "delete" &&
-        state.operations[rec.targetId].resourceUid === uid,
+        delOp &&
+        delOp.action === "delete" &&
+        delOp.resourceUid === uid,
       );
       if (!isOwnDeleteReplay) {
         sendProblem(res, "not-found", "Resource not found");
@@ -5353,7 +5113,7 @@ function startHost(config) {
     }
     if (r.phase === "pending" || r.phase === "deleting") {
       const extra = {};
-      const op = state.operations[r.lastOperation];
+      const op = ownGet(state.operations, r.lastOperation);
       if (op && canReadOperation(auth, op)) extra.operationId = op.id;
       sendProblem(res, "resource-busy", "Resource has an Operation in progress", extra);
       return;
@@ -5453,7 +5213,7 @@ function startHost(config) {
       items = items.filter((op) => {
         const ref = op.clientReference !== undefined
           ? op.clientReference
-          : (state.resources[op.resourceUid]?.clientReference ?? state.deletedResources[op.resourceUid]?.clientReference ?? null);
+          : (ownGet(state.resources, op.resourceUid)?.clientReference ?? ownGet(state.deletedResources, op.resourceUid)?.clientReference ?? null);
         return ref === filterClientRef;
       });
     }
@@ -5476,7 +5236,7 @@ function startHost(config) {
       sendProblem(res, "invalid-request", "GET /operations/{id} accepts no query parameters");
       return;
     }
-    const op = isValidIdentifier(opId) ? state.operations[opId] : null;
+    const op = isValidIdentifier(opId) ? ownGet(state.operations, opId) : null;
     if (!op) {
       sendProblem(res, "not-found", "Operation not found");
       return;
@@ -5550,7 +5310,7 @@ function startHost(config) {
     // Ensure current offerings are populated in offeringHistory
     getCurrentOfferings();
     const key = `${offeringId}@${revision}`;
-    const off = Object.hasOwn(state.offeringHistory, key) ? state.offeringHistory[key] : null;
+    const off = ownGet(state.offeringHistory, key) || null;
     if (!off) {
       sendProblem(res, "not-found", "Offering revision not found");
       return;
@@ -5685,8 +5445,8 @@ function startHost(config) {
     }
     if (!validateExtensionsField(body, res)) return;
 
-    if (typeof body.method !== "string" || body.method.length === 0) {
-      sendProblem(res, "invalid-request", "method must be a non-empty string");
+    if (!isValidExactUrl(body.method)) {
+      sendProblem(res, "invalid-request", "method must be a valid ExactUrl");
       return;
     }
     if (!isValidAssetCode(body.asset)) {
@@ -5701,11 +5461,11 @@ function startHost(config) {
 
     let windowSeconds = null;
     if (body.windowSeconds !== undefined && body.windowSeconds !== null) {
-      if (!isExactSpecIntegerField(body, "windowSeconds")) {
+      if (!isSpecInteger(body.windowSeconds)) {
         sendProblem(res, "invalid-request", "windowSeconds must be a non-negative integer or null");
         return;
       }
-      windowSeconds = body.windowSeconds;
+      windowSeconds = body.windowSeconds === 0 ? 0 : body.windowSeconds;
     }
 
     let clientReference = null;
@@ -5931,7 +5691,7 @@ function startHost(config) {
       sendProblem(res, "invalid-request", "GET /allowances/{id} accepts no query parameters");
       return;
     }
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    const alw = isValidIdentifier(alwId) ? ownGet(state.allowances, alwId) : null;
     if (!alw || !canReadAllowance(auth, alw)) {
       sendProblem(res, "not-found", "Allowance not found");
       return;
@@ -5952,7 +5712,7 @@ function startHost(config) {
     const body = framed.body;
 
     // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    const alw = isValidIdentifier(alwId) ? ownGet(state.allowances, alwId) : null;
     if (!alw || !canReadAllowance(auth, alw)) {
       sendProblem(res, "not-found", "Allowance not found");
       return;
@@ -5987,11 +5747,11 @@ function startHost(config) {
 
     let extendSeconds = 0;
     if (body.extendSeconds !== undefined) {
-      if (!isExactSpecIntegerField(body, "extendSeconds")) {
+      if (!isSpecInteger(body.extendSeconds)) {
         sendProblem(res, "invalid-request", "extendSeconds must be a non-negative integer");
         return;
       }
-      extendSeconds = body.extendSeconds;
+      extendSeconds = body.extendSeconds === 0 ? 0 : body.extendSeconds;
     }
 
     if (!canFundAllowance(auth, alw)) {
@@ -6020,7 +5780,11 @@ function startHost(config) {
 
     const methodDef = PAYMENT_METHOD_MAP.get(`${alw.method}\0${alw.asset}`);
     if (addScaled > 0n) {
-      if (!methodDef || !methodDef.supportsTopUp) {
+      if (!methodDef) {
+        sendProblem(res, "allowance-state-conflict", "Payment method is no longer active for top-ups");
+        return;
+      }
+      if (!methodDef.supportsTopUp) {
         sendProblem(res, "invalid-spec", "Payment method does not support top-ups");
         return;
       }
@@ -6036,7 +5800,7 @@ function startHost(config) {
         return;
       }
       // Reject before payment authorization if cumulative Allowance maxAmount exceeds 18-digit cap
-      // or gross/summary totals exceed 55-digit DecimalAmount bounds
+      // or gross/summary totals exceed 34-digit DecimalAmount bounds
       const nextMaxScaled = BigInt(alw.maxScaled) + addScaled;
       const estExistingTax = BigInt(alw.prepaidTaxScaled || "0");
       const estPostpaidTax = alw.billingModel === "postpaid" && BigInt(alw.lastTaxRateScaled || "0") > 0n
@@ -6196,7 +5960,7 @@ function startHost(config) {
     if (!framed) return;
 
     // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    const alw = isValidIdentifier(alwId) ? ownGet(state.allowances, alwId) : null;
     if (!alw || !canReadAllowance(auth, alw)) {
       sendProblem(res, "not-found", "Allowance not found");
       return;
@@ -6295,7 +6059,7 @@ function startHost(config) {
       return;
     }
 
-    const alw = isValidIdentifier(alwId) ? state.allowances[alwId] : null;
+    const alw = isValidIdentifier(alwId) ? ownGet(state.allowances, alwId) : null;
     if (!alw || !canReadAllowance(auth, alw)) {
       sendProblem(res, "not-found", "Allowance not found");
       return;
@@ -6355,7 +6119,7 @@ function startHost(config) {
     const body = framed.body;
 
     // URI target visibility (404) MUST run BEFORE exposing key-specific conflict or replay state (http.md §7, §10.2)
-    const r = isValidIdentifier(uid) ? state.resources[uid] : null;
+    const r = isValidIdentifier(uid) ? ownGet(state.resources, uid) : null;
     if (!r || !canReadResource(auth, r)) {
       sendProblem(res, "not-found", "Resource not found");
       return;
@@ -6400,7 +6164,7 @@ function startHost(config) {
     // Check referenced body allowanceId visibility (422) & charge permission (403) BEFORE Expected-Generation (412) per http.md §10.2!
     let targetAlw = null;
     if (body.allowanceId !== undefined && body.allowanceId !== null) {
-      const alw = Object.hasOwn(state.allowances, body.allowanceId) ? state.allowances[body.allowanceId] : null;
+      const alw = ownGet(state.allowances, body.allowanceId) || null;
       if (!alw || !canReadAllowance(auth, alw)) {
         sendProblem(res, "reference-not-found", "Allowance not found");
         return;
@@ -6437,7 +6201,7 @@ function startHost(config) {
     }
     if (r.phase === "pending" || r.phase === "deleting") {
       const extra = {};
-      const op = state.operations[r.lastOperation];
+      const op = ownGet(state.operations, r.lastOperation);
       if (op && canReadOperation(auth, op)) extra.operationId = op.id;
       sendProblem(res, "resource-busy", "Resource has an Operation in progress", extra);
       return;
@@ -6485,7 +6249,7 @@ function startHost(config) {
         sendProblem(res, "invalid-spec", "Offering asset does not match Allowance asset");
         return;
       }
-      if (!resolveOfferingAcceptedMethods(off).includes(alw.method)) {
+      if (!Array.isArray(off.acceptedMethods) || !off.acceptedMethods.includes(alw.method)) {
         sendProblem(res, "invalid-spec", "Allowance method is not accepted by this Offering");
         return;
       }
@@ -6498,7 +6262,7 @@ function startHost(config) {
     }
 
     // Close prior binding segment and append new segment atomically
-    const offSnap = freezeOfferingSnapshot(off);
+    const offSnap = JSON.parse(JSON.stringify(off));
     if (!Array.isArray(r.bindingHistory)) {
       r.bindingHistory = [];
     }
@@ -6931,7 +6695,7 @@ function startHost(config) {
       return null;
     }
     if (bodyRes.buffer.length === 0) return {};
-    const parsed = parseStrictJsonObject(bodyRes.buffer);
+    const parsed = parseJsonObject(bodyRes.buffer);
     if (!parsed.ok) {
       sendProblem(res, "invalid-request", parsed.reason);
       return null;
@@ -6970,56 +6734,6 @@ function startHost(config) {
       active.push({ startMs: cursor, endMs });
     }
     return active;
-  }
-
-  function findBindingSegmentForInterval(resRec, pStartMs, pEndMs, requestedAllowanceId) {
-    const history = Array.isArray(resRec.bindingHistory) && resRec.bindingHistory.length > 0
-      ? resRec.bindingHistory
-      : (resRec.offeringSnapshot
-        ? [{ allowanceId: resRec.settlement?.allowanceId ?? null, offeringSnapshot: resRec.offeringSnapshot, startMs: 0, endMs: null }]
-        : []);
-
-    if (history.length === 0) {
-      return { ok: false, problem: "not-found", detail: "No billing binding found for Resource" };
-    }
-
-    // Reject usage backdated before Resource creation / first binding startMs
-    if (pStartMs < history[0].startMs) {
-      return { ok: false, problem: "allowance-state-conflict", detail: "Usage interval begins before Resource binding start" };
-    }
-
-    // Reject intervals that cross any /billing switch boundary
-    for (const seg of history) {
-      if (seg.endMs !== null && pStartMs < seg.endMs && pEndMs > seg.endMs) {
-        return { ok: false, problem: "allowance-state-conflict", detail: "Usage interval crosses a /billing switch boundary" };
-      }
-    }
-
-    // Strict half-open [seg.startMs, seg.endMs) matching across ALL segments:
-    // - point reading (pStartMs === pEndMs): seg.startMs <= pStartMs && (seg.endMs === null || pStartMs < seg.endMs)
-    // - non-point interval (pStartMs < pEndMs): seg.startMs <= pStartMs && (seg.endMs === null || pEndMs <= seg.endMs)
-    let matched = null;
-    for (const seg of history) {
-      const startsOk = pStartMs >= seg.startMs;
-      const endsOk = seg.endMs === null
-        ? true
-        : (pStartMs === pEndMs ? pStartMs < seg.endMs : pEndMs <= seg.endMs);
-      if (startsOk && endsOk) {
-        matched = seg;
-        break;
-      }
-    }
-
-    if (!matched) {
-      return { ok: false, problem: "allowance-state-conflict", detail: "No billing binding covers the requested usage interval" };
-    }
-    if (requestedAllowanceId !== undefined && matched.allowanceId !== requestedAllowanceId) {
-      return { ok: false, problem: "allowance-state-conflict", detail: "Requested allowanceId does not match Resource binding for that interval" };
-    }
-    if (matched.allowanceId === null) {
-      return { ok: false, problem: "invalid-spec", detail: "Resource was bound to an unbound free Offering during that interval" };
-    }
-    return { ok: true, segment: matched };
   }
 
   async function handleAdminRequest(req, res) {
@@ -7067,18 +6781,18 @@ function startHost(config) {
           sendProblem(res, "invalid-request", "Unknown fault point");
           return;
         }
-        const count = body.count === undefined ? 1 : body.count;
-        if (body.count !== undefined && !isExactSpecIntegerField(body, "count")) {
+        if (body.count !== undefined && !isSpecInteger(body.count)) {
           sendProblem(res, "invalid-request", "count must be a non-negative integer");
           return;
         }
+        const count = body.count === undefined ? 1 : (body.count === 0 ? 0 : body.count);
         if (count === 0) {
           delete state.faults[body.point];
         } else {
-          state.faults[body.point] = (state.faults[body.point] || 0) + count;
+          state.faults[body.point] = (ownGet(state.faults, body.point) || 0) + count;
         }
         saveHostState();
-        sendJson(res, 200, { point: body.point, count: state.faults[body.point] || 0 });
+        sendJson(res, 200, { point: body.point, count: ownGet(state.faults, body.point) || 0 });
         return;
       }
 
@@ -7086,7 +6800,7 @@ function startHost(config) {
       if (pathname === "/target/resolve" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const op = typeof body.operationId === "string" ? state.operations[body.operationId] : null;
+        const op = typeof body.operationId === "string" ? ownGet(state.operations, body.operationId) : null;
         if (!op || op.status !== "pending" || !op.reconciling) {
           sendProblem(res, "not-found", "No reconciling Operation found with that ID");
           return;
@@ -7096,10 +6810,10 @@ function startHost(config) {
           sendProblem(res, "invalid-request", "outcome must be complete, none, or partial");
           return;
         }
-        const r = state.resources[op.resourceUid];
+        const r = ownGet(state.resources, op.resourceUid) || null;
         // If independent target-state.json ALREADY recorded the applied effect (e.g. after crash-after-target-effect),
         // reconcile directly from target-state.json without re-applying or contradicting durable target reality!
-        const recorded = targetState.appliedOps[op.id] || null;
+        const recorded = ownGet(targetState.appliedOps, op.id) || null;
         if (recorded) {
           if (recorded.ok) {
             const targetResult = op.action === "delete"
@@ -7179,7 +6893,7 @@ function startHost(config) {
           state.exportUnavailable[uid] = true;
         } else {
           delete state.exportUnavailable[uid];
-          const r = Object.hasOwn(state.resources, uid) ? state.resources[uid] : null;
+          const r = ownGet(state.resources, uid) || null;
           if (r && r.exportBlockedSinceMs !== null && r.exportBlockedSinceMs !== undefined) {
             advanceExportBlockExtension(r, state.nowMs);
             r.exportBlockedSinceMs = null;
@@ -7224,8 +6938,8 @@ function startHost(config) {
         }
         const measurementId = body.measurementId;
 
-        const qtyStr = typeof body.quantity === "number" && isExactSpecIntegerField(body, "quantity")
-          ? String(body.quantity)
+        const qtyStr = typeof body.quantity === "number" && isSpecInteger(body.quantity)
+          ? String(body.quantity === 0 ? 0 : body.quantity)
           : body.quantity;
         if (typeof qtyStr !== "string" || !NON_NEG_INT_STR_RE.test(qtyStr)) {
           sendProblem(res, "invalid-request", "quantity must be a non-negative integer string");
@@ -7245,10 +6959,12 @@ function startHost(config) {
           sendProblem(res, "invalid-request", "resourceUid and componentId are required strings");
           return;
         }
+        if (body.allowanceId !== undefined && typeof body.allowanceId !== "string") {
+          sendProblem(res, "invalid-request", "allowanceId must be a string when provided");
+          return;
+        }
 
-        const existingMeas = Object.hasOwn(state.recordedMeasurements, measurementId)
-          ? state.recordedMeasurements[measurementId]
-          : null;
+        const existingMeas = ownGet(state.recordedMeasurements, measurementId) || null;
         if (existingMeas) {
           const measIds = Array.isArray(existingMeas.usageRecordIds) && existingMeas.usageRecordIds.length > 0
             ? existingMeas.usageRecordIds
@@ -7272,14 +6988,12 @@ function startHost(config) {
             return;
           }
           if (existingRecs.length > 1) {
-            const wireRecs = existingRecs.map(({ recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...w }) => w);
+            const wireRecs = existingRecs.map(({ recordedAtMs: _ignored, ...w }) => w);
             const lastRec = existingRecs[existingRecs.length - 1];
-            const lastAlw = Object.hasOwn(state.allowances, lastRec.allowanceId)
-              ? state.allowances[lastRec.allowanceId]
-              : null;
+            const lastAlw = ownGet(state.allowances, lastRec.allowanceId) || null;
             const touchedAlws = [];
             for (const u of existingRecs) {
-              const a = state.allowances[u.allowanceId];
+              const a = ownGet(state.allowances, u.allowanceId);
               if (a && !touchedAlws.includes(a)) touchedAlws.push(a);
             }
             if (lastAlw) {
@@ -7293,42 +7007,19 @@ function startHost(config) {
               return;
             }
           } else {
-            const existingAlw = existingRec && Object.hasOwn(state.allowances, existingRec.allowanceId)
-              ? state.allowances[existingRec.allowanceId]
-              : null;
+            const existingAlw = existingRec ? (ownGet(state.allowances, existingRec.allowanceId) || null) : null;
             if (existingRec && existingAlw) {
-              const { recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...wireRec } = existingRec;
+              const { recordedAtMs: _ignored, ...wireRec } = existingRec;
               sendJson(res, 200, { usageRecord: wireRec, allowance: formatAllowance(existingAlw, null), deduplicated: true });
               return;
             }
           }
         }
 
-        const r = (Object.hasOwn(state.resources, body.resourceUid) ? state.resources[body.resourceUid] : null) ||
-          (Object.hasOwn(state.deletedResources, body.resourceUid) ? state.deletedResources[body.resourceUid] : null);
+        const r = ownGet(state.resources, body.resourceUid) || ownGet(state.deletedResources, body.resourceUid) || null;
         if (!r) {
           sendProblem(res, "not-found", "Resource not found");
           return;
-        }
-
-        // Enforce earliest unrecovered DELETE cutoff and historical stopped intervals
-        if (
-          r.billingStoppedAtMs !== null &&
-          (pEndMs > r.billingStoppedAtMs || (pStartMs === pEndMs && pStartMs >= r.billingStoppedAtMs))
-        ) {
-          sendProblem(res, "allowance-state-conflict", "Metered accrual cannot extend past DELETE acceptance");
-          return;
-        }
-        if (Array.isArray(r.stoppedIntervals)) {
-          for (const iv of r.stoppedIntervals) {
-            const overlaps = pStartMs === pEndMs
-              ? (pStartMs >= iv.startMs && pStartMs < iv.endMs)
-              : (pEndMs > iv.startMs && pStartMs < iv.endMs);
-            if (overlaps) {
-              sendProblem(res, "allowance-state-conflict", "Metered interval overlaps a DELETE-stopped interval");
-              return;
-            }
-          }
         }
 
         const history = Array.isArray(r.bindingHistory) && r.bindingHistory.length > 0
@@ -7336,8 +7027,97 @@ function startHost(config) {
           : (r.offeringSnapshot
             ? [{ allowanceId: r.settlement?.allowanceId ?? null, offeringSnapshot: r.offeringSnapshot, startMs: 0, endMs: null }]
             : []);
-        const overlappingBindings = [];
-        if (pEndMs > pStartMs && history.length > 0 && pStartMs >= history[0].startMs) {
+        if (history.length === 0) {
+          sendProblem(res, "not-found", "No billing binding found for Resource");
+          return;
+        }
+        if (pStartMs < history[0].startMs) {
+          sendProblem(res, "allowance-state-conflict", "Usage interval begins before Resource binding start");
+          return;
+        }
+
+        // Earliest unrecovered DELETE cutoff and historical DELETE stopped windows
+        const resourceStoppedList = [];
+        if (Array.isArray(r.stoppedIntervals)) {
+          for (const iv of r.stoppedIntervals) {
+            resourceStoppedList.push({ startMs: iv.startMs, endMs: iv.endMs });
+          }
+        }
+        if (r.billingStoppedAtMs !== null && r.billingStoppedAtMs !== undefined) {
+          resourceStoppedList.push({ startMs: r.billingStoppedAtMs, endMs: Infinity });
+        }
+
+        // Unified boundary-partitioning path for both single-binding and multi-binding intervals (settlement.md §2, §6)
+        const qty = BigInt(qtyStr);
+        const activePieces = [];
+
+        if (pStartMs === pEndMs) {
+          // Point reading: reject if inside any DELETE-stopped window, else attribute via half-open [seg.startMs, seg.endMs)
+          for (const iv of resourceStoppedList) {
+            if (pStartMs >= iv.startMs && pStartMs < iv.endMs) {
+              sendProblem(res, "allowance-state-conflict", "Metered accrual cannot occur in a DELETE-stopped period");
+              return;
+            }
+          }
+          let seg = null;
+          for (const candidate of history) {
+            if (pStartMs >= candidate.startMs && (candidate.endMs === null || pStartMs < candidate.endMs)) {
+              seg = candidate;
+              break;
+            }
+          }
+          if (!seg) {
+            sendProblem(res, "allowance-state-conflict", "No billing binding covers the requested usage timestamp");
+            return;
+          }
+          if (body.allowanceId !== undefined && seg.allowanceId !== body.allowanceId) {
+            sendProblem(res, "allowance-state-conflict", "Requested allowanceId does not match Resource binding for that interval");
+            return;
+          }
+          if (seg.allowanceId === null) {
+            sendProblem(res, "invalid-spec", "Resource was bound to an unbound free Offering during that interval");
+            return;
+          }
+          const alw = ownGet(state.allowances, seg.allowanceId);
+          if (!alw) {
+            sendProblem(res, "not-found", "Allowance not found");
+            return;
+          }
+          if (alw.status === "pending" || alw.status === "closed") {
+            sendProblem(res, "allowance-state-conflict", `Cannot record usage on ${alw.status} Allowance`);
+            return;
+          }
+          if (alw.stoppedAtMs !== null && pStartMs >= alw.stoppedAtMs) {
+            sendProblem(res, "allowance-state-conflict", "Metered accrual cannot occur at or after Allowance.stoppedAt");
+            return;
+          }
+          if (Array.isArray(alw.stoppedIntervals)) {
+            for (const iv of alw.stoppedIntervals) {
+              if (pStartMs >= iv.startMs && pStartMs < iv.endMs) {
+                sendProblem(res, "allowance-state-conflict", "Metered accrual falls within a historical Allowance stopped interval");
+                return;
+              }
+            }
+          }
+          const offSnap = seg.offeringSnapshot;
+          const comp = offSnap.components.find((c) => c.id === body.componentId && c.kind === "metered");
+          if (!comp) {
+            sendProblem(res, "invalid-spec", "Metered component not found on Resource Offering for that interval");
+            return;
+          }
+          activePieces.push({
+            seg,
+            alw,
+            offSnap,
+            comp,
+            startMs: pStartMs,
+            endMs: pEndMs,
+            durMs: 0n,
+            subQty: qty,
+          });
+        } else {
+          // Non-point interval [pStartMs, pEndMs): partition across /billing switches, Allowance stoppedAt/stoppedIntervals, and DELETE cutoff
+          const overlappingBindings = [];
           for (const seg of history) {
             const segEnd = seg.endMs === null ? Infinity : seg.endMs;
             const ovStart = Math.max(pStartMs, seg.startMs);
@@ -7346,23 +7126,28 @@ function startHost(config) {
               overlappingBindings.push({ seg, startMs: ovStart, endMs: ovEnd });
             }
           }
-        }
+          if (overlappingBindings.length === 0) {
+            sendProblem(res, "allowance-state-conflict", "No billing binding covers the requested usage interval");
+            return;
+          }
+          if (body.allowanceId !== undefined) {
+            for (const ov of overlappingBindings) {
+              if (ov.seg.allowanceId !== body.allowanceId) {
+                sendProblem(res, "allowance-state-conflict", "Requested allowanceId does not match Resource binding for that interval");
+                return;
+              }
+            }
+          }
 
-        // Multi-binding single-interval allocation (settlement.md §2, §6) when allowanceId is omitted
-        // and [periodStart, periodEnd) crosses one or more /billing switch boundaries.
-        if (body.allowanceId === undefined && pEndMs > pStartMs && overlappingBindings.length > 1) {
-          const totalDurationMs = BigInt(pEndMs - pStartMs);
-          const qty = BigInt(qtyStr);
-          const activePieces = [];
           let anyStopped = false;
-
+          let anyFree = false;
           for (const ov of overlappingBindings) {
             const seg = ov.seg;
             if (seg.allowanceId === null) {
-              // Unbound "free" segment: non-billable tariff boundary
+              anyFree = true;
               continue;
             }
-            const alw = state.allowances[seg.allowanceId];
+            const alw = ownGet(state.allowances, seg.allowanceId);
             if (!alw) {
               sendProblem(res, "not-found", "Allowance not found");
               return;
@@ -7371,7 +7156,7 @@ function startHost(config) {
               sendProblem(res, "allowance-state-conflict", "Cannot record usage on pending Allowance");
               return;
             }
-            const stoppedList = [];
+            const stoppedList = [...resourceStoppedList];
             if (Array.isArray(alw.stoppedIntervals)) {
               for (const iv of alw.stoppedIntervals) {
                 stoppedList.push({ startMs: iv.startMs, endMs: iv.endMs });
@@ -7408,306 +7193,130 @@ function startHost(config) {
                 endMs: sub.endMs,
                 durMs: BigInt(sub.endMs - sub.startMs),
                 subQty: 0n,
-                rawScaled: 0n,
               });
             }
           }
 
           if (activePieces.length === 0) {
             if (anyStopped) {
-              sendProblem(res, "allowance-state-conflict", "Metered interval falls entirely within stopped Allowance periods");
+              sendProblem(res, "allowance-state-conflict", "Metered interval falls entirely within stopped Allowance or DELETE periods");
+            } else if (anyFree) {
+              sendProblem(res, "invalid-spec", "Resource was bound to an unbound free Offering during that interval");
             } else {
               sendProblem(res, "invalid-spec", "Metered component not found on Resource Offering for that interval");
             }
             return;
           }
 
-          // Partition quantity proportionally by elapsed ms, assigning remainder to the latest active segment
+          // Allocate whole-integer sub-interval quantities proportionally by elapsed ms
+          // (half-up rounding clamped to [1, qty] prevents floor-drop of positive usage to 0;
+          // remainder assigned to latest active segment preserves exact sum(subQty) === billableQty).
+          const totalDurMs = BigInt(pEndMs - pStartMs);
           let activeDurMs = 0n;
           for (const p of activePieces) activeDurMs += p.durMs;
-          const totalBillableQty = activeDurMs === totalDurationMs
-            ? qty
-            : (qty * activeDurMs) / totalDurationMs;
+          let billableQty = 0n;
+          if (qty > 0n && activeDurMs > 0n) {
+            if (activeDurMs === totalDurMs) {
+              billableQty = qty;
+            } else {
+              billableQty = (qty * activeDurMs + totalDurMs / 2n) / totalDurMs;
+              if (billableQty < 1n) billableQty = 1n;
+              if (billableQty > qty) billableQty = qty;
+            }
+          }
           let allocatedQty = 0n;
           for (let i = 0; i < activePieces.length - 1; i += 1) {
-            const sq = (qty * activePieces[i].durMs) / totalDurationMs;
+            const sq = (billableQty * activePieces[i].durMs) / activeDurMs;
             activePieces[i].subQty = sq;
             allocatedQty += sq;
           }
-          activePieces[activePieces.length - 1].subQty = totalBillableQty - allocatedQty;
+          activePieces[activePieces.length - 1].subQty = billableQty - allocatedQty;
+        }
 
-          // Group consecutive adjacent active segments that share the exact same Offering (id, revision)
-          // into contiguous tariff runs; tariff changes or stop gaps partition into independent runs.
-          const tariffRuns = [];
-          for (const piece of activePieces) {
-            const curRun = tariffRuns[tariffRuns.length - 1];
-            const prev = curRun ? curRun[curRun.length - 1] : null;
+        // Round each active (Allowance, Offering) segment independently via per-bucket cumulative ceil
+        // at the bound Offering's billingPrecision (0..8), then charge and check exhaustion.
+        const createdRecs = [];
+        const touchedAllowances = [];
+        for (const p of activePieces) {
+          const alw = p.alw;
+          const offSnap = p.offSnap;
+          const comp = p.comp;
+          const unitQty = BigInt(comp.unitQuantity);
+          const unitPriceScaled = parseDecimal(comp.unitPrice);
+          const billingPrecision = Number.isInteger(offSnap.billingPrecision) && offSnap.billingPrecision >= 0 && offSnap.billingPrecision <= 8
+            ? offSnap.billingPrecision
+            : 8;
+          const factor = 10n ** BigInt(8 - billingPrecision);
+          const denom = unitQty * factor;
+          const ceilBucket = (totalQty) => (
+            totalQty === 0n || unitPriceScaled === 0n
+              ? 0n
+              : ((totalQty * unitPriceScaled + denom - 1n) / denom) * factor
+          );
+
+          let prevBucketQty = 0n;
+          for (const u of state.usageRecords) {
             if (
-              prev &&
-              prev.endMs === piece.startMs &&
-              prev.offSnap.id === piece.offSnap.id &&
-              prev.offSnap.revision === piece.offSnap.revision
+              u.kind === "metered" &&
+              u.allowanceId === alw.id &&
+              u.resourceUid === r.uid &&
+              u.componentId === comp.id &&
+              parseRfc3339Utc(u.periodStart) === p.startMs &&
+              parseRfc3339Utc(u.periodEnd) === p.endMs
             ) {
-              curRun.push(piece);
-            } else {
-              tariffRuns.push([piece]);
+              prevBucketQty += BigInt(u.quantity || "0");
             }
           }
+          const prevBucketCeil = ceilBucket(prevBucketQty);
+          const newBucketCeil = ceilBucket(prevBucketQty + p.subQty);
+          const rawScaled = newBucketCeil > prevBucketCeil ? newBucketCeil - prevBucketCeil : 0n;
 
-          for (const run of tariffRuns) {
-            const offSnap = run[0].offSnap;
-            const comp = run[0].comp;
-            const unitQty = BigInt(comp.unitQuantity);
-            const unitPriceScaled = parseDecimal(comp.unitPrice);
-            const billingPrecision = Number.isInteger(offSnap.billingPrecision) && offSnap.billingPrecision >= 0 && offSnap.billingPrecision <= 8
-              ? offSnap.billingPrecision
-              : 8;
-            const factor = 10n ** BigInt(8 - billingPrecision);
-            const denom = unitQty * factor;
-            const ceilRun = (q) => (
-              q === 0n || unitPriceScaled === 0n
-                ? 0n
-                : ((q * unitPriceScaled + denom - 1n) / denom) * factor
-            );
+          const avail = allowanceAvailableScaled(alw);
+          const exceeded = rawScaled > avail;
+          const chargeScaled = exceeded ? avail : rawScaled;
+          alw.chargedScaled = (BigInt(alw.chargedScaled) + chargeScaled).toString();
 
-            if (run.length === 1) {
-              const p = run[0];
-              let prevBucketQty = 0n;
-              for (const u of state.usageRecords) {
-                if (
-                  u.kind === "metered" &&
-                  u.allowanceId === p.alw.id &&
-                  u.resourceUid === r.uid &&
-                  u.componentId === comp.id &&
-                  parseRfc3339Utc(u.periodStart) === p.startMs &&
-                  parseRfc3339Utc(u.periodEnd) === p.endMs
-                ) {
-                  prevBucketQty += BigInt(u.quantity || "0");
-                }
-              }
-              const prevCeil = ceilRun(prevBucketQty);
-              const nextCeil = ceilRun(prevBucketQty + p.subQty);
-              p.rawScaled = nextCeil > prevCeil ? nextCeil - prevCeil : 0n;
-            } else {
-              // Cumulative multi-reading single-interval ceil over full run quantity,
-              // floor-at-billingPrecision for earlier bindings and exact residual to latest binding,
-              // charging ONLY the exact delta over previously recorded segment charges (zero double-rounding!)
-              let cumRunQty = 0n;
-              const segStates = run.map((p) => {
-                let prevSegQty = 0n;
-                let prevSegCharged = 0n;
-                for (const u of state.usageRecords) {
-                  if (
-                    u.kind === "metered" &&
-                    u.allowanceId === p.alw.id &&
-                    u.resourceUid === r.uid &&
-                    u.componentId === comp.id &&
-                    parseRfc3339Utc(u.periodStart) === p.startMs &&
-                    parseRfc3339Utc(u.periodEnd) === p.endMs
-                  ) {
-                    prevSegQty += BigInt(u.quantity || "0");
-                    prevSegCharged += u.preCapScaled !== undefined ? BigInt(u.preCapScaled) : parseDecimal(u.amount);
-                  }
-                }
-                const cumSegQty = prevSegQty + p.subQty;
-                cumRunQty += cumSegQty;
-                return { piece: p, prevSegQty, prevSegCharged, cumSegQty };
-              });
-
-              const cumRunCeil = ceilRun(cumRunQty);
-              const prevRunCharged = segStates.reduce((acc, st) => acc + st.prevSegCharged, 0n);
-              let runDeltaRemaining = cumRunCeil > prevRunCharged ? cumRunCeil - prevRunCharged : 0n;
-              const cumTotalUnits = cumRunCeil / factor;
-              let allocatedUnits = 0n;
-              for (let j = 0; j < segStates.length; j += 1) {
-                const st = segStates[j];
-                let targetUnits;
-                if (j < segStates.length - 1) {
-                  targetUnits = cumRunQty === 0n || cumTotalUnits === 0n
-                    ? 0n
-                    : (cumTotalUnits * st.cumSegQty) / cumRunQty;
-                  allocatedUnits += targetUnits;
-                } else {
-                  targetUnits = cumTotalUnits - allocatedUnits;
-                }
-                const cumSegTarget = targetUnits * factor;
-                if (j < segStates.length - 1) {
-                  const want = cumSegTarget > st.prevSegCharged ? cumSegTarget - st.prevSegCharged : 0n;
-                  const grant = want < runDeltaRemaining ? want : runDeltaRemaining;
-                  st.piece.rawScaled = grant;
-                  runDeltaRemaining -= grant;
-                } else {
-                  st.piece.rawScaled = runDeltaRemaining;
-                }
-              }
-            }
-          }
-
-          const createdRecs = [];
-          const touchedAllowances = [];
-          for (const p of activePieces) {
-            const alw = p.alw;
-            const avail = allowanceAvailableScaled(alw);
-            const exceeded = p.rawScaled > avail;
-            const chargeScaled = exceeded ? avail : p.rawScaled;
-            alw.chargedScaled = (BigInt(alw.chargedScaled) + chargeScaled).toString();
-            const usgId = `usg-${padSeq(state.nextUsageSeq++)}`;
-            const rec = {
-              id: usgId,
-              allowanceId: alw.id,
-              resourceUid: r.uid,
-              operationId: null,
-              offering: { id: p.offSnap.id, revision: p.offSnap.revision },
-              kind: "metered",
-              componentId: p.comp.id,
-              meter: p.comp.meter,
-              quantity: p.subQty.toString(),
-              periodStart: p.startMs === pStartMs ? body.periodStart : toIso(p.startMs),
-              periodEnd: p.endMs === pEndMs ? body.periodEnd : toIso(p.endMs),
-              asset: alw.asset,
-              amount: formatDecimal(chargeScaled),
-              preCapScaled: p.rawScaled.toString(),
-              recordedAt: nowIso(),
-              recordedAtMs: state.nowMs,
-            };
-            state.usageRecords.push(rec);
-            createdRecs.push(rec);
-            if (alw.status === "active" && p.rawScaled > 0n && exceeded && allowanceAvailableScaled(alw) === 0n) {
-              alw.status = "exhausted";
-              alw.stoppedAtMs = state.nowMs;
-              applyExitProtectionToBoundResources(alw, state.nowMs);
-            }
-            if (!touchedAllowances.includes(alw)) {
-              touchedAllowances.push(alw);
-            }
-          }
-
-          state.recordedMeasurements[measurementId] = {
-            usageRecordId: createdRecs[0].id,
-            usageRecordIds: createdRecs.map((u) => u.id),
-            resourceUid: body.resourceUid,
-            componentId: body.componentId,
-            periodStart: body.periodStart,
-            periodEnd: body.periodEnd,
-            quantity: qtyStr,
+          const usgId = `usg-${padSeq(state.nextUsageSeq++)}`;
+          const rec = {
+            id: usgId,
+            allowanceId: alw.id,
+            resourceUid: r.uid,
+            operationId: null,
+            offering: { id: offSnap.id, revision: offSnap.revision },
+            kind: "metered",
+            componentId: comp.id,
+            meter: comp.meter,
+            quantity: p.subQty.toString(),
+            periodStart: p.startMs === pStartMs ? body.periodStart : toIso(p.startMs),
+            periodEnd: p.endMs === pEndMs ? body.periodEnd : toIso(p.endMs),
+            asset: alw.asset,
+            amount: formatDecimal(chargeScaled),
+            recordedAt: nowIso(),
+            recordedAtMs: state.nowMs,
           };
+          state.usageRecords.push(rec);
+          createdRecs.push(rec);
 
-          saveHostState();
-          const wireRecs = createdRecs.map(({ recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...w }) => w);
-          const lastAlw = activePieces[activePieces.length - 1].alw;
-          sendJson(res, 200, {
-            usageRecord: wireRecs[wireRecs.length - 1],
-            allowance: formatAllowance(lastAlw, null),
-            usageRecords: wireRecs,
-            allowances: touchedAllowances.map((a) => formatAllowance(a, null)),
-          });
-          return;
-        }
-
-        // Single-binding / explicit-allowanceId path: attribute to binding segment active during half-open [periodStart, periodEnd)
-        const requestedAlwId = body.allowanceId !== undefined ? body.allowanceId : undefined;
-        const segRes = findBindingSegmentForInterval(r, pStartMs, pEndMs, requestedAlwId);
-        if (!segRes.ok) {
-          sendProblem(res, segRes.problem, segRes.detail);
-          return;
-        }
-        const seg = segRes.segment;
-        const alw = state.allowances[seg.allowanceId];
-        if (!alw) {
-          sendProblem(res, "not-found", "Allowance not found");
-          return;
-        }
-        if (alw.status === "pending" || alw.status === "closed") {
-          sendProblem(res, "allowance-state-conflict", `Cannot record usage on ${alw.status} Allowance`);
-          return;
-        }
-        if (
-          alw.stoppedAtMs !== null &&
-          (pEndMs > alw.stoppedAtMs || (pStartMs === pEndMs && pStartMs >= alw.stoppedAtMs))
-        ) {
-          sendProblem(res, "allowance-state-conflict", "Metered accrual cannot extend past Allowance.stoppedAt");
-          return;
-        }
-        // Reject usage overlapping ANY historical Allowance stopped interval (even after reactivation!)
-        if (Array.isArray(alw.stoppedIntervals)) {
-          for (const iv of alw.stoppedIntervals) {
-            const overlaps = pStartMs === pEndMs
-              ? (pStartMs >= iv.startMs && pStartMs < iv.endMs)
-              : (pEndMs > iv.startMs && pStartMs < iv.endMs);
-            if (overlaps) {
-              sendProblem(res, "allowance-state-conflict", "Metered interval overlaps a historical Allowance stopped interval");
-              return;
-            }
-          }
-        }
-
-        const offSnap = seg.offeringSnapshot;
-        const comp = offSnap.components.find((c) => c.id === body.componentId && c.kind === "metered");
-        if (!comp) {
-          sendProblem(res, "invalid-spec", "Metered component not found on Resource Offering for that interval");
-          return;
-        }
-
-        // Per-bucket cumulative aggregation over (allowanceId, resourceUid, componentId, periodStart, periodEnd)
-        // BEFORE ceil rounding to the bound Offering's billingPrecision (0..8)
-        const qty = BigInt(qtyStr);
-        const unitQty = BigInt(comp.unitQuantity);
-        const unitPriceScaled = parseDecimal(comp.unitPrice);
-        const billingPrecision = Number.isInteger(offSnap.billingPrecision) && offSnap.billingPrecision >= 0 && offSnap.billingPrecision <= 8
-          ? offSnap.billingPrecision
-          : 8;
-        const factor = 10n ** BigInt(8 - billingPrecision);
-        const denom = unitQty * factor;
-        const ceilBucket = (totalQty) => (
-          totalQty === 0n || unitPriceScaled === 0n
-            ? 0n
-            : ((totalQty * unitPriceScaled + denom - 1n) / denom) * factor
-        );
-
-        let prevBucketQty = 0n;
-        for (const u of state.usageRecords) {
+          // Exhaust ONLY on positive metered overflow leaving availableAmount == "0" AND heldAmount == "0" (settlement.md §5.3, §6)
           if (
-            u.kind === "metered" &&
-            u.allowanceId === alw.id &&
-            u.resourceUid === r.uid &&
-            u.componentId === comp.id &&
-            parseRfc3339Utc(u.periodStart) === pStartMs &&
-            parseRfc3339Utc(u.periodEnd) === pEndMs
+            alw.status === "active" &&
+            rawScaled > 0n &&
+            exceeded &&
+            allowanceAvailableScaled(alw) === 0n &&
+            BigInt(alw.heldScaled) === 0n
           ) {
-            prevBucketQty += BigInt(u.quantity || "0");
+            alw.status = "exhausted";
+            alw.stoppedAtMs = state.nowMs;
+            applyExitProtectionToBoundResources(alw, state.nowMs);
+          }
+          if (!touchedAllowances.includes(alw)) {
+            touchedAllowances.push(alw);
           }
         }
-        const prevBucketCeil = ceilBucket(prevBucketQty);
-        const newBucketCeil = ceilBucket(prevBucketQty + qty);
-        const rawScaled = newBucketCeil > prevBucketCeil ? newBucketCeil - prevBucketCeil : 0n;
 
-        const avail = allowanceAvailableScaled(alw);
-        const exceeded = rawScaled > avail;
-        const chargeScaled = exceeded ? avail : rawScaled;
-
-        alw.chargedScaled = (BigInt(alw.chargedScaled) + chargeScaled).toString();
-        const usgId = `usg-${padSeq(state.nextUsageSeq++)}`;
-        const rec = {
-          id: usgId,
-          allowanceId: alw.id,
-          resourceUid: r.uid,
-          operationId: null,
-          offering: { id: offSnap.id, revision: offSnap.revision },
-          kind: "metered",
-          componentId: comp.id,
-          meter: comp.meter,
-          quantity: qtyStr,
-          periodStart: body.periodStart,
-          periodEnd: body.periodEnd,
-          asset: alw.asset,
-          amount: formatDecimal(chargeScaled),
-          preCapScaled: rawScaled.toString(),
-          recordedAt: nowIso(),
-          recordedAtMs: state.nowMs,
-        };
-        state.usageRecords.push(rec);
         state.recordedMeasurements[measurementId] = {
-          usageRecordId: usgId,
+          usageRecordId: createdRecs[0].id,
+          usageRecordIds: createdRecs.map((u) => u.id),
           resourceUid: body.resourceUid,
           componentId: body.componentId,
           periodStart: body.periodStart,
@@ -7715,17 +7324,19 @@ function startHost(config) {
           quantity: qtyStr,
         };
 
-        // Exhaust whenever a positive pre-cap metered charge overflows availableAmount and leaves availableAmount == "0"
-        // (even if active holds remain; holds alone or zero-cost intervals never trigger exhaustion)
-        if (alw.status === "active" && rawScaled > 0n && exceeded && allowanceAvailableScaled(alw) === 0n) {
-          alw.status = "exhausted";
-          alw.stoppedAtMs = state.nowMs;
-          applyExitProtectionToBoundResources(alw, state.nowMs);
-        }
-
         saveHostState();
-        const { recordedAtMs: _ignored, preCapScaled: _ignoredPre, ...wireRec } = rec;
-        sendJson(res, 200, { usageRecord: wireRec, allowance: formatAllowance(alw, null) });
+        const wireRecs = createdRecs.map(({ recordedAtMs: _ignored, ...w }) => w);
+        const lastAlw = activePieces[activePieces.length - 1].alw;
+        if (wireRecs.length === 1) {
+          sendJson(res, 200, { usageRecord: wireRecs[0], allowance: formatAllowance(lastAlw, null) });
+        } else {
+          sendJson(res, 200, {
+            usageRecord: wireRecs[wireRecs.length - 1],
+            allowance: formatAllowance(lastAlw, null),
+            usageRecords: wireRecs,
+            allowances: touchedAllowances.map((a) => formatAllowance(a, null)),
+          });
+        }
         return;
       }
 
@@ -7733,9 +7344,7 @@ function startHost(config) {
       if (pathname === "/usage/drain" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const alw = typeof body.allowanceId === "string" && Object.hasOwn(state.allowances, body.allowanceId)
-          ? state.allowances[body.allowanceId]
-          : null;
+        const alw = typeof body.allowanceId === "string" ? ownGet(state.allowances, body.allowanceId) : null;
         if (!alw) {
           sendProblem(res, "not-found", "Allowance not found");
           return;
@@ -7759,7 +7368,7 @@ function startHost(config) {
       if (pathname === "/billing/cycle" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const alw = typeof body.allowanceId === "string" ? state.allowances[body.allowanceId] : null;
+        const alw = typeof body.allowanceId === "string" ? ownGet(state.allowances, body.allowanceId) : null;
         if (!alw) {
           sendProblem(res, "not-found", "Allowance not found");
           return;
@@ -7776,7 +7385,6 @@ function startHost(config) {
             return;
           }
           taxRateScaled = tr;
-          alw.lastTaxRateScaled = tr.toString();
         }
 
         const charged = BigInt(alw.chargedScaled);
@@ -7786,16 +7394,20 @@ function startHost(config) {
           ? 0n
           : (subtotal * taxRateScaled + SCALE - 1n) / SCALE;
         const total = subtotal + taxScaled;
-        if (taxScaled > MAX_DECIMAL_SCALED || total > MAX_DECIMAL_SCALED) {
+        const nextTotalTax = BigInt(alw.totalTaxScaled || "0") + taxScaled;
+        if (taxScaled > MAX_DECIMAL_SCALED || total > MAX_DECIMAL_SCALED || nextTotalTax > MAX_DECIMAL_SCALED) {
           sendProblem(res, "invalid-request", "Computed billing cycle tax or total exceeds DecimalAmount bounds");
           return;
         }
 
+        if (body.taxRate !== undefined) {
+          alw.lastTaxRateScaled = taxRateScaled.toString();
+        }
         alw.cycleSeq = (alw.cycleSeq || 0) + 1;
         const newBilledSubtotal = alreadySubtotal + subtotal;
         alw.billedSubtotalScaled = newBilledSubtotal.toString();
         alw.billedScaled = newBilledSubtotal.toString();
-        alw.totalTaxScaled = (BigInt(alw.totalTaxScaled || "0") + taxScaled).toString();
+        alw.totalTaxScaled = nextTotalTax.toString();
         recordBilledEvent(alw.owner, alw.id, alw.asset, subtotal);
 
         const rcpt = createReceipt(alw.owner, alw.id, alw.asset, "invoice", subtotal, taxScaled, total);
@@ -7822,7 +7434,7 @@ function startHost(config) {
       if (pathname === "/checkout/confirm" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const alw = typeof body.allowanceId === "string" ? state.allowances[body.allowanceId] : null;
+        const alw = typeof body.allowanceId === "string" ? ownGet(state.allowances, body.allowanceId) : null;
         if (!alw) {
           sendProblem(res, "not-found", "Allowance not found");
           return;
@@ -7842,7 +7454,7 @@ function startHost(config) {
           taxScaled = parsedTax;
         }
 
-        const att = state.checkoutAttempts[body.attemptId] || null;
+        const att = ownGet(state.checkoutAttempts, body.attemptId) || null;
         if (!att || att.allowanceId !== alw.id) {
           sendProblem(res, "not-found", "Checkout attempt not found for this Allowance");
           return;
@@ -8046,7 +7658,7 @@ function startHost(config) {
       if (pathname === "/checkout/fail" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const alw = typeof body.allowanceId === "string" ? state.allowances[body.allowanceId] : null;
+        const alw = typeof body.allowanceId === "string" ? ownGet(state.allowances, body.allowanceId) : null;
         if (!alw) {
           sendProblem(res, "not-found", "Allowance not found");
           return;
@@ -8058,7 +7670,7 @@ function startHost(config) {
         }
         const msg = typeof body.message === "string" && body.message.length > 0 ? body.message : "Checkout failed";
 
-        const att = state.checkoutAttempts[body.attemptId] || null;
+        const att = ownGet(state.checkoutAttempts, body.attemptId) || null;
         if (!att || att.allowanceId !== alw.id) {
           sendProblem(res, "not-found", "Checkout attempt not found for this Allowance");
           return;
@@ -8170,8 +7782,8 @@ function startHost(config) {
           sendProblem(res, "invalid-request", "unitPrice must be a valid DecimalAmount");
           return;
         }
-        const curRev = state.offeringRevisions[tpl.id] || 1;
-        const curOff = state.offeringHistory[`${tpl.id}@r${curRev}`] || buildOfferingObject(tpl, curRev);
+        const curRev = ownGet(state.offeringRevisions, tpl.id) || 1;
+        const curOff = ownGet(state.offeringHistory, `${tpl.id}@r${curRev}`) || buildOfferingObject(tpl, curRev);
         const nextRev = curRev + 1;
         state.offeringRevisions[tpl.id] = nextRev;
         const off = buildOfferingObject(tpl, nextRev);
@@ -8239,7 +7851,7 @@ function startHost(config) {
       if (pathname === "/login/approve" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const login = typeof body.loginId === "string" ? state.logins[body.loginId] : null;
+        const login = typeof body.loginId === "string" ? ownGet(state.logins, body.loginId) : null;
         if (!login) {
           sendProblem(res, "not-found", "Login attempt not found");
           return;
@@ -8275,7 +7887,7 @@ function startHost(config) {
       if (pathname === "/login/deny" && method === "POST") {
         const body = await readAdminJson(req, res);
         if (!body) return;
-        const login = typeof body.loginId === "string" ? state.logins[body.loginId] : null;
+        const login = typeof body.loginId === "string" ? ownGet(state.logins, body.loginId) : null;
         if (!login) {
           sendProblem(res, "not-found", "Login attempt not found");
           return;

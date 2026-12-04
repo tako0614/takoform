@@ -82,7 +82,7 @@ async function verifyReadback(baseOrigin, rootDir) {
     }
   }
   const probRes = await fetch(`${baseOrigin}/v1/problems/payment-required`, { redirect: "manual" });
-  if (probRes.status !== 302 || probRes.headers.get("location") !== "/spec/v1/settlement#112-settlement-problem-types") {
+  if (probRes.status !== 302 || probRes.headers.get("location") !== "/spec/v1/settlement#91-settlement-problem-types") {
     throw new Error(
       `post-condition failed: GET ${baseOrigin}/v1/problems/payment-required returned ${probRes.status} (${probRes.headers.get("location") ?? "no location"})`,
     );

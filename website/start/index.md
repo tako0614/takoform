@@ -125,13 +125,12 @@ Payment Method entry declares its `asset`, `billingModel` set to `prepaid`,
 Query `GET {root}/offerings`, unauthenticated when `publicOfferings` is `true`,
 to compare plain decimal prices like `"0.01"` or `"0.000007"` across Hosts
 against exact Meter URLs. Each Offering declares `billingPrecision` from `0` to
-`8` for upward prorated interval rounding, optional `acceptedMethods` where an
-omitted field allows every method matching `asset` while `[]` is allowed only
-on `"free"`, and `pricing` set to `metered`, `free`, or `included`. A
-`pricing: "free"` Offering can be created without any Allowance; a
-`pricing: "included"` Offering binds to a zero-cap `maxAmount: "0"` or active
-Allowance so subscription-included Resources incur no overage. Read any active
-or retired immutable revision at
+`8` for upward prorated interval rounding, an explicit `acceptedMethods` list
+of `ExactUrl` values where `[]` is allowed only on `"free"`, and `pricing` set
+to `metered`, `free`, or `included`. A `pricing: "free"` Offering can be
+created without any Allowance; a `pricing: "included"` Offering binds to a
+zero-cap `maxAmount: "0"` or active Allowance so subscription-included
+Resources incur no overage. Read any active or retired immutable revision at
 `GET {root}/offerings/{id}/revisions/{revision}`.
 
 Open a Principal-scoped Allowance with `POST {root}/allowances` carrying a
@@ -149,23 +148,26 @@ periodic close or Resource moves.
   last positive `Retry-After` with jitter. When external or human action is
   required, including 3DS2 step-up even on an `autonomous: true` method,
   `nextAction` is non-null such as `{ kind: "redirect", url, instructions }`.
-  Both `nextAction.url` and `receiptUrl` use safe browser URL syntax: `https`
-  or loopback `http` when `baseUrl` uses loopback `http`, with no userinfo, no
-  control characters, and no dot segments. They may point to external HTTPS
-  payment or receipt origins; validate the URL before opening it with
-  `noopener,noreferrer`, never send Host API credentials to external origins,
-  and poll `GET {root}/allowances/{id}` until `active` or `closed`.
+  Both `nextAction.url` and `receiptUrl` use `SafeBrowserUrl` syntax: `https`
+  or loopback `http` when `baseUrl` uses loopback `http`, allowing `#`
+  fragments while rejecting userinfo along with ASCII control characters and
+  dot segments including `%2e` or `%2E`. They may point to external HTTPS payment or receipt
+  origins; validate the URL before opening it with `noopener,noreferrer`, never
+  send Host API credentials to external origins, and poll
+  `GET {root}/allowances/{id}` until `active` or `closed`.
 - Immediate decline returns `402 payment-failed` with a human-readable `detail`
   and registers no `Idempotency-Key`, so you can retry with another method.
 
 Top up or extend an active or exhausted Allowance with
 `POST {root}/allowances/{id}/fund`; standing Allowances can top up repeatedly
 as long as `minAmount <= addAmount <= maxAmount` and
-`availableAmount + addAmount <= maxAmount`, and replaying a failed async top-up
-key returns `402 payment-failed`. Check current period spend, available
-balance, and latest receipts across all currencies in one call via
-`GET {root}/billing/summary`, where each receipt carries `ReceiptSummary.kind`
-set to `funding`, `invoice`, or `credit_note`.
+`availableAmount + addAmount <= maxAmount`, while retired Payment Methods block
+new `addAmount > 0` top-ups with `409` without affecting existing Allowances.
+Replaying a failed async `POST /allowances` open or `/fund` top-up key returns
+`402 payment-failed`. Check current period spend, available balance, and latest
+receipts across all currencies in one call via `GET {root}/billing/summary`,
+where each receipt carries `ReceiptSummary.kind` set to `funding`, `invoice`,
+or `credit_note`.
 
 See [Offerings and Tariffs](/spec/v1/settlement#32-offerings-and-tariffs),
 [Billing summary](/spec/v1/settlement#33-billing-summary), and
@@ -222,11 +224,12 @@ See [Resources](/spec/v1/http#5-resources),
 ## 4. Leave a Host
 
 On a Settlement Host, an Allowance transitions to `exhausted` and sets
-`stoppedAt` when positive metered charges exceed `availableAmount` (exact fill
-with zero overflow does not exhaust), or enters `closing` automatically when a
-finite `windowExpiresAt` passes. Standing Allowances have `windowExpiresAt: null`
-and run continuously until closed by the Client, exhaustion past exit
-deadlines, or Host termination.
+`stoppedAt` when positive metered charges exceed `availableAmount` and
+`heldAmount` is `"0"` (exact fill with zero overflow or transient holds alone
+do not exhaust), or enters `closing` automatically when a finite
+`windowExpiresAt` passes. Standing Allowances have `windowExpiresAt: null` and
+run continuously until closed by the Client, exhaustion past exit deadlines, or
+Host termination.
 
 When an Allowance is `exhausted`, `closing`, or `closed`, every confirmed
 Resource, including a `create` or recovery `PUT` accepted before `stoppedAt`
@@ -235,9 +238,10 @@ that later confirms, exposes its effective protection deadline directly in
 `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds`, extended across
 `exhausted`, `closing`, and `closed` Allowances while an in-flight non-delete
 Operation blocks `/billing` or `?refresh=true`. Financial close at
-`windowExpiresAt` never shortens `exitDeadline`. Unconfirmed Resources with
-`confirmed: null` and no pending pre-stop `create` or recovery `PUT` receive no
-exit grace past `stoppedAt`.
+`windowExpiresAt` never shortens `exitDeadline`. While `Resource.confirmed` is
+`null`, `Resource.settlement.exitDeadline` stays `null`, and unconfirmed
+Resources with no pending pre-stop `create` or recovery `PUT` receive no exit
+grace past `stoppedAt`.
 
 Until `exitDeadline` passes, `GET {root}/resources/{uid}` including
 `?refresh=true` once idle, Form data or checkpoint export, billing switches

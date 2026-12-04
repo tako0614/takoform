@@ -7,7 +7,7 @@ description: Guide for building a conforming takoform.com/v1 Host with 10 Core r
 
 A Takoform Host is an HTTP server implementing `takoform.com/v1` for Forms
 chosen by its Operator. Every Core invariant and every general Settlement route
-builds directly on standard-library HTTP, `URLSearchParams`, and UTF-8 JSON.
+builds directly on standard-library HTTP, `URLSearchParams`, and `JSON.parse`.
 Authoritative rules live in the [Core Protocol](/spec/v1/http) and the optional
 [Settlement Profile](/spec/v1/settlement).
 
@@ -82,14 +82,12 @@ such routes may define binary or streaming media types and separate size
 limits, while transport and origin guards, Section 1.4 caching rules, `{root}`
 credential scoping, and Principal isolation still apply to every route under
 `{root}`. Reject a body on bodyless routes and a missing body on body-requiring
-routes with `400 invalid-request`. Validate UTF-8 JSON with a strict JSON token
-check instead of bare `JSON.parse` alone, because bare `JSON.parse` silently
-overwrites duplicate keys and rounds imprecise floats: reject malformed UTF-8
-JSON, non-object roots, duplicate decoded object member names at any nesting
-depth, or non-integral and out-of-range values for `Integer` fields with `400
-invalid-request`, comparing general JSON numbers by exact mathematical value,
-and drive request validation through authorization and execution plus
-idempotency checks from that same parsed object. Path parameters follow RFC 3986 UTF-8
+routes with `400 invalid-request`. Parse UTF-8 JSON once with standard-library
+parsers such as `JSON.parse`, Go `encoding/json`, or Rust `serde_json`. Reject
+malformed UTF-8 JSON or a non-object root with `400 invalid-request`; you may
+reject duplicate object member names with `400` or accept the last decoded
+value, and validation and authorization as well as execution and idempotency
+must all consume that single parsed object. Path parameters follow RFC 3986 UTF-8
 percent-decoding: configure standard HTTP routers and reverse proxies such as
 `ServeMux`, `axum`, `FastAPI`, or `nginx` so raw `..`, `%2F`/`%2f`, and
 invalid percent-encodings like `%ZZ` are never normalized into a valid route
@@ -115,10 +113,10 @@ Preserve all four ordering invariants in
 
 | Invariant | Required order |
 | --- | --- |
-| 1. Transport and body size first | Check `Host`, `Origin`/`Sec-Fetch-Site`, and `maxRequestBytes` (`413`) before reading or parsing bodies. |
-| 2. Authentication before parsing or lookup | On protected routes, enforce `401 unauthenticated` with `WWW-Authenticate` before JSON parsing, idempotency lookup, or target lookup. |
-| 3. Registered idempotency keys before target state | On state-changing routes with an in-flight or registered key, return `404 not-found` if the stored result is unreadable, `409 idempotency-conflict` on mismatch or in-flight contention, or replay the outcome before checking `Expected-Generation` or current target state. |
-| 4. Visibility before target state, no side effects on rejection | Enforce `404 not-found`, `403 forbidden`, and `422 reference-not-found` before revealing `412 generation-mismatch`, `409 resource-busy`, or `409 dependency-conflict`. Never mutate business state or register `Idempotency-Key` on rejected requests. |
+| 1. Transport and body size first | Check `Host`, `Origin`/`Sec-Fetch-Site`, and `maxRequestBytes` (`413`) before buffering or parsing request bodies. |
+| 2. Authentication before parsing or lookup | On protected routes (excluding optional CORS preflight `OPTIONS`), enforce `401 unauthenticated` with `WWW-Authenticate` before JSON parsing, idempotency lookup, or target lookup. |
+| 3. Visibility and registered keys before target checks | Check URI target visibility (`404 not-found`, except for a registered `DELETE` key whose Operation remains readable) before exposing key-specific conflict or replay state or target-dependent errors (`409`, `412`), and run registered `Idempotency-Key` handling before mutable target checks (`412 generation-mismatch`, `409 resource-busy`). |
+| 4. No side effects on rejection | Rejected requests perform no business side effects and register no key. When an authorized request violates multiple independent client preconditions at once, a Host may return any applicable `4xx` problem without disclosing unreadable targets. |
 
 Return every error as RFC 9457 `application/problem+json` using the 13 Core
 problem URIs in [Core problem types](/spec/v1/considerations#33-core-problem-types)
@@ -235,13 +233,16 @@ registration in one durable transaction before changing the execution target.
   any declared mutating target permission (`403 forbidden`), static Form or
   Interface match and acyclicity (`422 invalid-spec`), and confirmed
   non-deleting readiness (`409 dependency-conflict` or `409 resource-busy`).
-  Keep live reference locks for `confirmed.spec`, `Resource.spec` while `phase`
-  is `pending` or `deleting`, and unresolved references from a prior failed
-  action with `effect: "partial"` or `"unknown"` until target reconciliation or
-  a succeeded action proves the target no longer uses them. When `phase` is
-  `error` with `effect: "none"` and execution is fenced, unconfirmed references
-  in `Resource.spec` must release deterministically. Serialize reference updates
-  against concurrent deletions per Principal.
+  A live Resource's live references are the union of three sets:
+  `confirmed.spec` when non-null, `Resource.spec` while a `create` or `update`
+  provisioning action is `pending`, and unresolved references from prior
+  uncertain failures with `effect: "partial"` or `"unknown"`. When a fenced
+  provisioning action fails with `effect: "none"`, drop the pending set without
+  altering earlier unresolved references; when it fails with `effect: "partial"`
+  or `"unknown"`, add its references to the unresolved set; when a later action
+  succeeds or reconciliation confirms target state, update `confirmed` and
+  clear the unresolved set. `DELETE` adds no new references. Serialize
+  reference updates against concurrent deletions per Principal.
 - Exclude `privateInputs` from Resources, Operations, problem responses, and
   logs. Stage `PUT` secret replacements until success, distinguish omitted
   `privateInputs` from `{}` in idempotency checks, and store only a versioned
@@ -263,7 +264,9 @@ Add commercial billing by advertising `Discovery.settlement` with
 `usageDelayLimitSeconds`, and `paymentMethods`, and implementing the ten
 Settlement routes under [Settlement Profile](/spec/v1/settlement). Perform all
 monetary math in exact decimal or rational arithmetic using plain
-`DecimalAmount` strings of up to 8 decimal places, never binary floating-point.
+`DecimalAmount` strings of up to 26 integer digits and 8 fractional digits,
+compatible with `decimal128`, `i128`, and SQL `DECIMAL(38,8)` with 18-digit
+individual Allowance ceilings, never binary floating-point.
 
 ### Offerings and billing summary
 
@@ -273,12 +276,12 @@ monetary math in exact decimal or rational arithmetic using plain
   `publicOfferings` is `true`. Keep every published `(id, revision)` immutable
   and readable while active or referenced by any live Resource or retained
   Allowance or `UsageRecord`. Declare `billingPrecision` from `0` to `8` for
-  upward prorated interval rounding, allow `acceptedMethods: []` only on
-  `"free"` Offerings while an omitted field accepts every method matching
-  `asset`, prohibit `delete` action prices, allow `pricing: "free"` Offerings
-  to create without an Allowance, and set `exitGraceSeconds` to at least `1`
-  second, with `86400` seconds or 24 hours recommended for data-bearing Forms
-  on public commercial Hosts.
+  upward prorated interval rounding, publish an explicit duplicate-free
+  `acceptedMethods` `ExactUrl` list on every Offering with `[]` allowed only on
+  `"free"` Offerings, prohibit `delete` action prices, allow `pricing: "free"`
+  Offerings to create without an Allowance, and set `exitGraceSeconds` to at
+  least `1` second, with `86400` seconds or 24 hours recommended for
+  data-bearing Forms on public commercial Hosts.
 - Serve `GET {root}/billing/summary` returning per-currency `estimatedSpend`
   and `billedSpend` scoped to `[periodStart, periodEnd)`, `availableBalance`
   reflecting headroom across active Allowances on this Host,
@@ -306,20 +309,25 @@ monetary math in exact decimal or rational arithmetic using plain
   `POST {root}/allowances/{id}/fund`, allow repeated top-ups subject to
   `minAmount <= addAmount <= maxAmount` and
   `availableAmount + addAmount <= maxAmount`, returning
-  `409 allowance-state-conflict` if another interactive top-up is already in
-  flight. On standing Allowances, invoice or collect accrued
-  `chargedAmount - billedAmount` on your regular billing cycle without closing
-  the Allowance or disrupting Resources, updating `billedAmount`, `receiptUrl`,
-  and `/billing/summary`.
+  `409 allowance-state-conflict` if another asynchronous top-up is already in
+  flight or if the Allowance's Payment Method has been retired from
+  `Discovery.settlement.paymentMethods` while keeping existing Allowances
+  usable and closeable under their pinned `refundPolicy`. On standing
+  Allowances, invoice or collect accrued `chargedAmount - billedAmount` on your
+  regular billing cycle without closing the Allowance or disrupting Resources,
+  updating `billedAmount`, `receiptUrl`, and `/billing/summary`.
 - Return `200` on synchronous confirmation, `202` with `Retry-After` on
   asynchronous or interactive checkout (`nextAction: null` when server-side
   confirmation finishes without human action, or non-null `nextAction` when
   external or human action is required), or `402 payment-failed` on immediate
   rail decline without registering `Idempotency-Key`. On idempotent replay of
-  an accepted async `/fund` top-up, return `202` while pending, `200` if
-  confirmed, and `402 payment-failed` if that attempt failed. A `redirect`
-  `nextAction.url` uses safe browser URL syntax and may point to an external
-  HTTPS checkout origin. Durably bind each asynchronous checkout or top-up to
+  an accepted async `POST /allowances` open or `/fund` top-up, return `202`
+  while pending, `200` once confirmed, and `402 payment-failed` if that attempt
+  failed without confirming. A `redirect` `nextAction.url` uses `SafeBrowserUrl`
+  syntax, allowing `#` fragments while rejecting userinfo along with ASCII
+  control characters and dot segments including `%2e` or `%2E`, and may point
+  to an external HTTPS checkout origin. Durably bind each asynchronous checkout
+  or top-up to
   one unique attempt identity covering `Principal`, `Allowance`, attempt ID,
   `amount`, and `asset` so delayed or duplicate processor notifications never
   confirm or fail a different attempt. Before calling any external payment
@@ -342,17 +350,21 @@ monetary math in exact decimal or rational arithmetic using plain
 
 - Require `CreateResource.settlement` on every `POST {root}/resources`;
   `allowanceId` may be omitted or `null` only when `offering.pricing` is
-  `"free"`, in which case Allowance checks are skipped. Enforce funding checks
-  on bound `POST /resources`, bound non-no-op `PUT`, and
+  `"free"`, in which case Allowance checks are skipped. Existing live Resources
+  created before Settlement was enabled (`Resource.settlement` absent) remain
+  operable under Core `GET`, `PUT`, and `DELETE` without Settlement checks
+  until the Principal opts in via `POST {root}/resources/{uid}/billing`.
+  Enforce funding checks on bound `POST /resources`, bound non-no-op `PUT`, and
   `POST /resources/{uid}/billing`, never on `DELETE`: require an active
   Allowance with charge permission, a currently published Offering for new
-  bindings while keeping the existing snapshot for in-place `PUT`, and
-  sufficient `availableAmount`, returning `409 allowance-exhausted` without
-  exhausting an `active` Allowance. Charge the `create` action fee on
-  `POST /resources` and on `PUT` while `Resource.confirmed` is `null` before
-  any `create` fee has been captured, and the `update` fee once `confirmed` is
-  non-null. Reject `UpdateResource.settlement.expectedOffering` mismatch with
-  `409 offering-changed`.
+  bindings while keeping the pinned revision for in-place `PUT`, and sufficient
+  `availableAmount`, returning `409 allowance-exhausted` without exhausting an
+  `active` Allowance. Charge the `create` action fee on `POST /resources` and
+  on `PUT` while `Resource.confirmed` is `null` before any `create` fee has
+  been captured, and the `update` fee once `confirmed` is non-null. `PUT` takes
+  no Settlement-specific request members because `/billing` increments
+  `Resource.generation`, so `Expected-Generation` already guards concurrent
+  updates against tariff changes.
 - Reserve `actionCost > 0` in `Allowance.heldAmount` inside
   `Operation.settlement`, capturing into an `action` `UsageRecord` on success
   and releasing at `$0` on any failure or past `reconcileLimitSeconds`.
@@ -371,20 +383,19 @@ monetary math in exact decimal or rational arithmetic using plain
   (`recordedAt < to`; fail invalid syntax or `from > to` with `400`), summing
   to `chargedAmount`. Deduplicate metered inputs via durable measurement
   identity or a monotonic cursor so each measurement contributes at most once,
-  and attribute every `[periodStart, periodEnd)` interval to the Allowance and
-  Offering revision active during that interval while rejecting usage before
-  Resource creation. On an Allowance-only `/billing` switch within one Meter
-  interval under the same Offering `(id, revision)`, compute the
-  single-interval `ceil` charge once over total billable quantity and allocate
-  proportional `floor` shares across earlier bindings with the exact residual
-  on the latest active binding; when the Offering changes or an Allowance stops
-  mid-interval, partition at the tariff-change or stop boundary and round each
-  active segment independently. Preserve the earliest accepted `DELETE` cutoff
-  across retried deletes. Only a succeeded recovery `PUT` clears that stopped
-  cutoff, while retaining history to reject late readings from the stopped
-  interval. Truncate positive metered charges exceeding `availableAmount`,
-  absorb the excess, and move an `active` Allowance to `exhausted` with
-  `stoppedAt = now`.
+  and partition every `[periodStart, periodEnd)` interval at every `/billing`
+  switch and Allowance `stoppedAt` boundary into disjoint active
+  `(Allowance, Offering)` segments, skipping stopped and unbound `"free"`
+  intervals and rejecting usage before Resource creation. Round each active
+  segment independently over its own whole-integer sub-interval quantity.
+  Preserve the earliest accepted `DELETE` cutoff across retried deletes; only a
+  succeeded recovery `PUT` clears that stopped cutoff, while retaining history
+  to reject late readings from the stopped interval. Truncate positive metered
+  charges exceeding `availableAmount`, absorb the excess, and move an `active`
+  Allowance to `exhausted` with `stoppedAt = now` only when `availableAmount`
+  is `"0"` and `heldAmount` is `"0"`. While transient `heldAmount > 0`, keep
+  the Allowance `active` so failed holds return spendable headroom without
+  spurious exhaustion.
 - On `exhausted`, `closing`, or `closed` Allowances, expose the effective exit
   deadline directly in `Resource.settlement.exitDeadline`: at least
   `max(stoppedAt, firstConfirmedAt) + exitGraceSeconds` for Resources confirmed
@@ -392,17 +403,19 @@ monetary math in exact decimal or rational arithmetic using plain
   confirms, extended across `exhausted`, `closing`, and `closed` whenever an
   in-flight non-delete Operation blocks `/billing` or `?refresh=true`, and
   extended whenever Host unavailability or throughput limits prevent a timely
-  authorized export from finishing. Unconfirmed Resources with `confirmed: null`
-  and no pending pre-`stoppedAt` `create` or recovery `PUT` receive no exit
-  grace. Keep `GET`, including `?refresh=true` once idle, Form data export,
-  `/billing` switches, and free `DELETE` open until `exitDeadline`. Where a Form
-  permits pausing active compute after `stoppedAt`, set `paused: true` and
-  resume a billing-imposed pause (`paused: false`) on reactivation via `/fund`
-  or switching to an active Allowance or unbound `"free"` Offering via
-  `/billing`. A Host may restrict affected actions only as necessary for a
-  binding legal obligation or evidenced ongoing abuse; funding recovery clears
-  only billing pauses, lawful export and unaffected Resources stay open, and a
-  payment dispute alone never authorizes early destruction.
+  authorized export from finishing. Keep `Resource.settlement.exitDeadline` set
+  to `null` while `Resource.confirmed` is `null`; unconfirmed Resources with no
+  pending pre-`stoppedAt` `create` or recovery `PUT` receive no exit grace past
+  `stoppedAt`. Keep `GET`, including `?refresh=true` once idle, Form data
+  export, `/billing` switches, and free `DELETE` open until `exitDeadline`.
+  Where a Form permits pausing active compute after `stoppedAt`, set
+  `paused: true` and resume a billing-imposed pause (`paused: false`) on
+  reactivation via `/fund` or switching to an active Allowance or unbound
+  `"free"` Offering via `/billing`. A Host may restrict affected actions only
+  as necessary for a binding legal obligation or evidenced ongoing abuse;
+  funding recovery clears only billing pauses, lawful export and unaffected
+  Resources stay open, and a payment dispute alone never authorizes early
+  destruction.
 
 ## 6. Test against the conformance suite
 

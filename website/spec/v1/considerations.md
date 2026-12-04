@@ -239,14 +239,18 @@ This section is informative.
   unlocking, absent-target `DELETE` convergence, Form delisting preservation,
   case-sensitive code-point `Identifier` ordering, and Client `Discovery.api`
   verification.
-- 2026-12-03 (pre-freeze pass): Closed remaining wire-interop and freeze edges:
-  per-action unresolved reference tracking, atomic `stoppedAt` on every stop
-  and post-close ledger immutability, exit grace for recovery `PUT` first
-  confirmations, single-interval `ceil` allocation across Allowance-only
-  switches, exact-overflow exhaustion boundary and Hold-release reactivation,
-  24-digit `DecimalAmount` headroom, complete open/fund/close replay and
-  retention rules, unconditional Offering validation for `"free"` bindings,
-  duplicate JSON key rejection, Core Host inclusion of Authoring Section 2.6
-  SSRF rules, non-JSON extension idempotency equivalence, `ExactUrl`-only
-  Payment Methods, uniform safe browser URL validation, per-kind `UsageRecord`
-  and `OperationSettlement` types, and strict CI freeze-history verification.
+- 2026-12-03 (pre-freeze pass): Closed wire-interop and freeze edges: 3-set
+  reference tracking (`DELETE` adds no targets), atomic `stoppedAt` and
+  post-close ledger immutability, exit grace for recovery `PUT` first
+  confirmations (`exitDeadline: null` while unconfirmed), boundary-partitioned
+  metering, exact-overflow exhaustion decoupled from transient holds,
+  34-digit `decimal128`-compatible `DecimalAmount` (26+8) with 18-digit
+  Allowance ceilings, complete open/fund/close replay and retention rules,
+  unconditional Offering validation for `"free"` bindings, Core-to-Settlement
+  grandfathering for pre-existing unbound Resources, stdlib single-parse JSON
+  compatibility, simplified security/idempotency evaluation order, removal of
+  redundant `PUT.expectedOffering`, Core Host inclusion of Authoring
+  Section 2.6 SSRF rules, non-JSON extension idempotency equivalence,
+  `ExactUrl`-only Payment Methods with explicit `Offering.acceptedMethods`,
+  unified `SafeBrowserUrl` validation, per-kind `UsageRecord` and
+  `OperationSettlement` types, and strict CI freeze-history verification.

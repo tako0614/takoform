@@ -19,12 +19,13 @@ Interface, and Meter specifications. Payment Method authoring rules live in
 Publish each specification under a domain you control, such as
 `https://forms.publisher.example/key-value-entry/1.0.0`. Every contract URL
 must satisfy [Exact URL identities](/spec/v1/#3-exact-url-identities):
-lowercase `https` scheme, lowercase ASCII DNS hostname with no IP literal, no
-userinfo, no `:443`, and no trailing dot, path starting with `/` without empty
-segments (`//`), `.` or `..` segments, or trailing `/` unless `/` (valid
-RFC 3986 path characters like `@` are permitted in path segments, and any
-percent-encoded path segments must decode as valid UTF-8), no query or
-fragment, and at most 2048 octets.
+lowercase `https` scheme, lowercase ASCII DNS hostname with no IPv4 or IPv6
+literal including numeric or hex forms, no userinfo, no `:443`, and no trailing
+dot, path starting with `/` without empty segments (`//`), `.` or `..` segments
+including `%2e` or `%2E`, or trailing `/` unless `/` (valid RFC 3986 path
+characters like `@` are permitted in path segments, and any percent-encoded
+path segments must decode as valid UTF-8), no query or fragment, and at most
+2048 octets.
 
 Every Form or Interface contract, as well as every Meter contract, must declare
 its canonical `ExactUrl`, state its license and maturity status, stay
