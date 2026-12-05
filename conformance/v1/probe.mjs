@@ -1815,13 +1815,24 @@ export async function runCoreConformance(options = {}) {
       assertProblem(await client.req("/operations?status=bogus"), 400, `${PROBLEM_PREFIX}invalid-request`);
       assertProblem(await client.req("/operations?resourceUid=bad/id"), 400, `${PROBLEM_PREFIX}invalid-request`);
 
-      // Path safety: %2F, dot segments, invalid percent-encoding -> 400 or 404 problem (never 2xx/3xx normalization!)
+      // Path safety: %2F, dot segments, invalid percent-encoding -> 400 or 404 (never 2xx/3xx normalization!).
+      // Require application/problem+json when handled by the Host application, while permitting a
+      // transport-layer 400/404 response without a Problem body when an HTTP server or intermediary
+      // rejects a syntactically malformed request target prior to application routing (http.md §1.1, §1.3).
       for (const badPath of ["/resources/a%2Fb", "/resources/..", "/resources/%ZZ"]) {
         const rPath = await client.req(badPath);
-        assertOneOfProblems(rPath, [
-          [400, "invalid-request"],
-          [404, "not-found"],
-        ]);
+        const ct = String(rPath.headers["content-type"] ?? "").toLowerCase();
+        if (ct.includes("application/problem+json") || ct.includes("application/json")) {
+          assertOneOfProblems(rPath, [
+            [400, "invalid-request"],
+            [404, "not-found"],
+          ]);
+        } else {
+          assert(
+            rPath.status === 400 || rPath.status === 404,
+            `Malformed path ${badPath} rejected prior to routing must return HTTP 400 or 404, got ${rPath.status}`,
+          );
+        }
       }
     });
   } else {

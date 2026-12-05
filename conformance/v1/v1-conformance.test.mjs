@@ -7622,4 +7622,68 @@ describe("Mutation Self-Tests", () => {
       await proxy.close();
     }
   }, 120000);
+
+  test("[CORE-HTTP-01][CORE-ERR-01] http-read-framing accepts transport-layer 400 HTML on %ZZ prior to routing and still rejects 200/301 normalization", async () => {
+    const host = await startReferenceHost({ login: false, privateInputs: false, settlement: false, execDelayMs: 0 });
+    let mode = "transport-400";
+    let sawPercentZZ = 0;
+    const proxy = await startMockServer(({ req, res, origin: proxyOrigin, text }) => {
+      if (req.url?.endsWith("/resources/%ZZ")) {
+        sawPercentZZ += 1;
+        if (mode === "transport-400") {
+          res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+          res.end("<html><title>400 Bad Request</title></html>");
+          return;
+        }
+        if (mode === "redirect-301") {
+          res.writeHead(301, { Location: "/v1/resources" });
+          res.end();
+          return;
+        }
+      }
+      const target = new URL(req.url ?? "/", host.origin);
+      const fwd = http.request(
+        target,
+        { method: req.method, headers: { ...req.headers, host: target.host } },
+        (up) => {
+          const chunks = [];
+          up.on("data", (c) => chunks.push(c));
+          up.on("end", () => {
+            let buf = Buffer.concat(chunks);
+            const hdrs = { ...up.headers };
+            if (req.url === "/.well-known/takoform" && up.statusCode === 200) {
+              buf = Buffer.from(buf.toString("utf8").replaceAll(host.origin, proxyOrigin), "utf8");
+              hdrs["content-length"] = String(buf.length);
+            }
+            res.writeHead(up.statusCode ?? 502, hdrs);
+            res.end(buf);
+          });
+        },
+      );
+      if (text.length > 0) fwd.write(text);
+      fwd.end();
+    });
+    try {
+      const opts = {
+        origin: proxy.origin,
+        token: TOK_A,
+        secondaryToken: TOK_B,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        disposable: false,
+      };
+      // Reverse proxy returning transport-layer 400 HTML on invalid percent-encoding %ZZ passes
+      const passRes = await runCoreConformance(opts);
+      expect(sawPercentZZ).toBe(1);
+      expect(passRes.results.find((r) => r.id === "http-read-framing")?.status).toBe("pass");
+
+      // Normalizing / redirecting %ZZ with 301 must still fail hard
+      mode = "redirect-301";
+      const failRes = await runCoreConformance(opts);
+      expect(sawPercentZZ).toBe(2);
+      expect(failRes.results.find((r) => r.id === "http-read-framing")?.status).toBe("fail");
+    } finally {
+      await proxy.close();
+    }
+  }, 60000);
 });
