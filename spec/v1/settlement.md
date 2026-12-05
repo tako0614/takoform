@@ -15,10 +15,11 @@ A Host enables this profile by including `settlement` in `Discovery`
 ([Core Protocol, Section 2](http.md#2-discovery)). A Host that omits
 `Discovery.settlement` implements no part of this document.
 
-The Settlement Profile adds ten routes under `{root}`, attaches optional
-`settlement` objects on Core `CreateResource`, `UpdateResource`, `Resource`,
-and `Operation`, and adds the optional `allowanceId` filter on
-`GET {root}/resources`.
+The Settlement Profile adds ten routes under `{root}`, adds a required
+`settlement` object on Core `CreateResource` and optional `settlement` objects
+on `Resource` and `Operation` (`PUT {root}/resources/{uid}` takes no
+Settlement-specific request members), and adds the optional `allowanceId` filter
+on `GET {root}/resources`.
 
 | Route | Purpose |
 | --- | --- |
@@ -197,7 +198,8 @@ type Offering = {
   every `Offering.taxMode` MUST match `Discovery.settlement.taxMode`, and
   `Offering.billingPrecision` MUST be an integer in `0` to `8` inclusive.
   Within an Offering, `TariffComponent.id` values MUST be unique, with at most
-  one `"create"` and one `"update"` action component.
+  one `"create"` and one `"update"` action component and at most one `"metered"`
+  component per `meter` `ExactUrl`.
 - On active Offerings published on `GET {root}/offerings`, `acceptedMethods`
   MUST be a duplicate-free subset of `method` values advertised in
   `Discovery.settlement.paymentMethods` for `Offering.asset`; `[]` means no

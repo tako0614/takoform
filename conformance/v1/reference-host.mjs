@@ -83,7 +83,7 @@ const BROWSER_SESSION_COOKIE = "takoform_browser_session";
 const BROWSER_SESSION_TTL_SECONDS = 3600;
 const MAX_BROWSER_SESSIONS = 1000;
 const DUMMY_SECRET_HASH = createHash("sha256").update("takoform-dummy-secret-for-timing").digest();
-const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const VALID_FAULTS = new Set([
   "crash-after-accept",

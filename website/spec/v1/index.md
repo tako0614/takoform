@@ -173,10 +173,15 @@ specification if and only if they are equal character-for-character.
 An `ExactUrl` MUST satisfy:
 
 - scheme is lowercase `https`;
-- host is a lowercase DNS name with labels of 1 to 63 characters and total
-  length at most 253 characters (no uppercase letters, no IPv4/IPv6 literal
-  including integer or hex numeric host forms, no userinfo, no default port
-  `:443`, no trailing `.`);
+- host is a lowercase DNS name with labels of 1 to 63 characters matching
+  `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$` and total length at most 253
+  characters (no uppercase letters, no IPv4/IPv6 literal including integer or
+  hex numeric host forms, no userinfo, no trailing `.`); the final DNS label
+  MUST NOT be all-numeric (`^[0-9]+$`) or hexadecimal (`^0x[0-9a-f]+$`) for IPv4
+  literal disambiguation;
+- optional non-default port matches `^[1-9][0-9]{0,4}$` with numeric value in
+  `1..65535` excluding `443` (no leading zeros, no empty `:`, no default port
+  `:443`);
 - path begins with `/`, has no empty interior segments (`//`), has no `.` or `..`
   segments (including percent-encoded `%2e`/`%2E` forms), and contains only valid
   UTF-8 when percent-decoded (a single trailing `/` is permitted for

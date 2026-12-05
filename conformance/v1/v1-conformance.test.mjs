@@ -228,12 +228,20 @@ describe("Probe Self-Verification", () => {
     expect(isExactUrl("https://forms.publisher.example/kv/%2e%2e/x")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv?a=1")).toBe(false);
     expect(isExactUrl("https://forms.publisher.example/kv#frag")).toBe(false);
-    // DNS label 63-char bound (Codex #15 / L15) and numeric/hex IPv4 host literal rejection (README.md §3)
+    // DNS label 63-char bound (Codex #15 / L15), canonical port grammar, and numeric/hex final-label / IPv4 rejection (README.md §3)
     expect(isExactUrl(`https://${"a".repeat(63)}.publisher.example/form/1.0.0`)).toBe(true);
     expect(isExactUrl(`https://${"a".repeat(64)}.publisher.example/form/1.0.0`)).toBe(false);
     expect(isExactUrl("https://2130706433/a")).toBe(false);
     expect(isExactUrl("https://0x7f000001/a")).toBe(false);
     expect(isExactUrl("https://127.0x1/a")).toBe(false);
+    expect(isExactUrl("https://example.123/a")).toBe(false);
+    expect(isExactUrl("https://example.0x1f/a")).toBe(false);
+    expect(isExactUrl("https://a.123.example/a")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example:8443/kv/1.0.0")).toBe(true);
+    expect(isExactUrl("https://forms.publisher.example:0/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example:08443/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example:/kv/1.0.0")).toBe(false);
+    expect(isExactUrl("https://forms.publisher.example:65536/kv/1.0.0")).toBe(false);
 
     // pickMethodAmount strictly respects [minAmount, maxAmount] even when maxAmount < 1.00
     expect(pickMethodAmount({ minAmount: "0.05", maxAmount: "0.25" }, "1.00")).toBe("0.25");
@@ -550,6 +558,56 @@ describe("Probe Self-Verification", () => {
         { baseUrl: httpsBase, paymentMethods: sampleMethods }
       )
     ).toThrow(/acceptedMethods/);
+
+    // Duplicate meter ExactUrl across metered components in a single Offering MUST fail (settlement.md §3.2)
+    expect(() =>
+      assertOfferingInvariants(
+        {
+          ...baseOffering,
+          components: [
+            {
+              id: "storage-a",
+              kind: "metered",
+              meter: "https://meters.publisher.example/storage/byte-seconds/1.0.0",
+              unitQuantity: "1000",
+              unitPrice: "0.000007",
+            },
+            {
+              id: "storage-b",
+              kind: "metered",
+              meter: "https://meters.publisher.example/storage/byte-seconds/1.0.0",
+              unitQuantity: "1000",
+              unitPrice: "0.000005",
+            },
+          ],
+        },
+        { baseUrl: httpsBase, paymentMethods: sampleMethods }
+      )
+    ).toThrow(/Duplicate metered component/);
+    expect(() =>
+      assertOfferingInvariants(
+        {
+          ...baseOffering,
+          components: [
+            {
+              id: "storage-a",
+              kind: "metered",
+              meter: "https://meters.publisher.example/storage/byte-seconds/1.0.0",
+              unitQuantity: "1000",
+              unitPrice: "0.000007",
+            },
+            {
+              id: "egress-a",
+              kind: "metered",
+              meter: "https://meters.publisher.example/network/egress-bytes/1.0.0",
+              unitQuantity: "1000",
+              unitPrice: "0.000005",
+            },
+          ],
+        },
+        { baseUrl: httpsBase, paymentMethods: sampleMethods }
+      )
+    ).not.toThrow();
 
     // Full immutable Offering revision semantic equality catches price, unitPrice, termsUrl, and precision tampering (Codex #8)
     const fullOff = {
@@ -3550,6 +3608,65 @@ describe("Core White-Box & Fault-Injection Harness Tests", () => {
     const rGetEvil = await apiReq(host, "/me", { headers: { Origin: "https://evil.example" } });
     expect(rGetEvil.status).toBe(403);
     expect(rGetEvil.json.type).toBe(`${PROBLEM_PREFIX}forbidden`);
+
+    // UTF-8 BOM rejection on JSON mutation routes (README.md §2.3) and ExactUrl port/final-label rejection (README.md §3)
+    const unlistedPayload = JSON.stringify({
+      form: "https://forms.invalid.example/bom-ref-check/1.0.0",
+      name: freshName("bom-ref"),
+      spec: {},
+    });
+    const rNoBom = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("nobom") },
+      rawBody: unlistedPayload,
+    });
+    expect(rNoBom.status).toBe(422);
+    expect(rNoBom.json.type).toBe(`${PROBLEM_PREFIX}invalid-spec`);
+
+    const rWithBom = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("withbom") },
+      rawBody: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(unlistedPayload, "utf8")]),
+    });
+    expect(rWithBom.status).toBe(400);
+    expect(rWithBom.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    const rEmptyBom = await apiReq(host, "/resources", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("emptybom") },
+      rawBody: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("{}", "utf8")]),
+    });
+    expect(rEmptyBom.status).toBe(400);
+    expect(rEmptyBom.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+
+    for (const badExact of [
+      "https://forms.publisher.example:0/kv/1.0.0",
+      "https://forms.publisher.example:08443/kv/1.0.0",
+      "https://forms.publisher.example:/kv/1.0.0",
+      "https://example.123/a",
+      "https://example.0x1f/a",
+    ]) {
+      const rBadForm = await apiReq(host, `/forms?form=${encodeURIComponent(badExact)}`, { noAuth: true });
+      expect(rBadForm.status).toBe(400);
+      expect(rBadForm.json.type).toBe(`${PROBLEM_PREFIX}invalid-request`);
+    }
+
+    // Settlement-enabled Host CORS preflight includes Payment-Credential (http.md §1.1)
+    const settCorsHost = await startReferenceHost({
+      settlement: true,
+      corsOrigins: "https://spa.example",
+      execDelayMs: 5,
+    });
+    const rOptSett = await rawHttpRequest(settCorsHost.origin, "/takoform/v1/allowances", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://spa.example",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Authorization, Content-Type, Idempotency-Key, Payment-Credential",
+      },
+    });
+    expect(rOptSett.status).toBe(204);
+    expect(parseHeaderTokens(rOptSett.headers["access-control-allow-headers"])).toContain("payment-credential");
   });
 
   test("[CORE-RES-01][CORE-RES-02][CORE-RES-03][CORE-RES-06][CORE-REF-01][CORE-OP-02][CORE-FORM-01] Out-of-band absent target (?refresh=true + DELETE convergence), deterministic effect:'none' reference unlocking, GET /operations?clientReference= (including post-delete), and case-sensitive Identifier ('App' vs 'app', code-point sorted)", async () => {
@@ -7357,9 +7474,21 @@ async function startMutatingProxy(targetOrigin, mutations = {}) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const rawBuf = Buffer.concat(chunks);
+      let rawBuf = Buffer.concat(chunks);
       const rawBody = rawBuf.toString("utf8");
       const u = new URL(req.url, proxyOrigin);
+
+      // Mutation 6: silently strip UTF-8 BOM before forwarding to upstream (simulating default TextDecoder ignoreBOM: false)
+      if (
+        mutations.stripBomJson &&
+        req.method === "POST" &&
+        rawBuf.length >= 3 &&
+        rawBuf[0] === 0xef &&
+        rawBuf[1] === 0xbb &&
+        rawBuf[2] === 0xbf
+      ) {
+        rawBuf = rawBuf.subarray(3);
+      }
 
       // Mutation 1: wrongly accept malformed JSON on POST /resources
       if (
@@ -7512,6 +7641,56 @@ async function startMutatingProxy(targetOrigin, mutations = {}) {
               outBuf = Buffer.from(JSON.stringify(revObj), "utf8");
             }
 
+            // Mutation 7: omit Payment-Credential from Access-Control-Allow-Headers on CORS 204 preflight
+            if (mutations.omitCorsPaymentCredential && req.method === "OPTIONS" && outStatus === 204) {
+              outHeaders["access-control-allow-headers"] =
+                "Authorization, Content-Type, Idempotency-Key, Expected-Generation";
+            }
+
+            // Mutation 8: wrongly enforce maxAmount + addAmount <= M.maxAmount instead of availableAmount + addAmount <= M.maxAmount
+            if (
+              mutations.rejectCumulativeCapTopUp &&
+              req.method === "POST" &&
+              /\/allowances\/[^/]+\/fund$/.test(u.pathname) &&
+              outStatus === 200
+            ) {
+              const alwObj = JSON.parse(outBuf.toString("utf8"));
+              if (parseDecimal(alwObj.maxAmount) > parseDecimal("1000.00")) {
+                outStatus = 422;
+                outHeaders["content-type"] = "application/problem+json";
+                outBuf = Buffer.from(
+                  JSON.stringify({
+                    type: `${PROBLEM_PREFIX}invalid-spec`,
+                    title: "Invalid content",
+                    status: 422,
+                    detail: "Simulated buggy maxAmount + addAmount > M.maxAmount check",
+                  }),
+                  "utf8"
+                );
+              }
+            }
+
+            // Mutation 9: inject duplicate metered component for the same meter ExactUrl into GET /offerings
+            if (
+              mutations.duplicateOfferingMeter &&
+              req.method === "GET" &&
+              u.pathname.endsWith("/offerings") &&
+              outStatus === 200
+            ) {
+              const page = JSON.parse(outBuf.toString("utf8"));
+              const target = Array.isArray(page.items)
+                ? page.items.find((o) => o.components.some((c) => c.kind === "metered"))
+                : null;
+              if (target) {
+                const orig = target.components.find((c) => c.kind === "metered");
+                target.components.push({
+                  ...orig,
+                  id: `${orig.id}-duplicate`,
+                });
+                outBuf = Buffer.from(JSON.stringify(page), "utf8");
+              }
+            }
+
             outHeaders["content-length"] = String(outBuf.length);
             res.writeHead(outStatus, outHeaders);
             res.end(outBuf);
@@ -7543,7 +7722,7 @@ async function startMutatingProxy(targetOrigin, mutations = {}) {
 }
 
 describe("Mutation Self-Tests", () => {
-  test("[CORE-HTTP-02][CORE-RES-05][CORE-HTTP-03][SETT-OFF-01] Unmutated transparent proxy passes Core + Settlement 100%; each single protocol mutation fails its exact probe check", async () => {
+  test("[CORE-HTTP-01][CORE-HTTP-02][CORE-RES-05][CORE-HTTP-03][SETT-OFF-01][SETT-ALW-03][SETT-DISC-01] Unmutated transparent proxy passes Core + Settlement 100%; each single protocol mutation fails its exact probe check", async () => {
     const host = await startReferenceHost({
       login: true,
       privateInputs: true,
@@ -7556,6 +7735,10 @@ describe("Mutation Self-Tests", () => {
       omitNoStore: false,
       priceDeleteOnOffering: false,
       tamperRevisionPrice: false,
+      stripBomJson: false,
+      omitCorsPaymentCredential: false,
+      rejectCumulativeCapTopUp: false,
+      duplicateOfferingMeter: false,
     };
     const proxy = await startMutatingProxy(host.origin, mutations);
     try {
@@ -7618,10 +7801,109 @@ describe("Mutation Self-Tests", () => {
       mutations.tamperRevisionPrice = false;
       expect(m5.ok).toBe(false);
       expect(m5.results.find((r) => r.id === "settlement-offerings")?.status).toBe("fail");
+
+      // Mutation 6 (Round-3 M6): stripBomJson -> http-framing-and-methods fails (catches UTF-8 BOM stripping!)
+      mutations.stripBomJson = true;
+      const m6 = await runCoreConformance(baseOpts);
+      mutations.stripBomJson = false;
+      expect(m6.ok).toBe(false);
+      expect(m6.results.find((r) => r.id === "http-framing-and-methods")?.status).toBe("fail");
+
+      // Mutation 7 (Round-3 M6): omitCorsPaymentCredential -> BOTH Core and Settlement preflight checks fail!
+      mutations.omitCorsPaymentCredential = true;
+      const m7Core = await runCoreConformance(baseOpts);
+      const m7Sett = await runSettlementConformance(baseOpts);
+      mutations.omitCorsPaymentCredential = false;
+      expect(m7Core.ok).toBe(false);
+      expect(m7Core.results.find((r) => r.id === "http-framing-and-methods")?.status).toBe("fail");
+      expect(m7Sett.ok).toBe(false);
+      expect(m7Sett.results.find((r) => r.id === "settlement-cors-preflight")?.status).toBe("fail");
+
+      // Mutation 8 (Round-3 M6): rejectCumulativeCapTopUp -> settlement-resource-binding-billing-switch-and-usage fails!
+      mutations.rejectCumulativeCapTopUp = true;
+      const m8 = await runSettlementConformance(baseOpts);
+      mutations.rejectCumulativeCapTopUp = false;
+      expect(m8.ok).toBe(false);
+      expect(m8.results.find((r) => r.id === "settlement-resource-binding-billing-switch-and-usage")?.status).toBe("fail");
+
+      // Mutation 9 (Round-3 H2): duplicateOfferingMeter -> settlement-offerings fails (even in read-only mode!)
+      mutations.duplicateOfferingMeter = true;
+      const m9 = await runSettlementConformance({ ...baseOpts, disposable: false });
+      mutations.duplicateOfferingMeter = false;
+      expect(m9.ok).toBe(false);
+      expect(m9.results.find((r) => r.id === "settlement-offerings")?.status).toBe("fail");
     } finally {
       await proxy.close();
     }
   }, 120000);
+
+  test("[SETT-ALW-03] Probe post-spend top-up handles huge M.maxAmount ($9B) cleanly without false failures or over-spending", async () => {
+    const host = await startReferenceHost({
+      login: false,
+      privateInputs: false,
+      settlement: true,
+      execDelayMs: 0,
+    });
+    const openedMaxAmounts = [];
+    const proxy = await startMockServer(({ req, res, origin: proxyOrigin, text, json }) => {
+      if (req.method === "POST" && req.url?.endsWith("/allowances") && isDecimalAmount(json?.maxAmount)) {
+        openedMaxAmounts.push(json.maxAmount);
+      }
+      const target = new URL(req.url ?? "/", host.origin);
+      const fwdHeaders = { ...req.headers, host: target.host };
+      if (fwdHeaders.origin === proxyOrigin) fwdHeaders.origin = host.origin;
+      const fwd = http.request(
+        target,
+        { method: req.method, headers: fwdHeaders },
+        (up) => {
+          const chunks = [];
+          up.on("data", (c) => chunks.push(c));
+          up.on("end", () => {
+            let buf = Buffer.concat(chunks);
+            const hdrs = { ...up.headers };
+            delete hdrs["content-length"];
+            delete hdrs["transfer-encoding"];
+            if (req.url === "/.well-known/takoform" && up.statusCode === 200) {
+              const disc = JSON.parse(buf.toString("utf8").replaceAll(host.origin, proxyOrigin));
+              for (const pm of disc.settlement?.paymentMethods || []) {
+                pm.maxAmount = "9000000000";
+              }
+              buf = Buffer.from(JSON.stringify(disc), "utf8");
+            }
+            hdrs["content-length"] = String(buf.length);
+            res.writeHead(up.statusCode ?? 502, hdrs);
+            res.end(buf);
+          });
+        },
+      );
+      if (text.length > 0) fwd.write(text);
+      fwd.end();
+    });
+    try {
+      const settRes = await runSettlementConformance({
+        origin: proxy.origin,
+        token: TOK_A,
+        secondaryToken: TOK_B,
+        readOnlyToken: TOK_RO,
+        allowLocalHttp: true,
+        disposable: true,
+        absentRevision: "rev-does-not-exist-999",
+        maxPollDelayMs: 50,
+      });
+      if (!settRes.ok) {
+        console.error("Huge M.maxAmount probe failures:", settRes.results.filter((r) => r.status === "fail"));
+      }
+      expect(settRes.ok).toBe(true);
+      expect(settRes.failed).toBe(0);
+      expect(settRes.skipped).toBe(0);
+      expect(openedMaxAmounts.length).toBeGreaterThan(0);
+      for (const amt of openedMaxAmounts) {
+        expect(parseDecimal(amt)).toBeLessThanOrEqual(parseDecimal("10.00"));
+      }
+    } finally {
+      await proxy.close();
+    }
+  }, 60000);
 
   test("[CORE-HTTP-01][CORE-ERR-01] http-read-framing accepts transport-layer 400 HTML on %ZZ prior to routing and still rejects 200/301 normalization", async () => {
     const host = await startReferenceHost({ login: false, privateInputs: false, settlement: false, execDelayMs: 0 });

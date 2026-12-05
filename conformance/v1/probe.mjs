@@ -199,7 +199,9 @@ export function isExactUrl(v) {
   let hostPart = parts.authority;
   if (colonIdx !== -1) {
     const portStr = parts.authority.slice(colonIdx + 1);
-    if (portStr === "443" || !/^[1-9][0-9]*$/.test(portStr)) return false;
+    if (!/^[1-9][0-9]{0,4}$/.test(portStr)) return false;
+    const portNum = Number(portStr);
+    if (portNum < 1 || portNum > 65535 || portNum === 443) return false;
     hostPart = parts.authority.slice(0, colonIdx);
   }
   if (!hostPart || hostPart.endsWith(".") || hostPart.length > 253 || IPV4_RE.test(hostPart)) return false;
@@ -753,6 +755,7 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null,
   assert(Array.isArray(o.components), "Offering.components must be an array");
   const seenComp = new Set();
   const seenActions = new Set();
+  const seenMeters = new Set();
   for (const c of o.components) {
     assert(isPlainObject(c), "TariffComponent must be an object");
     assert(isIdentifier(c.id), `TariffComponent.id invalid: ${JSON.stringify(c.id)}`);
@@ -771,6 +774,8 @@ export function assertOfferingInvariants(o, { baseUrl, settlementTaxMode = null,
       }
     } else if (c.kind === "metered") {
       assert(isExactUrl(c.meter), `TariffComponent.meter invalid ExactUrl: ${JSON.stringify(c.meter)}`);
+      assert(!seenMeters.has(c.meter), `Duplicate metered component for meter "${c.meter}" in Offering ${o.id}`);
+      seenMeters.add(c.meter);
       assert(
         typeof c.unitQuantity === "string" && UNIT_QTY_RE.test(c.unitQuantity),
         `TariffComponent.unitQuantity invalid: ${JSON.stringify(c.unitQuantity)}`
@@ -1651,10 +1656,16 @@ async function openProbeAllowance(
   return { allowance: alw, method, pendingOnly: alw.status !== "active", challengeRequiredOnly: false };
 }
 
+function getCreateActionPrice(offering) {
+  if (!Array.isArray(offering?.components)) return 0n;
+  const comp = offering.components.find((c) => c.kind === "action" && c.action === "create");
+  return comp && isDecimalAmount(comp.price) ? parseDecimal(comp.price) : 0n;
+}
+
 function chooseOfferingForForm(
   offerings,
   formUrl,
-  { asset = null, method = null, allowFree = true, allowIncluded = false, explicit = null } = {}
+  { asset = null, method = null, allowFree = true, allowIncluded = false, preferActionCreate = false, explicit = null } = {}
 ) {
   const matchesFilters = (o) => {
     if (o.form !== formUrl) return false;
@@ -1682,17 +1693,142 @@ function chooseOfferingForForm(
     }
   }
   const matching = offerings.filter(matchesFilters);
+  const pickMetered = () => {
+    const metered = matching.filter((o) => o.pricing === "metered");
+    if (preferActionCreate) {
+      const withCreateFee = metered.find((o) => getCreateActionPrice(o) > 0n);
+      if (withCreateFee) return withCreateFee;
+    }
+    return metered[0] || null;
+  };
   if (!allowFree) {
-    return (
-      matching.find((o) => o.pricing === "metered") ||
-      (allowIncluded ? matching.find((o) => o.pricing === "included") : null) ||
-      null
-    );
+    return pickMetered() || (allowIncluded ? matching.find((o) => o.pricing === "included") : null) || null;
   }
   if (!asset && !method) {
-    return matching.find((o) => o.pricing === "free") || matching.find((o) => o.pricing === "metered") || null;
+    return matching.find((o) => o.pricing === "free") || pickMetered() || null;
   }
-  return matching.find((o) => o.pricing === "metered") || matching.find((o) => o.pricing === "free") || null;
+  return pickMetered() || matching.find((o) => o.pricing === "free") || null;
+}
+
+function parseHeaderTokenList(headerVal) {
+  const raw = Array.isArray(headerVal) ? headerVal.join(",") : String(headerVal || "");
+  return raw
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * When Discovery.settlement is enabled AND the Host responds 204 to a CORS preflight OPTIONS request,
+ * verifies Access-Control-Allow-Headers includes Payment-Credential (case-insensitive, http.md §1.1).
+ */
+async function assertSettlementCorsPreflight(client, { preflightOrigin }) {
+  const rOpt = await client.req("/allowances", {
+    method: "OPTIONS",
+    noAuth: true,
+    headers: {
+      Origin: preflightOrigin,
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers":
+        "Authorization, Content-Type, Idempotency-Key, Expected-Generation, Payment-Credential",
+    },
+  });
+  if (rOpt.status !== 204) {
+    return `CORS preflight not enabled for ${preflightOrigin} (HTTP ${rOpt.status})`;
+  }
+  const allowHeaders = parseHeaderTokenList(rOpt.headers["access-control-allow-headers"]);
+  assert(
+    allowHeaders.includes("payment-credential"),
+    `Settlement Host CORS preflight 204 Access-Control-Allow-Headers must include Payment-Credential (got ${JSON.stringify(rOpt.headers["access-control-allow-headers"])})`
+  );
+  return `CORS preflight 204 includes Payment-Credential for ${preflightOrigin}`;
+}
+
+/**
+ * Finds a safe, feasible (method, offering, openAmount, addAmount) candidate for verifying the
+ * post-spend POST /allowances/{id}/fund cumulative cap rule (settlement.md §4.2):
+ * availableAmount + addAmount <= M.maxAmount MUST succeed even when maxAmount + addAmount > M.maxAmount.
+ * Bounds probe caps safely so huge M.maxAmount values (e.g. $9B) or large prepaid locks are never attempted.
+ */
+function findPostSpendCapTestCandidate(
+  methods,
+  offerings,
+  formUrl,
+  { explicitOffering = null, confirmCheckout = null, solveChallenge = null } = {}
+) {
+  const MAX_POSTPAID_CAP_PROBE = parseDecimal("10000.00");
+  const MAX_PREPAID_CAP_PROBE = parseDecimal("50.00");
+  const canUseMethod = (m) => {
+    if (!m.supportsTopUp) return false;
+    const maxV = parseDecimal(m.maxAmount);
+    if (m.billingModel === "postpaid") {
+      if (maxV > MAX_POSTPAID_CAP_PROBE) return false;
+    } else if (m.billingModel === "prepaid") {
+      if (maxV > MAX_PREPAID_CAP_PROBE) return false;
+    } else {
+      return false;
+    }
+    if (m.autonomous && (!m.challengeRequired || typeof solveChallenge === "function")) return true;
+    return typeof confirmCheckout === "function" && (!m.challengeRequired || typeof solveChallenge === "function");
+  };
+  const candidates = methods
+    .filter(canUseMethod)
+    .sort((a, b) => {
+      const aPost = a.billingModel === "postpaid" ? 0 : 1;
+      const bPost = b.billingModel === "postpaid" ? 0 : 1;
+      if (aPost !== bPost) return aPost - bPost;
+      const aAuto = a.autonomous && !a.challengeRequired ? 0 : 1;
+      const bAuto = b.autonomous && !b.challengeRequired ? 0 : 1;
+      if (aAuto !== bAuto) return aAuto - bAuto;
+      const aMax = parseDecimal(a.maxAmount);
+      const bMax = parseDecimal(b.maxAmount);
+      return aMax < bMax ? -1 : aMax > bMax ? 1 : 0;
+    });
+
+  const explicitId = typeof explicitOffering === "string" ? explicitOffering : explicitOffering?.id ?? null;
+  const explicitRev =
+    typeof explicitOffering === "object" && explicitOffering !== null ? explicitOffering.revision : undefined;
+
+  for (const m of candidates) {
+    const matchingOfferings = offerings.filter((o) => {
+      if (o.form !== formUrl || o.pricing !== "metered") return false;
+      if (o.asset !== m.asset) return false;
+      if (o.acceptedMethods !== undefined && !o.acceptedMethods.includes(m.method)) return false;
+      if (explicitId !== null) {
+        return o.id === explicitId && (explicitRev === undefined || o.revision === explicitRev);
+      }
+      return true;
+    });
+    for (const off of matchingOfferings) {
+      const createCostV = getCreateActionPrice(off);
+      if (createCostV <= 0n) continue;
+      const minV = parseDecimal(m.minAmount);
+      const maxV = parseDecimal(m.maxAmount);
+      const addV = minV > 0n ? minV : createCostV;
+      if (addV <= 0n || addV > maxV) continue;
+      const openV = createCostV >= addV ? maxV : maxV - addV + createCostV;
+      if (
+        openV < minV ||
+        openV > maxV ||
+        openV < createCostV ||
+        openV + addV <= maxV ||
+        openV + addV > MAX_ALLOWANCE_CEILING_SCALED ||
+        openV - createCostV + addV > maxV
+      ) {
+        continue;
+      }
+      return {
+        method: m,
+        offering: off,
+        openAmount: formatDecimal(openV),
+        addAmount: formatDecimal(addV),
+        createCostV,
+        maxV,
+        addV,
+      };
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,6 +1842,7 @@ export async function runCoreConformance(options = {}) {
     secondaryToken = null,
     readOnlyToken = null,
     allowLocalHttp = false,
+    corsOrigin = null,
     fixtures = null,
     confirmCheckout = null,
     solveChallenge = null,
@@ -2114,10 +2251,10 @@ export async function runCoreConformance(options = {}) {
         : { offering: { id: off.id, revision: off.revision }, allowanceId: "alw-ro-probe-check" };
     })();
 
-    // 3b. Non-GET framing, methods, media types, size limits, and auth-before-parse
+    // 3b. Non-GET framing, methods, media types, size limits, BOM rejection, CORS preflight, and auth-before-parse
     await rec.check(
       "http-framing-and-methods",
-      ["CORE-HTTP-02", "CORE-HTTP-03", "CORE-ERR-01", "CORE-ERR-02"],
+      ["CORE-HTTP-01", "CORE-HTTP-02", "CORE-HTTP-03", "CORE-ERR-01", "CORE-ERR-02"],
       async () => {
         const r405 = await rawHttpRequest(origin, "/.well-known/takoform", { method: "DELETE" });
         assertProblem(r405, 405, null);
@@ -2176,6 +2313,24 @@ export async function runCoreConformance(options = {}) {
         });
         assertProblem(rBadJson, 400, `${PROBLEM_PREFIX}invalid-request`);
 
+        // UTF-8 BOM prefix before otherwise valid-envelope JSON -> 400 invalid-request (README.md §2.3)
+        // Uses an unlisted Form so a buggy Host that silently strips BOM returns 422 instead of 400 (with zero side effects).
+        const bomSettlement = discovery.settlement
+          ? roFallbackSettlement ?? { offering: { id: "offering-bom-check", revision: "r1" }, allowanceId: "alw-bom-check" }
+          : undefined;
+        const bomJsonStr = JSON.stringify({
+          form: "https://forms.invalid.example/bom-check/1.0.0",
+          name: freshName("bom"),
+          spec: {},
+          ...(bomSettlement ? { settlement: bomSettlement } : {}),
+        });
+        const rBomJson = await client.req("/resources", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("bom-json") },
+          rawBody: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(bomJsonStr, "utf8")]),
+        });
+        assertProblem(rBomJson, 400, `${PROBLEM_PREFIX}invalid-request`);
+
         const rArrayRoot = await client.req("/resources", {
           method: "POST",
           headers: { "Content-Type": "application/json", "Idempotency-Key": freshKey("arr-json") },
@@ -2198,6 +2353,14 @@ export async function runCoreConformance(options = {}) {
           rawBody: "{}",
         });
         assertProblem(rGetBody, 400, `${PROBLEM_PREFIX}invalid-request`);
+
+        // Settlement CORS preflight: when Discovery.settlement is present and OPTIONS returns 204,
+        // Access-Control-Allow-Headers MUST include Payment-Credential (http.md §1.1).
+        if (discovery.settlement) {
+          await assertSettlementCorsPreflight(client, {
+            preflightOrigin: typeof corsOrigin === "string" && corsOrigin.length > 0 ? corsOrigin : parsedOrigin.origin,
+          });
+        }
       }
     );
 
@@ -3246,6 +3409,7 @@ export async function runSettlementConformance(options = {}) {
     secondaryToken = null,
     readOnlyToken = null,
     allowLocalHttp = false,
+    corsOrigin = null,
     fixtures = null,
     confirmCheckout = null,
     solveChallenge = null,
@@ -3555,6 +3719,13 @@ export async function runSettlementConformance(options = {}) {
   };
 
   try {
+    // 3b. CORS preflight Payment-Credential check on Settlement Hosts (http.md §1.1, disposable === true ONLY)
+    await rec.check("settlement-cors-preflight", ["SETT-DISC-01"], async () => {
+      return assertSettlementCorsPreflight(client, {
+        preflightOrigin: typeof corsOrigin === "string" && corsOrigin.length > 0 ? corsOrigin : parsedOrigin.origin,
+      });
+    });
+
     const autoMethod = selectProbeMethod(methods, { confirmCheckout, solveChallenge });
 
     // 4. Allowance validation, lifecycle, top-up, close, and access control
@@ -3946,6 +4117,7 @@ export async function runSettlementConformance(options = {}) {
           asset: autoMethod.asset,
           method: autoMethod.method,
           allowFree: false,
+          preferActionCreate: true,
           explicit: explicitSettlementOffering,
         })
     );
@@ -3953,7 +4125,7 @@ export async function runSettlementConformance(options = {}) {
     if (!autoMethod || !hasPricedTargetOffering) {
       rec.skip(
         "settlement-resource-binding-billing-switch-and-usage",
-        ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01"],
+        ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01", "SETT-ALW-03"],
         !autoMethod
           ? "Hosted-checkout-only Host (no autonomous Payment Method or confirmCheckout callback)"
           : `No priced Offering matching fixture Form ${targetFormUrl}`
@@ -3979,7 +4151,7 @@ export async function runSettlementConformance(options = {}) {
       if (!openA || openA.pendingOnly || openA.challengeRequiredOnly || !openB || openB.pendingOnly || openB.challengeRequiredOnly) {
         rec.skip(
           "settlement-resource-binding-billing-switch-and-usage",
-          ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01"],
+          ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01", "SETT-ALW-03"],
           openA?.budgetExceeded || openB?.budgetExceeded
             ? openA?.budgetExceeded || openB?.budgetExceeded
             : openA?.challengeRequiredOnly || openB?.challengeRequiredOnly
@@ -3989,7 +4161,7 @@ export async function runSettlementConformance(options = {}) {
       } else {
         await rec.check(
           "settlement-resource-binding-billing-switch-and-usage",
-          ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01"],
+          ["SETT-BIND-01", "SETT-BIND-02", "SETT-BIND-03", "SETT-HOLD-01", "SETT-LEDGER-01", "SETT-ALW-03"],
           async () => {
             // Negative check: valid-form POST /resources omitting settlement MUST fail on a Settlement Host (settlement.md §5.1)
             const rOmitSett = await client.req("/resources", {
@@ -4034,6 +4206,7 @@ export async function runSettlementConformance(options = {}) {
             asset: alwA.asset,
             method: alwA.method,
             allowFree: false,
+            preferActionCreate: true,
             explicit: explicitSettlementOffering,
           });
           assert(targetOff, `No metered Offering advertised for ${targetFormUrl}`);
@@ -4204,6 +4377,284 @@ export async function runSettlementConformance(options = {}) {
           assert(opDel.status === "succeeded", "DELETE failed");
           const alwBAfterDel = (await client.req(`/allowances/${alwB.id}`)).json;
           assert(parseDecimal(alwBAfterDel.chargedAmount) === 0n, "DELETE must be free ($0)");
+
+          // Post-spend POST /allowances/{id}/fund top-up (SETT-ALW-03 / settlement.md §4.2):
+          // 1) Verify top-up succeeds after positive spend (chargedAmount > 0) on alwA when supported.
+          const alwARefresh = (await client.req(`/allowances/${alwA.id}`)).json;
+          assertAllowanceInvariants(alwARefresh, { baseUrl: discovery.baseUrl });
+          if (
+            (alwARefresh.status === "active" || alwARefresh.status === "exhausted") &&
+            parseDecimal(alwARefresh.chargedAmount) > 0n &&
+            openA.method.supportsTopUp
+          ) {
+            const postAddAmt = pickMethodAmount(openA.method, "0.10", {
+              headroomAvailable: alwARefresh.availableAmount,
+              requirePositive: true,
+            });
+            if (postAddAmt !== null) {
+              const postKey = freshKey("post-fund");
+              const postBody = { addAmount: postAddAmt };
+              let rPostFund = await client.req(`/allowances/${alwA.id}/fund`, {
+                method: "POST",
+                headers: { "Idempotency-Key": postKey },
+                body: postBody,
+              });
+              let postSecrets = [];
+              if (rPostFund.status === 402 && rPostFund.json?.type === `${PROBLEM_PREFIX}payment-required`) {
+                assertProblem(rPostFund, 402, `${PROBLEM_PREFIX}payment-required`);
+                if (typeof solveChallenge === "function") {
+                  const cred = await solveChallenge({
+                    method: openA.method,
+                    requestBody: postBody,
+                    response: rPostFund,
+                    idempotencyKey: postKey,
+                  });
+                  if (typeof cred === "string") postSecrets = [cred];
+                  rPostFund = await client.req(`/allowances/${alwA.id}/fund`, {
+                    method: "POST",
+                    headers: { "Idempotency-Key": postKey, "Payment-Credential": cred },
+                    body: postBody,
+                  });
+                } else {
+                  rPostFund = null;
+                }
+              }
+              if (rPostFund !== null) {
+                if (rPostFund.status === 402 && rPostFund.json?.type === `${PROBLEM_PREFIX}payment-failed`) {
+                  assertProblem(rPostFund, 402, `${PROBLEM_PREFIX}payment-failed`, { extraSecrets: postSecrets });
+                } else {
+                  assert(
+                    rPostFund.status === 200 || rPostFund.status === 202,
+                    `Post-spend /fund on ${alwA.id} returned ${rPostFund.status}: ${redactSecrets(rPostFund.text, postSecrets)}`
+                  );
+                  assertAllowanceInvariants(rPostFund.json, { baseUrl: discovery.baseUrl });
+                  let alwAFunded = rPostFund.json;
+                  let confirmed = rPostFund.status === 200;
+                  if (rPostFund.status === 202) {
+                    const waitedPost = await waitForAsyncAllowance(client, rPostFund, discovery, {
+                      token,
+                      confirmCheckout,
+                      mode: "fund",
+                      previousMaxAmount: alwARefresh.maxAmount,
+                      maxPollDelayMs,
+                    });
+                    alwAFunded = waitedPost.allowance;
+                    confirmed = !waitedPost.pendingOnly && alwAFunded.failureMessage === null;
+                  }
+                  if (confirmed) {
+                    assert(
+                      parseDecimal(alwAFunded.maxAmount) === parseDecimal(alwARefresh.maxAmount) + parseDecimal(postAddAmt),
+                      "Post-spend /fund did not increase maxAmount accurately"
+                    );
+                    assert(
+                      parseDecimal(alwAFunded.chargedAmount) >= parseDecimal(alwARefresh.chargedAmount),
+                      "Post-spend /fund must preserve chargedAmount"
+                    );
+                  }
+                }
+              }
+            }
+          }
+
+          // 2) Verify cumulative-cap-crossing post-spend top-up when M.maxAmount is safely testable:
+          // availableAmount + addAmount <= M.maxAmount MUST succeed even when maxAmount + addAmount > M.maxAmount.
+          const capCand = findPostSpendCapTestCandidate(methods, offerings, targetFormUrl, {
+            explicitOffering: explicitSettlementOffering,
+            confirmCheckout,
+            solveChallenge,
+          });
+          if (capCand !== null) {
+            const capOpenKey = freshKey("cap-open");
+            const capOpenBody = {
+              method: capCand.method.method,
+              asset: capCand.method.asset,
+              maxAmount: capCand.openAmount,
+              windowSeconds: pickWindowSeconds(capCand.method),
+            };
+            let rCapOpen = await client.req("/allowances", {
+              method: "POST",
+              headers: { "Idempotency-Key": capOpenKey },
+              body: capOpenBody,
+            });
+            let capOpenSecrets = [];
+            if (rCapOpen.status === 402 && rCapOpen.json?.type === `${PROBLEM_PREFIX}payment-required`) {
+              assertProblem(rCapOpen, 402, `${PROBLEM_PREFIX}payment-required`);
+              if (typeof solveChallenge === "function") {
+                const cred = await solveChallenge({
+                  method: capCand.method,
+                  requestBody: capOpenBody,
+                  response: rCapOpen,
+                  idempotencyKey: capOpenKey,
+                });
+                if (typeof cred === "string") capOpenSecrets = [cred];
+                rCapOpen = await client.req("/allowances", {
+                  method: "POST",
+                  headers: { "Idempotency-Key": capOpenKey, "Payment-Credential": cred },
+                  body: capOpenBody,
+                });
+              } else {
+                rCapOpen = null;
+              }
+            }
+            if (rCapOpen !== null) {
+              if (rCapOpen.status === 402 && rCapOpen.json?.type === `${PROBLEM_PREFIX}payment-failed`) {
+                // Account wallet or credit ceiling below M.maxAmount on a live/third-party Host: skip cleanly.
+                assertProblem(rCapOpen, 402, `${PROBLEM_PREFIX}payment-failed`, { extraSecrets: capOpenSecrets });
+              } else {
+                assert(
+                  rCapOpen.status === 200 || rCapOpen.status === 202,
+                  `Post-spend cap test open Allowance returned ${rCapOpen.status}: ${redactSecrets(rCapOpen.text, capOpenSecrets)}`
+                );
+                if (typeof rCapOpen.json?.id === "string") registerAllowanceForCleanup(rCapOpen.json, token);
+                assertNoStore(rCapOpen, "POST /allowances (post-spend cap test)");
+                assertAllowanceInvariants(rCapOpen.json, { baseUrl: discovery.baseUrl });
+                let alwCap = rCapOpen.json;
+                if (rCapOpen.status === 202 && alwCap.status === "pending") {
+                  try {
+                    const waitedCapOpen = await waitForAsyncAllowance(client, rCapOpen, discovery, {
+                      token,
+                      confirmCheckout,
+                      mode: "open",
+                      maxPollDelayMs,
+                    });
+                    alwCap = waitedCapOpen.allowance;
+                  } catch (err) {
+                    if (!(err instanceof ProbeSkipError)) throw err;
+                  }
+                }
+                if (alwCap.status === "active") {
+                  const capCreateSpec = useCustomSettlementFixture
+                    ? structuredClone(fixtures.createSpec)
+                    : { key: freshName("capk"), value: "v1" };
+                  const rCapRes = await client.req("/resources", {
+                    method: "POST",
+                    headers: { "Idempotency-Key": freshKey("cap-res") },
+                    body: {
+                      form: targetFormUrl,
+                      name: freshName("cap-res"),
+                      spec: capCreateSpec,
+                      settlement: {
+                        offering: { id: capCand.offering.id, revision: capCand.offering.revision },
+                        allowanceId: alwCap.id,
+                      },
+                    },
+                  });
+                  assert(
+                    rCapRes.status === 200 || rCapRes.status === 202,
+                    `Post-spend cap test Resource create returned ${rCapRes.status}: ${rCapRes.text}`
+                  );
+                  const opCap = await finishOperation(client, rCapRes, { maxPollDelayMs });
+                  assert(opCap.status === "succeeded", `Post-spend cap test Resource create op failed: ${JSON.stringify(opCap)}`);
+                  createdResources.push({ uid: opCap.resourceUid, token });
+
+                  const alwCapAfterSpend = (await client.req(`/allowances/${alwCap.id}`)).json;
+                  assertAllowanceInvariants(alwCapAfterSpend, { baseUrl: discovery.baseUrl });
+                  const capChargedV = parseDecimal(alwCapAfterSpend.chargedAmount);
+                  const capAvailV = parseDecimal(alwCapAfterSpend.availableAmount);
+                  const capMaxV = parseDecimal(alwCapAfterSpend.maxAmount);
+                  assert(
+                    capChargedV > 0n,
+                    `Post-spend cap test Offering ${capCand.offering.id} has positive create price, expected chargedAmount > 0 (got ${alwCapAfterSpend.chargedAmount})`
+                  );
+                  if (
+                    (alwCapAfterSpend.status === "active" || alwCapAfterSpend.status === "exhausted") &&
+                    capAvailV + capCand.addV <= capCand.maxV &&
+                    capMaxV + capCand.addV > capCand.maxV &&
+                    capMaxV + capCand.addV <= MAX_ALLOWANCE_CEILING_SCALED
+                  ) {
+                    const capFundKey = freshKey("cap-fund");
+                    const capFundBody = { addAmount: capCand.addAmount };
+                    let rCapFund = await client.req(`/allowances/${alwCap.id}/fund`, {
+                      method: "POST",
+                      headers: { "Idempotency-Key": capFundKey },
+                      body: capFundBody,
+                    });
+                    let capFundSecrets = [];
+                    if (rCapFund.status === 402 && rCapFund.json?.type === `${PROBLEM_PREFIX}payment-required`) {
+                      assertProblem(rCapFund, 402, `${PROBLEM_PREFIX}payment-required`);
+                      if (typeof solveChallenge === "function") {
+                        const cred = await solveChallenge({
+                          method: capCand.method,
+                          requestBody: capFundBody,
+                          response: rCapFund,
+                          idempotencyKey: capFundKey,
+                        });
+                        if (typeof cred === "string") capFundSecrets = [cred];
+                        rCapFund = await client.req(`/allowances/${alwCap.id}/fund`, {
+                          method: "POST",
+                          headers: { "Idempotency-Key": capFundKey, "Payment-Credential": cred },
+                          body: capFundBody,
+                        });
+                      } else {
+                        rCapFund = null;
+                      }
+                    }
+                    if (rCapFund !== null) {
+                      if (rCapFund.status === 402 && rCapFund.json?.type === `${PROBLEM_PREFIX}payment-failed`) {
+                        assertProblem(rCapFund, 402, `${PROBLEM_PREFIX}payment-failed`, { extraSecrets: capFundSecrets });
+                      } else {
+                        assert(
+                          rCapFund.status === 200 || rCapFund.status === 202,
+                          `Post-spend /fund with availableAmount (${alwCapAfterSpend.availableAmount}) + addAmount (${capCand.addAmount}) <= M.maxAmount (${capCand.method.maxAmount}) must succeed even when maxAmount (${alwCapAfterSpend.maxAmount}) + addAmount > M.maxAmount (got ${rCapFund.status}: ${redactSecrets(rCapFund.text, capFundSecrets)})`
+                        );
+                        assertAllowanceInvariants(rCapFund.json, { baseUrl: discovery.baseUrl });
+                        let alwCapFunded = rCapFund.json;
+                        let capFundConfirmed = rCapFund.status === 200;
+                        if (rCapFund.status === 202) {
+                          const waitedCapFund = await waitForAsyncAllowance(client, rCapFund, discovery, {
+                            token,
+                            confirmCheckout,
+                            mode: "fund",
+                            previousMaxAmount: alwCapAfterSpend.maxAmount,
+                            maxPollDelayMs,
+                          });
+                          alwCapFunded = waitedCapFund.allowance;
+                          capFundConfirmed = !waitedCapFund.pendingOnly && alwCapFunded.failureMessage === null;
+                        }
+                        if (capFundConfirmed) {
+                          assert(
+                            parseDecimal(alwCapFunded.maxAmount) === capMaxV + capCand.addV,
+                            `Post-spend cumulative-cap /fund maxAmount mismatch: expected ${formatDecimal(capMaxV + capCand.addV)}, got ${alwCapFunded.maxAmount}`
+                          );
+                          assert(
+                            parseDecimal(alwCapFunded.maxAmount) > capCand.maxV,
+                            `Expected post-spend /fund maxAmount (${alwCapFunded.maxAmount}) > M.maxAmount (${capCand.method.maxAmount})`
+                          );
+                          assert(
+                            parseDecimal(alwCapFunded.availableAmount) <= capCand.maxV,
+                            `Post-spend /fund availableAmount (${alwCapFunded.availableAmount}) exceeded M.maxAmount (${capCand.method.maxAmount})`
+                          );
+                          if (
+                            alwCapFunded.status === "active" &&
+                            parseDecimal(alwCapFunded.availableAmount) + capCand.addV > capCand.maxV
+                          ) {
+                            const rCapOver = await client.req(`/allowances/${alwCap.id}/fund`, {
+                              method: "POST",
+                              headers: { "Idempotency-Key": freshKey("cap-over") },
+                              body: { addAmount: capCand.addAmount },
+                            });
+                            assertProblem(rCapOver, 422, `${PROBLEM_PREFIX}invalid-spec`);
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  const curCapRes = await client.req(`/resources/${opCap.resourceUid}`);
+                  if (curCapRes.status === 200) {
+                    const rCapDel = await client.req(`/resources/${opCap.resourceUid}`, {
+                      method: "DELETE",
+                      headers: {
+                        "Idempotency-Key": freshKey("cap-del"),
+                        "Expected-Generation": String(curCapRes.json.generation),
+                      },
+                    });
+                    if (rCapDel.status === 202) await finishOperation(client, rCapDel, { maxPollDelayMs });
+                  }
+                }
+              }
+            }
+          }
 
           // Zero-cap Allowance + pricing: "included" Offering if a compatible (method, offering) pair is advertised
           const zeroMethods = methods.filter(
