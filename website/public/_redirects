@@ -2,21 +2,38 @@
 /en / 301
 /en/ / 301
 /en/index.html / 301
-/en/start /start/ 301
-/en/start/ /start/ 301
-/en/model /model/ 301
-/en/model/ /model/ 301
-/en/client /client/ 301
-/en/client/ /client/ 301
-/en/host-api /host/ 301
-/en/host-api/ /host/ 301
-/en/authoring /authoring/ 301
-/en/authoring/ /authoring/ 301
+/en/start /spec/v1/examples 301
+/en/start/ /spec/v1/examples 301
+/en/model /spec/v1/ 301
+/en/model/ /spec/v1/ 301
+/en/client /spec/v1/http 301
+/en/client/ /spec/v1/http 301
+/en/host /spec/v1/http 301
+/en/host/ /spec/v1/http 301
+/en/host-api /spec/v1/http 301
+/en/host-api/ /spec/v1/http 301
+/en/authoring /spec/v1/authoring 301
+/en/authoring/ /spec/v1/authoring 301
 /en/conformance /conformance/ 301
 /en/conformance/ /conformance/ 301
-/en/glossary /glossary 301
+/en/glossary /spec/v1/#22-terms 301
+/en/glossary/ /spec/v1/#22-terms 301
 /en/site /site 301
 /en/* /spec/v1/ 301
+
+# Retired guide routes redirected to canonical specification sections.
+/start /spec/v1/examples 301
+/start/ /spec/v1/examples 301
+/model /spec/v1/ 301
+/model/ /spec/v1/ 301
+/client /spec/v1/http 301
+/client/ /spec/v1/http 301
+/host /spec/v1/http 301
+/host/ /spec/v1/http 301
+/authoring /spec/v1/authoring 301
+/authoring/ /spec/v1/authoring 301
+/glossary /spec/v1/#22-terms 301
+/glossary/ /spec/v1/#22-terms 301
 
 # Problem type URIs resolve to the problem type registries.
 /v1/problems/payment-required /spec/v1/settlement#91-settlement-problem-types 302
@@ -27,12 +44,12 @@
 /v1/problems/* /spec/v1/considerations#33-core-problem-types 302
 
 # Retired split host-api / multi-version routes.
-/host-api /host/ 301
-/host-api/ /host/ 301
-/use /start/ 301
-/use/ /start/ 301
-/guides /start/ 301
-/guides/ /start/ 301
+/host-api /spec/v1/http 301
+/host-api/ /spec/v1/http 301
+/use /spec/v1/examples 301
+/use/ /spec/v1/examples 301
+/guides /spec/v1/examples 301
+/guides/ /spec/v1/examples 301
 /v1 /spec/v1/ 301
 /v1/ /spec/v1/ 301
 /v1/* /spec/v1/ 301

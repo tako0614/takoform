@@ -159,6 +159,7 @@ function nameHeadingPermalinks(md) {
           .filter((t) => t.type === "text" || t.type === "code_inline")
           .map((t) => t.content)
           .join("")
+          .replace(/\s*\{#[A-Za-z0-9._-]+\}\s*$/u, "")
           .trim();
         if (headingText) anchor.attrSet("aria-label", `Permalink to "${headingText}"`);
       }
@@ -169,26 +170,21 @@ function nameHeadingPermalinks(md) {
 
 const mainSidebar: DefaultTheme.SidebarItem[] = [
   {
-    text: "Specification (takoform.com/v1)",
+    text: "Specification",
     items: [
+      { text: "Complete Specification", link: "/spec/v1/all" },
       { text: "Overview and Conventions", link: "/spec/v1/" },
       { text: "Core Protocol", link: "/spec/v1/http" },
-      { text: "Settlement Profile", link: "/spec/v1/settlement" },
       { text: "Authoring Contracts", link: "/spec/v1/authoring" },
       { text: "Considerations and References", link: "/spec/v1/considerations" },
+      { text: "Settlement Profile", link: "/spec/v1/settlement" },
       { text: "Examples", link: "/spec/v1/examples" },
     ],
   },
   {
-    text: "Guides",
+    text: "Project",
     items: [
-      { text: "Getting started", link: "/start/" },
-      { text: "The v1 model", link: "/model/" },
-      { text: "Implementing a Client", link: "/client/" },
-      { text: "Implementing a Host", link: "/host/" },
-      { text: "Authoring guide", link: "/authoring/" },
-      { text: "Conformance probe", link: "/conformance/" },
-      { text: "Glossary", link: "/glossary" },
+      { text: "Conformance", link: "/conformance/" },
       { text: "About this site", link: "/site" },
     ],
   },
@@ -197,7 +193,7 @@ const mainSidebar: DefaultTheme.SidebarItem[] = [
 export default defineConfig({
   lang: "en",
   title: "Takoform",
-  description: "An open HTTP protocol for cloud resource management and rail-agnostic settlement.",
+  description: "An open HTTP specification for managing infrastructure resources across independent servers, with an optional Settlement Profile.",
   cleanUrls: true,
   lastUpdated: false,
   srcExclude: ["public/**"],
@@ -236,7 +232,7 @@ export default defineConfig({
     ["meta", { property: "og:image", content: "https://takoform.com/og.png" }],
     ["meta", { property: "og:image:width", content: "1200" }],
     ["meta", { property: "og:image:height", content: "630" }],
-    ["meta", { property: "og:image:alt", content: "Takoform v1 — Open HTTP protocol for cloud resource management and settlement." }],
+    ["meta", { property: "og:image:alt", content: "Takoform v1: Open HTTP protocol for cloud resource management and settlement." }],
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
     ["meta", { name: "twitter:image", content: "https://takoform.com/og.png" }],
     ["meta", { name: "color-scheme", content: "light dark" }],
@@ -275,20 +271,13 @@ export default defineConfig({
       },
     },
     nav: [
-      { text: "Overview", link: "/" },
-      { text: "Specification", link: "/spec/v1/" },
-      { text: "Start", link: "/start/" },
-      { text: "Conformance", link: "/conformance/" },
+      { text: "Specification", link: "/spec/v1/all", activeMatch: "^/spec/v1/all$" },
+      { text: "Parts", link: "/spec/v1/", activeMatch: "^/spec/v1/(?!all$)" },
+      { text: "Conformance", link: "/conformance/", activeMatch: "^/conformance/" },
     ],
     sidebar: {
       "/spec/": mainSidebar,
-      "/start/": mainSidebar,
-      "/model/": mainSidebar,
-      "/client/": mainSidebar,
-      "/host/": mainSidebar,
-      "/authoring/": mainSidebar,
       "/conformance/": mainSidebar,
-      "/glossary": mainSidebar,
       "/site": mainSidebar,
       "/": [],
     },

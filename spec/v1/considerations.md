@@ -11,133 +11,141 @@ This section is informative.
 
 ### 1.1 Transport, origin, and request bounds
 
-Hosts serve the API over HTTPS [RFC9325] (or plain HTTP strictly on local
-loopback when explicitly configured). Loopback or unauthenticated Hosts should
-verify the `Host` header against `baseUrl`'s authority and reject unexpected
-cross-origin browser requests (`Origin` outside an allowlist, repeated or
-combined `Origin`, or `Sec-Fetch-Site: cross-site` when `Origin` is absent or
-not allowlisted) ahead of body reads to block DNS-rebinding and CSRF attacks.
-Hosts should authenticate API routes through explicit HTTP `Authorization`
-credentials rather than ambient browser cookies.
+Hosts serve the API over HTTPS [RFC9325], or over plain HTTP strictly on local
+loopback when explicitly configured. To block DNS-rebinding and CSRF attacks,
+loopback or unauthenticated Hosts should verify the `Host` header against
+`baseUrl`'s authority before reading request bodies. They should also reject
+unexpected cross-origin browser requests. This includes any `Origin` outside an
+allowlist, repeated or combined `Origin` headers, and
+`Sec-Fetch-Site: cross-site` when `Origin` is absent or not allowlisted. Hosts
+should authenticate API routes with explicit HTTP `Authorization` credentials
+rather than ambient browser cookies.
 
-Clients should never send authentication headers, `privateInputs`, or payment
-credentials to any origin other than `baseUrl`'s origin or outside `{root}`,
-and should not automatically follow `3xx` redirects on discovery or API routes.
-Browser-based Clients calling a Host directly should use `credentials: "omit"`
-and `redirect: "error"`, avoid storing long-lived Bearer tokens in persistent
-web storage (preferring a backend-for-frontend proxy for multi-Host consoles),
-and open `verificationUrl`, `nextAction.url`, and `receiptUrl` with
-`noopener,noreferrer`. Hosts serving `verificationUrl` should send
-`Content-Security-Policy: frame-ancestors 'none'` to block clickjacking.
+Clients should send authentication headers, `privateInputs`, and payment
+credentials only to `baseUrl`'s origin under `{root}`. They should not
+automatically follow `3xx` redirects on discovery or API routes. Browser-based
+Clients calling a Host directly should use `credentials: "omit"` and
+`redirect: "error"`. They should avoid storing long-lived Bearer tokens in
+persistent web storage, preferring a backend-for-frontend proxy for multi-Host
+consoles. They should open `verificationUrl`, `nextAction.url`, and
+`receiptUrl` with `noopener,noreferrer`.
 
-Hosts should enforce `maxRequestBytes` while streaming request bodies, bound
-JSON nesting depth, reject unexpected duplicate object keys when separate
-parsers inspect the same payload, count `"pending"` and `"error"` Resources in
-Principal admission quotas (while reserving headroom for replay,
-reconciliation, and free deletion), budget anonymous `/login` initiation
-separately from `/poll`, serialize reference-graph updates per Principal, and
-apply per-Principal rate limits (`429 rate-limited`) ahead of expensive work.
-For operational troubleshooting of pre-acceptance or `5xx` errors that lack an
-`operationId`, Hosts may attach an opaque [RFC9457] `instance` identifier
-correlated with private logs. Clients polling pending Operations or Allowances
-should retain the last positive `Retry-After` delay with bounded jitter until
-completion.
+Hosts serving `verificationUrl` should send
+`Content-Security-Policy: frame-ancestors 'none'` to prevent clickjacking.
+
+To limit resource exhaustion and abuse, Hosts should apply layered controls
+before doing expensive work. Hosts should enforce `maxRequestBytes` while
+streaming bodies, bound JSON nesting depth, and reject duplicate object keys
+when multiple parsers inspect the same payload. Admission quotas should count
+`"pending"` and `"error"` Resources while reserving headroom for replay,
+reconciliation, and free deletion. Hosts should budget anonymous `/login`
+initiation separately from `/poll`, serialize reference-graph updates per
+Principal, and apply per-Principal rate limits (`429 rate-limited`).
+
+For troubleshooting pre-acceptance or `5xx` errors that lack an `operationId`,
+Hosts may attach an opaque [RFC9457] `instance` identifier correlated with
+private logs. Clients polling pending Operations or Allowances should keep the
+last positive `Retry-After` delay with bounded jitter until completion.
 
 ### 1.2 Outbound fetches
 
 Hosts never fetch Form, Interface, Meter, Payment Method, or extension URLs at
 run time. When an implemented Form explicitly retrieves Client-supplied
-external code or data URLs, the Host should allow only `https` without
-userinfo, block loopback, link-local, private, shared, multicast, and internal
-execution-target addresses across DNS resolution and redirects, and never
-forward Principal or Operator credentials.
+external code or data URLs, the Host should allow only `https` URLs without
+userinfo and should exclude Principal and Operator credentials. Across DNS
+resolution and redirects, the Host should block loopback, link-local, private,
+shared, multicast, and internal execution-target addresses.
 
 ### 1.3 Authentication, visibility, and direct login
 
-Target visibility rules ([Core Protocol, Section 3.1](http.md#31-authorization-and-visibility))
-prevent one Principal from probing another Principal's Resources, Operations,
-or sessions. Multi-tenant Hosts isolate mutually untrusted Principals so
-Resource names and records never collide or leak across accounts.
+Target visibility rules
+([Core Protocol, Section 3.1](http.md#31-authorization-and-visibility)) prevent
+one Principal from probing another Principal's Resources, Operations, or
+sessions. Multi-tenant Hosts isolate mutually untrusted Principals so Resource
+names and records stay isolated across accounts.
 
 When `Discovery.login` is `true`
 ([Core Protocol, Section 3.2](http.md#32-direct-login)), Hosts protect against
-phishing, brute force, credential theft, and permanent account lockout by:
+phishing, brute force, credential theft, and account lockout at each step of
+the flow. Both Host and Client validate `verificationUrl` as a `SafeBrowserUrl`
+([Overview, Section 3](README.md#3-exact-url-identities)) on `baseUrl`'s
+origin. On `verificationUrl`, the Host authenticates the user, rate-limits
+`userCode` entry separately from `/poll`, displays `clientName`, and requires
+explicit confirmation that `userCode` matches the user's device rather than
+auto-approving on `GET`.
 
-- constraining `verificationUrl` to `baseUrl`'s origin and validating URL rules
-  on both Host and Client;
-- authenticating the user on `verificationUrl`, rate-limiting `userCode` entry
-  separately from `/poll`, displaying `clientName`, and requiring explicit
-  confirmation that `userCode` matches a login initiated on the user's own
-  device (never auto-approving on `GET`);
-- binding every session to a durable, recoverable Principal so losing a token
-  or revoking sessions never permanently orphans Resources or Allowances;
-- using unpredictable 128-bit+ `LoginPending.id` values and 256-bit
-  `pollSecret` values kept out of URLs and logs, constant-time secret
-  verification, per-attempt and global rate limiting (`429`), and strict
-  one-time token delivery burning `pollSecret` (and expiring uncollected
-  approvals at `expiresAt`);
-- issuing 256-bit Bearer tokens stored only as cryptographic hashes or keyed
-  digests, never logged, and never cached (`Cache-Control: no-store`);
-- providing `GET /login/sessions` (`lastUsedAt`) and
-  `DELETE /login/sessions/{id}` so users can revoke lost or compromised devices
-  without a web console, and scoping session management to the acting `actor`
-  on multi-user organization Hosts unless the caller is an organization admin.
+Every direct-login session binds to a durable, recoverable Principal so losing
+a token or revoking sessions does not orphan Resources or Allowances.
+`LoginPending.id` carries at least 128 bits of entropy, and `pollSecret`
+carries at least 256 bits and stays out of URLs and logs. Hosts verify
+`pollSecret` in constant time with per-attempt and global rate limits (`429`),
+invalidate `pollSecret` on one-time token delivery, and expire uncollected
+approvals at `expiresAt`.
+
+Issued Bearer tokens carry at least 256 bits of entropy. Hosts store only
+cryptographic hashes or keyed digests, exclude tokens from logs, and send
+`Cache-Control: no-store`. Exposing `GET /login/sessions` (with `lastUsedAt`)
+and `DELETE /login/sessions/{id}` lets users revoke lost or compromised devices
+directly. On multi-user organization Hosts, session management stays scoped to
+the acting `actor` unless the caller is an organization administrator.
 
 ### 1.4 Private inputs and idempotency
 
 `privateInputs` are write-only secrets excluded from Resources, Operations,
 error responses, and logs. Hosts comparing `privateInputs` for idempotency use
 a keyed MAC (`HMAC-SHA-256` with a Host-held secret stored outside the
-idempotency table) over deterministic JSON so a leak of the idempotency table
-alone does not permit offline guessing of low-entropy Form secrets. Storing an
-internal key version alongside each digest lets Operators rotate keys cleanly
-without invalidating in-flight or retained idempotency records; destroying a
-compromised key intentionally fails verification with `409 idempotency-conflict`.
+idempotency table) over deterministic JSON. A leak of the idempotency table
+alone therefore does not allow offline guessing of low-entropy Form secrets.
+
+Storing an internal key version alongside each digest lets Operators rotate
+keys cleanly without invalidating in-flight or retained idempotency records.
+Destroying a compromised key intentionally fails verification with
+`409 idempotency-conflict`.
 
 ### 1.5 Browser confirmation and hosted redirects
 
-- **Same-origin form `POST` and `Referrer-Policy`**: Under the Fetch Standard,
-  serving `Referrer-Policy: no-referrer` on a direct-login confirmation page
-  causes browsers to transmit `Origin: null` rather than the page's origin on
-  same-origin HTML form submissions. Hosts should serve
-  `Referrer-Policy: same-origin` on browser confirmation pages (preserving
-  cross-origin referrer privacy while transmitting the exact `Origin` on
-  same-origin `POST`s) and, if accepting `Origin: null` for privacy-hardened
-  user agents, must require `Sec-Fetch-Site: same-origin` plus a session-bound
-  CSRF token.
-- **Cross-site return navigations and CSP `form-action`**: After external
-  identity or hosted payment redirects (`verificationUrl` or `nextAction`),
-  browsers retain `Sec-Fetch-Site: cross-site` or `same-site` on the landing
-  `GET` navigation. Hosts should allow safe, side-effect-free top-level document
-  `GET` navigations (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`)
-  while rejecting cross-site `POST`s and never performing financial mutations on
-  `GET`; when a browser form `POST` redirects to an external hosted payment URL,
-  CSP `form-action` must allow that exact payment origin (or present an explicit
-  confirmation link).
+Under the Fetch Standard, serving `Referrer-Policy: no-referrer` on a
+direct-login confirmation page causes browsers to send `Origin: null` on
+same-origin HTML form submissions. Hosts should serve
+`Referrer-Policy: same-origin` on browser confirmation pages. That policy
+preserves cross-origin referrer privacy while sending the exact `Origin` on
+same-origin `POST` requests. If a Host accepts `Origin: null` for
+privacy-hardened user agents, it should require `Sec-Fetch-Site: same-origin`
+alongside a session-bound CSRF token.
+
+After external identity or hosted payment redirects (`verificationUrl` or
+`nextAction`), browsers keep `Sec-Fetch-Site: cross-site` or `same-site` on the
+landing `GET` navigation. Hosts should allow safe, side-effect-free top-level
+document `GET` navigations (`Sec-Fetch-Mode: navigate`,
+`Sec-Fetch-Dest: document`) while rejecting cross-site `POST` requests and
+avoiding financial mutations on `GET`. When a browser form `POST` redirects to
+an external hosted payment URL, CSP `form-action` should allow that exact
+payment origin, or the page should present an explicit confirmation link.
 
 ## 2. Privacy considerations
 
 This section is informative.
 
 Public `GET {root}/forms` responses disclose only which Forms a Host
-implements, never Principal data. Hosts that do not wish to publish their
-catalog publicly set `publicForms` to `false`. Because Resource names,
-Operations, and Settlement records are isolated per Principal, one Principal
-cannot infer another Principal's names or activity.
+implements, not Principal data. Hosts that do not wish to publish their catalog
+publicly set `publicForms` to `false`. Because Resource names, Operations, and
+Settlement records are isolated per Principal, one Principal cannot infer
+another Principal's names or activity.
 
 Where data-protection laws grant erasure rights alongside protocol replay or
-statutory billing retention, Hosts should keep display/identity profiles
-separate from minimal opaque identifiers in replay and usage records, store
-comparison digests rather than raw request bodies where sufficient, and warn
-users not to embed personal data in immutable `Resource.name` or
-`clientReference` strings.
+statutory billing retention, Hosts should separate display and identity
+profiles from minimal opaque identifiers in replay and usage records. Hosts
+should store comparison digests rather than raw request bodies where
+sufficient. They should also warn users not to place personal data in immutable
+`Resource.name` or `clientReference` strings.
 
 ## 3. Core registries
 
 This section records the version 1 Core Protocol entries. Settlement registries
-are defined in [Settlement Profile, Section 9](settlement.md#9-settlement-registries).
+are defined in
+[Settlement Profile, Section 9](settlement.md#9-settlement-registries).
 
-The Takoform project has not yet submitted IANA registrations; the templates
+The Takoform project has not yet submitted IANA registrations. The templates
 below record the planned provisional registrations for the `takoform`
 well-known URI suffix [RFC8615] and the `Expected-Generation` HTTP field
 [RFC9110].
@@ -164,7 +172,7 @@ well-known URI suffix [RFC8615] and the `Expected-Generation` HTTP field
 Each Core problem type URI is `https://takoform.com/v1/problems/` followed by
 the name below, ordered by HTTP status code. Standard HTTP status codes not
 listed below (such as `405`, `413`, `415`, or `500`) use [RFC9457] with
-`type: "about:blank"` (or an appropriate URI).
+`type: "about:blank"` or an appropriate URI.
 
 | Name | Status | Default title | Defined in |
 | --- | --- | --- | --- |
@@ -225,46 +233,10 @@ listed below (such as `405`, `413`, `415`, or `500`) use [RFC9457] with
 
 This section is informative.
 
-- 2026-12-01: Initial six-document structure separating Core Protocol and
-  Settlement Profile.
-- 2026-12-02: Hardened Resource confirmation, Operation uncertainty, and
-  Settlement accounting invariants across independent security reviews.
-- 2026-12-03: Major first-principles simplification for ActivityPub-grade
-  implementability and real-world commercial readiness: removed Spaces,
-  per-session login RBAC, Form in-place upgrades and rollback latches,
-  `POST /previews`, `POST /resources/{uid}/observe` (merged into
-  `GET /resources/{uid}?refresh=true`), `410 gone`, `Content-Location`,
-  `Prefer: wait`, RFC 9651 header quoting in Core, and mandatory crypto-rail
-  machinery (JCS, SHA-256 usage hash chains, sub-collection routes) from
-  general Settlement; added `GET /me`, `GET /operations`, `Resource.lastError`,
-  `GET /resources?references=<uid>`, safe no-op `PUT`, 4-route lockout-proof
-  direct login with `lastUsedAt`, `GET /billing/summary`, ongoing periodic
-  billing for standing Allowances, decimal money strings, `taxMode`,
-  disclosed `refundPolicy`, standard `nextAction: { kind: "redirect", url }`,
-  `receiptUrl`, and visible `Resource.settlement.exitDeadline` / `paused`.
-- 2026-12-03 (multi-perspective pass): Added `Offering.billingPrecision`,
-  `GET {root}/offerings/{id}/revisions/{revision}`, `ReceiptSummary.kind`,
-  `GET {root}/allowances/{id}/usage?from=&to=`,
-  `GET {root}/operations?clientReference=`, optional browser CORS preflight
-  (`OPTIONS` + `Access-Control-Expose-Headers: Retry-After`), `{root}/ext/...`
-  extension routes, legal/abuse and Host-throttled export clauses in
-  Settlement Section 7, retired-Offering Allowance rotation on `/billing`,
-  failed async `/fund` `402` replay, deterministic `effect: "none"` reference
-  unlocking, absent-target `DELETE` convergence, Form delisting preservation,
-  case-sensitive code-point `Identifier` ordering, and Client `Discovery.api`
-  verification.
-- 2026-12-03 (pre-freeze pass): Closed wire-interop and freeze edges: 3-set
-  reference tracking (`DELETE` adds no targets), atomic `stoppedAt` and
-  post-close ledger immutability, exit grace for recovery `PUT` first
-  confirmations (`exitDeadline: null` while unconfirmed), boundary-partitioned
-  metering, exact-overflow exhaustion decoupled from transient holds,
-  34-digit `decimal128`-compatible `DecimalAmount` (26+8) with 18-digit
-  Allowance ceilings, complete open/fund/close replay and retention rules,
-  unconditional Offering validation for `"free"` bindings, Core-to-Settlement
-  grandfathering for pre-existing unbound Resources, stdlib single-parse JSON
-  compatibility, simplified security/idempotency evaluation order, removal of
-  redundant `PUT.expectedOffering`, Core Host inclusion of Authoring
-  Section 2.6 SSRF rules, non-JSON extension idempotency equivalence,
-  `ExactUrl`-only Payment Methods with explicit `Offering.acceptedMethods`,
-  unified `SafeBrowserUrl` validation, per-kind `UsageRecord` and
-  `OperationSettlement` types, and strict CI freeze-history verification.
+- 2026-12-01: Split version 1 into six documents separating the Core Protocol
+  from the optional Settlement Profile.
+- 2026-12-02: Refined Resource confirmation, Operation failure states, and
+  Settlement accounting invariants.
+- 2026-12-03: Simplified Core and Settlement for standard HTTP and JSON
+  interoperability, added direct login and billing summaries, and clarified
+  reference tracking, pagination, and evaluation order.

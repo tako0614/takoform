@@ -1,60 +1,91 @@
 <script setup lang="ts">
 import { codeLineSegments } from "../../code-wrap.mjs";
 
-const copy = {
-  introduction:
-    "Takoform (takoform.com/v1) is a minimal HTTP protocol for managing infrastructure resources across independent servers, with an optional profile for transparent pricing and commercial settlement. Core runs on standard-library HTTP and JSON with plain headers and ten mandatory routes, while commercial Hosts add ten Settlement routes for decimal Tariffs, billing summaries, standing Allowances, and exit protection.",
-  actions: [
-    { path: "/spec/v1/", label: "Read the v1 specification", primary: true },
-    { path: "/start/", label: "Walk through an example", primary: false },
-  ],
-  model:
-    "Takoform keeps contract specifications, client tooling, and server operation separate. Authors publish Forms, Interfaces, Meters, and Payment Methods at exact HTTPS URLs without any central registry.",
-  roles: [
-    { name: "Contracts", text: "Exact HTTPS URLs defining a resource (Form), its usage contract (Interface), measured units (Meter), and payment rail mechanics (Payment Method)." },
-    { name: "Host", text: "An independent HTTP server implementing chosen Forms, durable Operations, crash recovery, and optional Settlement." },
-    { name: "Client", text: "A CLI, infrastructure tool, controller, or automated agent discovering Hosts, managing Resources, and checking spend." },
-  ],
-  portability:
-    "Hosts never retrieve specification URLs at runtime, and retrieve external code or data URLs in spec only when an implemented Form defines integrity-verified retrieval. Account registration forms, identity proofing, subscriptions, and payment network internals stay outside the wire protocol.",
-  exampleIntro: [
-    "In this exchange, a Client creates a key/value ",
-    ["Resource", "/glossary#resource"],
-    " for its ",
-    ["Principal", "/glossary#principal"],
-    " with a plain ",
-    ["Idempotency-Key", "/glossary#idempotency-key"],
-    " header. The Host durably records an ",
-    ["Operation", "/glossary#operation"],
-    " whose ",
-    ["status and effect", "/glossary#status-and-effect"],
-    " track execution-target progress, and ",
-    ["GET /resources/{uid}?refresh=true", "/spec/v1/http#53-read-and-refresh"],
-    " reads live state directly.",
-  ],
-  requestLabel: "Request",
-  responseLabel: "Response (abridged): terminal Operation returned immediately",
-  resultLabel: "Live refresh (abridged): Resource read via GET ?refresh=true",
-  steps: [
-    { name: "Discover and sign in", path: "/start/#1-discover-and-sign-in", text: "Read /.well-known/takoform, authenticate via 4-route OAuth-free direct login when enabled, verify identity at /me, and inspect /forms." },
-    { name: "Compare prices and fund", path: "/start/#2-compare-prices-and-fund", text: "On Settlement Hosts, compare decimal Tariffs at /offerings, open a standing or timed Allowance at /allowances, and read current spend at /billing/summary." },
-    { name: "Manage Resources", path: "/start/#3-manage-resources", text: [
-      "Send writes with plain ", ["Idempotency-Key", "/glossary#idempotency-key"], " and ", ["Expected-Generation", "/glossary#generation"],
-      " headers. Unchanged PUT returns 204 No Content, and failed Operations charge $0.",
-    ] },
-    { name: "Leave a Host", path: "/start/#4-leave-a-host", text: "Read live state and export data until Resource.settlement.exitDeadline, switch billing at /billing or send free DELETE, and close the Allowance for a final receipt." },
-  ],
-  exampleLink: "Read the full walkthrough",
-  readingIntro: "Start with the guide that fits your role:",
-  readings: [
-    { path: "/spec/v1/", label: "Specification (takoform.com/v1)", text: "Overview, Core Protocol, Settlement Profile, Authoring Contracts, Considerations, and Examples." },
-    { path: "/client/", label: "Implement a Client", text: "Validate discovery, log in without console keys, send plain headers, track billing summaries, and export safely." },
-    { path: "/host/", label: "Implement a Host", text: "Build a 10-route Core Host or add 10-route Settlement using standard-library HTTP and JSON." },
-    { path: "/authoring/", label: "Author contracts", text: "Write exact-URL specifications for Forms, Interfaces, Meters, and Payment Methods." },
-    { path: "/conformance/", label: "Run conformance tests", text: "Run the black-box HTTP probe, crash suite, and requirement coverage report locally." },
-  ],
-  scope: "This site publishes the Takoform v1 specification, guides, and conformance documentation under the Apache License 2.0. It runs no Host and maintains neither a payment service nor a central registry.",
-};
+interface SpecDocumentRow {
+  title: string;
+  href: string;
+  scope: string;
+  authority: string;
+  sourceHref: string;
+  sourceLabel: string;
+  sourceAriaLabel: string;
+  sourceExternal: boolean;
+  complete?: boolean;
+}
+
+const specDocuments: SpecDocumentRow[] = [
+  {
+    title: "Complete Specification (Single Page)",
+    href: "/spec/v1/all",
+    scope: "All six parts in one document for continuous reading and in-page search.",
+    authority: "All parts",
+    sourceHref: "/site#sources",
+    sourceLabel: "all sources",
+    sourceAriaLabel: "List of all canonical Markdown sources",
+    sourceExternal: false,
+    complete: true,
+  },
+  {
+    title: "Overview and Conventions",
+    href: "/spec/v1/",
+    scope: "Terms, notation, exact HTTPS URLs, operational model, conformance, and extensibility.",
+    authority: "Normative",
+    sourceHref: "/_source/v1/README.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Overview and Conventions",
+    sourceExternal: true,
+  },
+  {
+    title: "Core Protocol",
+    href: "/spec/v1/http",
+    scope: "Discovery, identity, optional direct login, Forms, Resources, Operations, and idempotency.",
+    authority: "Normative",
+    sourceHref: "/_source/v1/http.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Core Protocol",
+    sourceExternal: true,
+  },
+  {
+    title: "Authoring Contracts",
+    href: "/spec/v1/authoring",
+    scope: "Rules for writing Form, Interface, and Meter specifications.",
+    authority: "Normative",
+    sourceHref: "/_source/v1/authoring.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Authoring Contracts",
+    sourceExternal: true,
+  },
+  {
+    title: "Considerations and References",
+    href: "/spec/v1/considerations",
+    scope: "Security, privacy, Core registries, problem types, references, and change log.",
+    authority: "Normative (§3, §4.1)",
+    sourceHref: "/_source/v1/considerations.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Considerations and References",
+    sourceExternal: true,
+  },
+  {
+    title: "Settlement Profile",
+    href: "/spec/v1/settlement",
+    scope: "Optional commercial profile for Offerings, Tariffs, Allowances, usage, and exit protection.",
+    authority: "Optional",
+    sourceHref: "/_source/v1/settlement.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Settlement Profile",
+    sourceExternal: true,
+  },
+  {
+    title: "Examples",
+    href: "/spec/v1/examples",
+    scope: "Worked HTTP transcripts for the Core Protocol and Settlement Profile.",
+    authority: "Informative",
+    sourceHref: "/_source/v1/examples.md",
+    sourceLabel: "raw .md",
+    sourceAriaLabel: "Raw Markdown for Examples",
+    sourceExternal: true,
+  },
+];
 
 const request = `POST /v1/resources HTTP/1.1
 Host: cloud.example
@@ -68,6 +99,7 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000001
   "clientReference": "prod-web",
   "spec": { "key": "welcome", "value": "Hello, world!" }
 }`;
+
 const response = `HTTP/1.1 200 OK
 Content-Type: application/json
 Cache-Control: no-store
@@ -81,109 +113,106 @@ Cache-Control: no-store
   "reconciling": false,
   "effect": "complete"
 }`;
-const result = `GET /v1/resources/res_01?refresh=true HTTP/1.1
-Host: cloud.example
-Authorization: Bearer tok_example
 
-HTTP/1.1 200 OK
-Content-Type: application/json
-Cache-Control: no-store
-
-{
-  "uid": "res_01",
-  "form": "https://forms.publisher.example/key-value-entry/1.0.0",
-  "name": "greeting",
-  "generation": 1,
-  "confirmed": {
-    "generation": 1,
-    "spec": { "key": "welcome", "value": "Hello, world!" }
-  },
-  "phase": "idle",
-  "lastError": null,
-  "observed": { "entryExists": true, "key": "welcome", "value": "Hello, world!" }
-}`;
-
-const examples = [
-  { label: copy.requestLabel, lines: codeLineSegments(request) },
-  { label: copy.responseLabel, lines: codeLineSegments(response) },
-  { label: copy.resultLabel, lines: codeLineSegments(result) },
+const wireBlocks = [
+  { label: "Request", lines: codeLineSegments(request) },
+  { label: "Response", lines: codeLineSegments(response) },
 ];
 </script>
 
 <template>
-  <main class="home-page">
-    <div class="home-page__inner">
-      <header class="home-overview" aria-labelledby="home-title">
-        <h1 id="home-title">Takoform</h1>
-        <p class="home-overview__lead" lang="en">An HTTP protocol for infrastructure resource management and optional settlement.</p>
-        <p class="home-introduction">{{ copy.introduction }}</p>
-        <ul class="home-actions">
-          <li v-for="action in copy.actions" :key="action.path">
-            <a
-              class="home-action"
-              :class="{ 'home-action--primary': action.primary }"
-              :href="action.path"
-            >{{ action.label }}</a>
-          </li>
-        </ul>
-      </header>
-
-      <section class="home-section home-model" aria-labelledby="home-model-title">
-        <h2 id="home-model-title" lang="en">Contracts, software, and hosting separated</h2>
-        <p>{{ copy.model }}</p>
-        <dl class="home-roles">
-          <div v-for="role in copy.roles" :key="role.name">
-            <dt lang="en">{{ role.name }}</dt>
-            <dd>{{ role.text }}</dd>
+  <main class="tr-home">
+    <div class="tr-home__inner">
+      <header class="tr-masthead" aria-labelledby="tr-title">
+        <h1 id="tr-title">Takoform</h1>
+        <p class="tr-masthead__subtitle">Editor's Draft · <code>takoform.com/v1</code></p>
+        <p class="tr-masthead__abstract">
+          Takoform defines an HTTP API and JSON model for creating, inspecting, and deleting
+          infrastructure resources on independent servers. Authors publish Form, Interface, and
+          Meter contracts at HTTPS URLs, and commercial servers may add the optional Settlement
+          Profile for pricing and usage accounting.
+        </p>
+        <dl class="tr-meta">
+          <div>
+            <dt>Specification</dt>
+            <dd><a href="/spec/v1/all">Complete specification (single page)</a></dd>
+          </div>
+          <div>
+            <dt>Repository</dt>
+            <dd>
+              <a
+                href="https://github.com/tako0614/takoform"
+                target="_blank"
+                rel="noopener"
+              >github.com/tako0614/takoform</a>
+            </dd>
+          </div>
+          <div>
+            <dt>License</dt>
+            <dd>Apache-2.0</dd>
           </div>
         </dl>
-        <p>{{ copy.portability }}</p>
-      </section>
+      </header>
 
-      <section class="home-section" aria-labelledby="home-example-title">
-        <h2 id="home-example-title" lang="en">A resource, from request to live refresh</h2>
-        <p>
-          <template v-for="(part, index) in copy.exampleIntro" :key="index">
-            <a v-if="Array.isArray(part)" class="home-term-link" :href="part[1]">{{ part[0] }}</a>
-            <template v-else>{{ part }}</template>
-          </template>
-        </p>
-        <div class="home-example">
-          <figure>
-            <template v-for="example in examples" :key="example.label">
-              <p class="home-example__label">{{ example.label }}</p>
-              <pre class="takoform-wrap"><code><template v-for="(line, i) in example.lines" :key="i"><span class="line" :style="line.style"><template v-for="(segment, k) in line.segments" :key="k"><wbr v-if="segment.hint"><span v-if="segment.keep" class="takoform-keep">{{ segment.text }}</span><template v-else>{{ segment.text }}</template></template></span><template v-if="i < example.lines.length - 1">{{ "\n" }}</template></template></code></pre>
-            </template>
-            <figcaption>
-              Illustrative <code>takoform.com/v1</code> exchanges using fictional URLs; timestamps and other fields omitted.
-            </figcaption>
-          </figure>
-          <ol class="home-steps">
-            <li v-for="step in copy.steps" :key="step.name">
-              <h3><a class="home-step-link" :href="step.path">{{ step.name }}</a></h3>
-              <p>
-                <template v-for="(part, index) in Array.isArray(step.text) ? step.text : [step.text]" :key="index">
-                  <a v-if="Array.isArray(part)" class="home-term-link" :href="part[1]">{{ part[0] }}</a>
-                  <template v-else>{{ part }}</template>
-                </template>
-              </p>
-            </li>
-          </ol>
+      <section class="tr-section" aria-labelledby="tr-documents">
+        <h2 id="tr-documents">Specification</h2>
+        <div class="tr-table-wrap">
+          <table class="tr-spec-table">
+            <thead>
+              <tr>
+                <th scope="col">Part</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Authority</th>
+                <th scope="col">Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="doc in specDocuments"
+                :key="doc.href"
+                :class="{ 'tr-spec-table__complete': doc.complete }"
+              >
+                <td class="tr-spec-table__part">
+                  <a :href="doc.href">{{ doc.title }}</a>
+                </td>
+                <td>{{ doc.scope }}</td>
+                <td class="tr-spec-table__authority">{{ doc.authority }}</td>
+                <td class="tr-spec-table__source">
+                  <a
+                    v-if="doc.sourceExternal"
+                    :href="doc.sourceHref"
+                    target="_blank"
+                    rel="noopener"
+                    :aria-label="doc.sourceAriaLabel"
+                  >{{ doc.sourceLabel }}</a>
+                  <a
+                    v-else
+                    :href="doc.sourceHref"
+                    :aria-label="doc.sourceAriaLabel"
+                  >{{ doc.sourceLabel }}</a>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <a class="home-reading-link" href="/start/">{{ copy.exampleLink }}</a>
       </section>
 
-      <section class="home-section home-reading" aria-labelledby="home-reading-title">
-        <h2 id="home-reading-title" lang="en">Using and implementing Takoform v1</h2>
-        <p>{{ copy.readingIntro }}</p>
-        <ul class="home-reading-list">
-          <li v-for="reading in copy.readings" :key="reading.path">
-            <a class="home-reading-link" :href="reading.path">{{ reading.label }}</a>
-            <p>{{ reading.text }}</p>
-          </li>
-        </ul>
-        <p class="home-scope">{{ copy.scope }}</p>
+      <section class="tr-section" aria-labelledby="tr-example">
+        <h2 id="tr-example">Example</h2>
+        <figure class="tr-example">
+          <div class="tr-example__header">Creating a Resource</div>
+          <template v-for="block in wireBlocks" :key="block.label">
+            <p class="tr-example__label">{{ block.label }}</p>
+            <pre class="takoform-wrap"><code><template v-for="(line, i) in block.lines" :key="i"><span class="line" :style="line.style"><template v-for="(segment, k) in line.segments" :key="k"><wbr v-if="segment.hint"><span v-if="segment.keep" class="takoform-keep">{{ segment.text }}</span><template v-else>{{ segment.text }}</template></template></span><template v-if="i < block.lines.length - 1">{{ "\n" }}</template></template></code></pre>
+          </template>
+        </figure>
       </section>
+
+      <p class="tr-colophon">
+        Black-box conformance tests and a disposable reference Host are documented under
+        <a href="/conformance/">Conformance</a>. Source provenance, raw Markdown files, and
+        licensing details are listed on <a href="/site">About this site</a>.
+      </p>
     </div>
   </main>
 </template>

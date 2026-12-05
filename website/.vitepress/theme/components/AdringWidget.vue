@@ -44,8 +44,11 @@ onBeforeUnmount(() => dispose?.());
   box-sizing: border-box;
   width: 100%;
   max-width: 488px;
-  min-height: 196px;
   margin: 0 auto;
-  padding: 24px;
+  padding: 12px 16px 20px;
+}
+
+.adring-placement:not(:has([data-adring-widget])) {
+  padding: 0;
 }
 </style>

@@ -1,14 +1,16 @@
 # Takoform v1: Examples
 
-Status: Informative, 2026-12-03. This document walks through an end-to-end
-journey starting from an empty terminal: discovering a Host, logging in without
-a web console, verifying identity, managing Resources and Operations, comparing
-prices, funding an Allowance, inspecting spend, and exiting cleanly. Host
-names, URLs, and credentials are fictional.
+Status: Informative, 2026-12-03. This document walks through end-to-end Core
+and Settlement interactions: Host discovery, direct login, identity checks,
+Resource and Operation management, pricing, Allowances, spend inspection, and
+exit. Host names, URLs, and credentials are fictional.
 
 ## 1. Core Protocol
 
 ### 1.1 Discovery
+
+A Client begins by reading the Host's well-known discovery document without
+authentication:
 
 ```http
 GET /.well-known/takoform HTTP/1.1
@@ -42,7 +44,9 @@ Content-Type: application/json
 }
 ```
 
-### 1.2 Direct login (OAuth-free, no web console API keys)
+### 1.2 Direct login
+
+Because `Discovery.login` is `true`, the Client starts a direct-login attempt:
 
 ```http
 POST /v1/login HTTP/1.1
@@ -71,9 +75,9 @@ Retry-After: 2
 }
 ```
 
-The user opens `verificationUrl`, signs in (or creates an account / selects an
-organization), verifies `K7P4-M9Q2`, and confirms. The Client polls once and
-receives the one-time Bearer token:
+The user opens `verificationUrl`, signs in or selects an organization, verifies
+`K7P4-M9Q2`, and confirms. The Client polls and receives the one-time Bearer
+token:
 
 ```http
 POST /v1/login/lgn_9f3c7e1a4b2d8065e1a0c3f7b9d24810/poll HTTP/1.1
@@ -113,8 +117,8 @@ Cache-Control: no-store
 
 ### 1.3 Verifying identity (`GET /me`) and managing sessions
 
-Before making changes, any Client (including CI using non-session tokens) can
-verify which account or organization it is operating on:
+Before making changes, any Client (including automation using non-session
+tokens) can verify which account or organization it is operating on:
 
 ```http
 GET /v1/me HTTP/1.1
@@ -136,10 +140,13 @@ Cache-Control: no-store
 }
 ```
 
-To check active devices or revoke a lost laptop without a web console, the
-Client calls `GET /v1/login/sessions` and `DELETE /v1/login/sessions/{id}`.
+To inspect active devices or revoke a lost device, the Client calls
+`GET /v1/login/sessions` and `DELETE /v1/login/sessions/{id}`.
 
 ### 1.4 Forms catalog and creating a Resource
+
+With `publicForms: true`, the Client checks supported Forms without
+authenticating, then creates a Resource with a plain ASCII `Idempotency-Key`:
 
 ```http
 GET /v1/forms HTTP/1.1
@@ -203,6 +210,9 @@ Cache-Control: no-store
 
 ### 1.5 Reading live state (`?refresh=true`) and listing Operations
 
+Passing `?refresh=true` reads live state from the execution target without
+creating an Operation or changing `generation`:
+
 ```http
 GET /v1/resources/res_01?refresh=true HTTP/1.1
 Host: cloud.example
@@ -237,11 +247,13 @@ Cache-Control: no-store
 ```
 
 To inspect recent or failed work from another device, call
-`GET /v1/operations?status=failed`. To update safely, send
-`Expected-Generation: 1` (re-sending an unchanged normalized `spec` on an
-`"idle"` confirmed Resource whose Form supports updates, with `privateInputs`
-absent, `force` not `true`, and no extension or profile change requested,
-returns `204 No Content` with zero new generation and zero charge).
+`GET /v1/operations?status=failed`.
+
+Updates carry `Expected-Generation: 1`. Re-sending an unchanged normalized
+`spec` on an `"idle"` confirmed Resource whose Form supports updates returns
+`204 No Content` with no new generation or charge. This no-op response applies
+when `privateInputs` is absent, `force` is not `true`, and no extension or
+profile change is requested.
 
 ## 2. Settlement Profile
 
@@ -289,6 +301,9 @@ whose `GET /.well-known/takoform` advertises `settlement`:
 
 ### 2.1 Public Offerings
 
+With `publicOfferings: true`, a Client can inspect active tariffs before
+authenticating:
+
 ```http
 GET /v1/offerings HTTP/1.1
 Host: billing.example
@@ -330,9 +345,10 @@ Content-Type: application/json
 
 ### 2.2 Opening a standing Allowance, binding a Resource, and checking spend
 
-After signing in to `billing.example` via `POST /v1/login` to obtain its own
-Bearer token (`tok_billing_0123456789abcdef0123456789abcdef`, never reusing a
-credential from `cloud.example`), open an Allowance:
+The Client signs in to `billing.example` via `POST /v1/login` to obtain a
+Host-specific Bearer token (`tok_billing_0123456789abcdef0123456789abcdef`).
+Credentials from `cloud.example` are not sent to `billing.example`. The Client
+then opens a standing Allowance:
 
 ```http
 POST /v1/allowances HTTP/1.1
@@ -351,8 +367,8 @@ Content-Length: 169
 }
 ```
 
-For interactive checkout (such as hosted card or wallet checkout), the Host
-returns `202 Accepted` with a standard redirect `nextAction`:
+For interactive checkout, the Host returns `202 Accepted` with a redirect
+`nextAction`:
 
 ```http
 HTTP/1.1 202 Accepted
@@ -390,8 +406,8 @@ Retry-After: 2
 ```
 
 Once payment completes, `GET /v1/allowances/alw_01` shows `status: "active"`,
-`maxAmount: "10.00"`, `availableAmount: "10.00"`, and `receiptUrl`. Create a
-Resource bound to `alw_01`:
+`maxAmount: "10.00"`, `availableAmount: "10.00"`, and `receiptUrl`. The Client
+creates a Resource bound to `alw_01`:
 
 ```http
 POST /v1/resources HTTP/1.1
@@ -413,8 +429,8 @@ Content-Length: 297
 }
 ```
 
-Assume the create succeeds with `resourceUid: "res_02"`. Check current period
-spend, available balance, and typed receipts in one call:
+Assume creation succeeds with `resourceUid: "res_02"`. The Client checks
+current period spend, available balance, and recent receipts in one request:
 
 ```http
 GET /v1/billing/summary HTTP/1.1
@@ -457,19 +473,20 @@ Cache-Control: no-store
 }
 ```
 
-At any time, `GET /v1/offerings/kv-standard/revisions/r1` reads the exact bound
-Offering revision even after newer revisions publish, and
-`GET /v1/allowances/alw_01/usage?resourceUid=res_02&from=2026-12-01T00:00:00Z`
-lists itemized usage for `res_02`.
+`GET /v1/offerings/kv-standard/revisions/r1` returns the bound Offering
+revision even after newer revisions publish. Itemized usage for `res_02` is
+available at
+`GET /v1/allowances/alw_01/usage?resourceUid=res_02&from=2026-12-01T00:00:00Z`.
 
 ### 2.3 Safe exit
 
 When leaving `billing.example`:
 
-1. Read live data via `GET /v1/resources/res_02?refresh=true` (available until
-   `Resource.settlement.exitDeadline` even if the Allowance is `"exhausted"` or
-   `"closed"`), recreate and verify the Resource on the destination Host.
-2. Delete the old Resource (always free, even at `$0` balance):
+1. Read live data via `GET /v1/resources/res_02?refresh=true`. This remains
+   available until `Resource.settlement.exitDeadline`, even if the Allowance is
+   `"exhausted"` or `"closed"`. Recreate and verify the Resource on the
+   destination Host.
+2. Delete the old Resource, which is always free even at a zero balance:
 
 ```http
 DELETE /v1/resources/res_02 HTTP/1.1
@@ -479,8 +496,8 @@ Idempotency-Key: 0194b1a0-7f01-7000-8000-000000000022
 Expected-Generation: 1
 ```
 
-3. Close the Allowance to settle final charges, trigger any refund per
-   disclosed `refundPolicy`, and retrieve `settlement.receiptUrl`:
+3. Close the Allowance to settle final charges, trigger any refund under the
+   disclosed `refundPolicy`, and obtain `settlement.receiptUrl`:
 
 ```http
 POST /v1/allowances/alw_01/close HTTP/1.1
