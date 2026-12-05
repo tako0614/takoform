@@ -53,6 +53,37 @@ export const FORM_GREETING = "https://forms.publisher.example/rendered-greeting/
 export const FORM_LINK_NODE = "https://forms.publisher.example/link-node/1.0.0";
 export const IFACE_KV_READER = "https://interfaces.publisher.example/kv-entry-reader/1.0.0";
 export const IFACE_LINK_NODE = "https://interfaces.publisher.example/link-node/1.0.0";
+export const TARGET_UID_PLACEHOLDER = "__TARGET_UID__";
+
+export function substituteTargetUid(value, targetUid) {
+  if (typeof value === "string") {
+    return value.replaceAll(TARGET_UID_PLACEHOLDER, targetUid);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => substituteTargetUid(item, targetUid));
+  }
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k.replaceAll(TARGET_UID_PLACEHOLDER, targetUid)] = substituteTargetUid(v, targetUid);
+    }
+    return out;
+  }
+  return value;
+}
+
+function hasTargetUidPlaceholder(value) {
+  if (typeof value === "string") {
+    return value.includes(TARGET_UID_PLACEHOLDER);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasTargetUidPlaceholder(item));
+  }
+  if (isPlainObject(value)) {
+    return Object.entries(value).some(([k, v]) => k.includes(TARGET_UID_PLACEHOLDER) || hasTargetUidPlaceholder(v));
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // Primitive Validators & Exact Decimal Math
@@ -1625,11 +1656,7 @@ function chooseOfferingForForm(
   formUrl,
   { asset = null, method = null, allowFree = true, allowIncluded = false, explicit = null } = {}
 ) {
-  if (explicit) {
-    const found = offerings.find((o) => o.id === explicit.id && o.revision === explicit.revision);
-    if (found) return found;
-  }
-  const matching = offerings.filter((o) => {
+  const matchesFilters = (o) => {
     if (o.form !== formUrl) return false;
     if (!allowFree && o.pricing === "free") return false;
     if (!allowIncluded && o.pricing === "included") return false;
@@ -1638,7 +1665,23 @@ function chooseOfferingForForm(
     if (asset && o.asset !== asset) return false;
     if (method && o.acceptedMethods !== undefined && !o.acceptedMethods.includes(method)) return false;
     return true;
-  });
+  };
+  if (explicit) {
+    const explicitId = typeof explicit === "string" ? explicit : explicit.id;
+    const explicitRev = typeof explicit === "object" && explicit !== null ? explicit.revision : undefined;
+    const byId = offerings.find(
+      (o) => o.form === formUrl && o.id === explicitId && (explicitRev === undefined || o.revision === explicitRev)
+    );
+    if (byId) {
+      if (matchesFilters(byId)) return byId;
+      // If the operator pinned a free Offering (e.g. for Core checks) and also ran --settlement,
+      // allow Settlement's priced-binding check (allowFree: false) to select a priced Offering for the Form.
+      if (!(byId.pricing === "free" && !allowFree)) return null;
+    } else {
+      return null;
+    }
+  }
+  const matching = offerings.filter(matchesFilters);
   if (!allowFree) {
     return (
       matching.find((o) => o.pricing === "metered") ||
@@ -2022,13 +2065,19 @@ export async function runCoreConformance(options = {}) {
     const buildSettlementField = (formUrl, alw = tempAllowance, meth = tempMethod) => {
       if (!discovery.settlement) return undefined;
       const hasActiveAlw = alw?.status === "active";
+      const explicitOffering =
+        fixtures?.form === formUrl
+          ? (fixtures.offering ?? fixtures.offeringId ?? null)
+          : !fixtures?.form && formUrl === FORM_KV
+            ? (fixtures?.offering ?? fixtures?.offeringId ?? null)
+            : null;
       const off = chooseOfferingForForm(offerings, formUrl, {
         asset: hasActiveAlw ? alw.asset : null,
         method: hasActiveAlw ? meth?.method : null,
         allowFree: true,
-        explicit: fixtures?.form === formUrl ? fixtures.offering : null,
+        explicit: explicitOffering,
       });
-      if (!off) return undefined;
+      if (!off) return null;
       if (off.pricing === "free") {
         return { offering: { id: off.id, revision: off.revision } };
       }
@@ -2036,14 +2085,18 @@ export async function runCoreConformance(options = {}) {
       return { offering: { id: off.id, revision: off.revision }, allowanceId: alw.id };
     };
 
-    const customForm = fixtures?.form ? forms.find((f) => f.form === fixtures.form) : null;
-    const kvForm = forms.find((f) => f.form === FORM_KV);
-    const primaryFormSupport = customForm || kvForm || null;
+    const customForm = fixtures?.form ? forms.find((f) => f.form === fixtures.form) || null : null;
+    const kvForm = forms.find((f) => f.form === FORM_KV) || null;
+    const primaryFormSupport = fixtures?.form ? customForm : kvForm;
     const primarySettlement = primaryFormSupport ? buildSettlementField(primaryFormSupport.form) : undefined;
     const roFallbackSettlement = (() => {
       if (!discovery.settlement) return undefined;
       if (primarySettlement) return primarySettlement;
-      const off = chooseOfferingForForm(offerings, fixtures?.form || FORM_KV, { allowFree: true }) || offerings[0];
+      const off =
+        chooseOfferingForForm(offerings, fixtures?.form || FORM_KV, {
+          allowFree: true,
+          explicit: fixtures?.offering ?? fixtures?.offeringId ?? null,
+        }) || offerings[0];
       if (!off) return undefined;
       return off.pricing === "free"
         ? { offering: { id: off.id, revision: off.revision } }
@@ -2384,13 +2437,17 @@ export async function runCoreConformance(options = {}) {
       rec.skip(
         "resource-lifecycle-checks",
         ["CORE-RES-01", "CORE-RES-02", "CORE-RES-03", "CORE-RES-04", "CORE-RES-05", "CORE-RES-06", "CORE-OP-01", "CORE-OP-02", "CORE-IDEM-01", "CORE-IDEM-02", "CORE-EXT-01"],
-        "No matching Form fixture (pass options.fixtures.{form,createSpec,updateSpec} for custom Host catalogs)"
+        fixtures?.form
+          ? `Custom fixture Form ${fixtures.form} not advertised by Host`
+          : "No matching Form fixture (pass options.fixtures.{form,createSpec,updateSpec} or --form/--spec-json for custom Host catalogs)"
       );
     } else if (primarySettlement === null) {
       rec.skip(
         "resource-lifecycle-checks",
         ["CORE-RES-01", "CORE-RES-02", "CORE-RES-03", "CORE-RES-04", "CORE-RES-05", "CORE-RES-06", "CORE-OP-01", "CORE-OP-02", "CORE-IDEM-01", "CORE-IDEM-02", "CORE-EXT-01"],
-        "Hosted-checkout-only Settlement Host (no active autonomous Allowance or confirmCheckout callback provided)"
+        fixtures?.offering || fixtures?.offeringId
+          ? `No usable Offering matching explicit fixture offering for ${primaryFormSupport.form} (or hosted-checkout-only Settlement Host without active Allowance)`
+          : "Hosted-checkout-only Settlement Host (no active autonomous Allowance or confirmCheckout callback provided)"
       );
     } else {
       const pFormUrl = primaryFormSupport.form;
@@ -2797,17 +2854,36 @@ export async function runCoreConformance(options = {}) {
     }
 
     // 11. References, GET /resources?references=, cycles, and dependency-conflict
-    if (greetingForm && mainUid && !useCustomFixture && buildSettlementField(FORM_GREETING) !== null) {
+    const customRefForm = fixtures?.refForm ? forms.find((f) => f.form === fixtures.refForm) || null : null;
+    const useCustomRefFixture = Boolean(customRefForm && fixtures?.refSpec);
+    const refFormSupport = fixtures?.refForm ? customRefForm : !useCustomFixture ? greetingForm : null;
+    const refFormUrl = refFormSupport?.form ?? null;
+    const refSettlement = refFormUrl ? buildSettlementField(refFormUrl) : undefined;
+    if (
+      refFormUrl &&
+      mainUid &&
+      (!useCustomRefFixture || hasTargetUidPlaceholder(fixtures.refSpec)) &&
+      refSettlement !== null
+    ) {
       await rec.check("references-and-dependency-conflict", ["CORE-REF-01", "CORE-RES-02", "CORE-RES-06"], async () => {
-        const grSett = buildSettlementField(FORM_GREETING);
+        const refSett = refSettlement;
+        const makeRefSpec = (targetUid) =>
+          useCustomRefFixture
+            ? substituteTargetUid(fixtures.refSpec, targetUid)
+            : { source: { resourceUid: targetUid }, prefix: "Ref " };
+        const makeUnknownRefSpec = () =>
+          useCustomRefFixture
+            ? substituteTargetUid(fixtures.refSpec, "uid-does-not-exist-999")
+            : { source: { resourceUid: "uid-does-not-exist-999" } };
+
         const rUnkRef = await client.req("/resources", {
           method: "POST",
           headers: { "Idempotency-Key": freshKey("ref-unk") },
           body: {
-            form: FORM_GREETING,
+            form: refFormUrl,
             name: freshName("runk"),
-            spec: { source: { resourceUid: "uid-does-not-exist-999" } },
-            ...(grSett ? { settlement: grSett } : {}),
+            spec: makeUnknownRefSpec(),
+            ...(refSett ? { settlement: refSett } : {}),
           },
         });
         assertProblem(rUnkRef, 422, `${PROBLEM_PREFIX}reference-not-found`);
@@ -2816,15 +2892,15 @@ export async function runCoreConformance(options = {}) {
           method: "POST",
           headers: { "Idempotency-Key": freshKey("ref-ok") },
           body: {
-            form: FORM_GREETING,
+            form: refFormUrl,
             name: freshName("rgreet"),
-            spec: { source: { resourceUid: mainUid }, prefix: "Ref " },
-            ...(grSett ? { settlement: grSett } : {}),
+            spec: makeRefSpec(mainUid),
+            ...(refSett ? { settlement: refSett } : {}),
           },
         });
-        assert(rGr.status === 200 || rGr.status === 202, `Ref greeting create failed: ${rGr.status}`);
+        assert(rGr.status === 200 || rGr.status === 202, `Ref resource create failed: ${rGr.status}: ${rGr.text}`);
         const opGr = await finishOperation(client, rGr, { maxPollDelayMs });
-        assert(opGr.status === "succeeded", "Ref greeting failed");
+        assert(opGr.status === "succeeded", "Ref resource create op failed");
         const grUid = opGr.resourceUid;
         createdResources.push({ uid: grUid, token });
 
@@ -2838,7 +2914,7 @@ export async function runCoreConformance(options = {}) {
         });
         assertProblem(rDelBlk, 409, `${PROBLEM_PREFIX}dependency-conflict`);
 
-        if (nodeForm && buildSettlementField(FORM_LINK_NODE) !== null) {
+        if (!useCustomRefFixture && !useCustomFixture && nodeForm && buildSettlementField(FORM_LINK_NODE) !== null) {
           const lnSett = buildSettlementField(FORM_LINK_NODE);
           const rN1 = await client.req("/resources", {
             method: "POST",
@@ -2870,7 +2946,15 @@ export async function runCoreConformance(options = {}) {
         assert(opDelGr.status === "succeeded", "Delete referrer failed");
       });
     } else {
-      rec.skip("references-and-dependency-conflict", ["CORE-REF-01"], "Reference fixture Forms not advertised");
+      const skipReason =
+        fixtures?.refForm && !customRefForm
+          ? `Custom refForm ${fixtures.refForm} not advertised by Host`
+          : fixtures?.refForm && fixtures?.refSpec && !hasTargetUidPlaceholder(fixtures.refSpec)
+            ? `Custom refSpec must include ${TARGET_UID_PLACEHOLDER} placeholder`
+            : refFormUrl && refSettlement === null
+              ? "Hosted-checkout-only Settlement Host (no active autonomous Allowance for reference Form)"
+              : "Reference fixture Forms not advertised (pass options.fixtures.{refForm,refSpec} or --ref-form/--ref-spec-json)";
+      rec.skip("references-and-dependency-conflict", ["CORE-REF-01"], skipReason);
     }
 
     // 12. Principal isolation, visibility, and read-only actor checks
@@ -2918,18 +3002,20 @@ export async function runCoreConformance(options = {}) {
             const rSecRefs = await client.req(`/resources?references=${mainUid}`, { token: secondaryToken });
             assert(rSecRefs.status === 200 && rSecRefs.json.items.length === 0, "Unreadable ?references must return empty page");
 
-            if (greetingForm && !useCustomFixture) {
-              const secGrSett = buildSettlementField(FORM_GREETING, secondaryAllowance, tempMethod);
-              if (secGrSett !== null) {
+            if (refFormUrl && (!useCustomRefFixture || hasTargetUidPlaceholder(fixtures.refSpec))) {
+              const secRefSett = buildSettlementField(refFormUrl, secondaryAllowance, tempMethod);
+              if (secRefSett !== null) {
                 const rSecRefBody = await client.req("/resources", {
                   method: "POST",
                   token: secondaryToken,
                   headers: { "Idempotency-Key": freshKey("sec-refbody") },
                   body: {
-                    form: FORM_GREETING,
+                    form: refFormUrl,
                     name: freshName("secgr"),
-                    spec: { source: { resourceUid: mainUid } },
-                    ...(secGrSett ? { settlement: secGrSett } : {}),
+                    spec: useCustomRefFixture
+                      ? substituteTargetUid(fixtures.refSpec, mainUid)
+                      : { source: { resourceUid: mainUid } },
+                    ...(secRefSett ? { settlement: secRefSett } : {}),
                   },
                 });
                 assertProblem(rSecRefBody, 422, `${PROBLEM_PREFIX}reference-not-found`);
@@ -3842,13 +3928,14 @@ export async function runSettlementConformance(options = {}) {
     // 6. Resource binding, omitted-settlement rejection, free Offerings, zero-cap included Offerings, generation-guarded /billing switch, Usage ledger, free DELETE
     const targetFormUrl = fixtures?.form || FORM_KV;
     const useCustomSettlementFixture = Boolean(fixtures?.form && fixtures?.createSpec);
+    const explicitSettlementOffering = fixtures?.offering ?? fixtures?.offeringId ?? null;
     const hasPricedTargetOffering = Boolean(
       autoMethod &&
         chooseOfferingForForm(offerings, targetFormUrl, {
           asset: autoMethod.asset,
           method: autoMethod.method,
           allowFree: false,
-          explicit: fixtures?.offering || null,
+          explicit: explicitSettlementOffering,
         })
     );
 
@@ -3936,7 +4023,7 @@ export async function runSettlementConformance(options = {}) {
             asset: alwA.asset,
             method: alwA.method,
             allowFree: false,
-            explicit: fixtures?.offering || null,
+            explicit: explicitSettlementOffering,
           });
           assert(targetOff, `No metered Offering advertised for ${targetFormUrl}`);
 
@@ -4266,36 +4353,166 @@ export async function runSettlementConformance(options = {}) {
 // CLI Runner
 // ---------------------------------------------------------------------------
 
-if (import.meta.main) {
-  const args = process.argv.slice(2);
-  const getOpt = (flag) => {
-    const idx = args.indexOf(flag);
-    return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : null;
-  };
-  const hasFlag = (flag) => args.includes(flag);
+export const PROBE_CLI_USAGE =
+  "Usage: bun conformance/v1/probe.mjs --origin <url> [--token <tok>] [--secondary-token <tok>] [--read-only-token <tok>] " +
+  "[--form <exactUrl> --spec-json <json> [--update-spec-json <json>]] [--offering-id <id>] " +
+  "[--ref-form <exactUrl> --ref-spec-json <json>] [--settlement] [--disposable] [--allow-local-http] [--json]";
 
-  const origin = getOpt("--origin");
-  if (!origin) {
-    console.error(
-      "Usage: bun conformance/v1/probe.mjs --origin <url> [--token <tok>] [--secondary-token <tok>] [--read-only-token <tok>] [--settlement] [--disposable] [--allow-local-http] [--json]"
-    );
-    process.exit(2);
+export function parseProbeCliArgs(argv) {
+  const valueFlags = new Set([
+    "--origin",
+    "--token",
+    "--secondary-token",
+    "--read-only-token",
+    "--form",
+    "--spec-json",
+    "--update-spec-json",
+    "--offering-id",
+    "--ref-form",
+    "--ref-spec-json",
+  ]);
+  const boolFlags = new Set(["--settlement", "--disposable", "--allow-local-http", "--json", "--help", "-h"]);
+  const values = new Map();
+  const flags = new Set();
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (boolFlags.has(arg)) {
+      flags.add(arg);
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0) {
+      const name = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (valueFlags.has(name)) {
+        values.set(name, val);
+        continue;
+      }
+      throw new Error(`Unknown option: ${name}`);
+    }
+    if (valueFlags.has(arg)) {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Option ${arg} requires a value`);
+      }
+      values.set(arg, argv[++i]);
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
   }
 
-  const opts = {
-    origin,
-    token: getOpt("--token"),
-    secondaryToken: getOpt("--secondary-token"),
-    readOnlyToken: getOpt("--read-only-token"),
-    disposable: hasFlag("--disposable"),
-    allowLocalHttp: hasFlag("--allow-local-http"),
+  if (flags.has("--help") || flags.has("-h")) {
+    return { help: true, usage: PROBE_CLI_USAGE };
+  }
+
+  const origin = values.get("--origin") ?? null;
+  if (!origin) {
+    throw new Error("Missing required option: --origin <url>");
+  }
+
+  const parseJsonObjectFlag = (flagName, raw) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`${flagName} must be valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error(`${flagName} must be a JSON object`);
+    }
+    return parsed;
   };
 
-  const coreReport = await runCoreConformance(opts);
-  const settlementReport = hasFlag("--settlement") ? await runSettlementConformance(opts) : null;
+  const form = values.get("--form") ?? null;
+  const specJsonRaw = values.get("--spec-json") ?? null;
+  const updateSpecJsonRaw = values.get("--update-spec-json") ?? null;
+  const offeringId = values.get("--offering-id") ?? null;
+  const refForm = values.get("--ref-form") ?? null;
+  const refSpecJsonRaw = values.get("--ref-spec-json") ?? null;
+
+  if ((form !== null) !== (specJsonRaw !== null)) {
+    throw new Error("--form and --spec-json must be provided together");
+  }
+  if (updateSpecJsonRaw !== null && form === null) {
+    throw new Error("--update-spec-json requires --form and --spec-json");
+  }
+  if ((refForm !== null) !== (refSpecJsonRaw !== null)) {
+    throw new Error("--ref-form and --ref-spec-json must be provided together");
+  }
+
+  let fixtures = null;
+  const ensureFixtures = () => {
+    if (!fixtures) fixtures = {};
+    return fixtures;
+  };
+
+  if (form !== null) {
+    if (!isExactUrl(form)) {
+      throw new Error(`--form must be a valid ExactUrl (https://...): ${form}`);
+    }
+    const f = ensureFixtures();
+    f.form = form;
+    f.createSpec = parseJsonObjectFlag("--spec-json", specJsonRaw);
+    if (updateSpecJsonRaw !== null) {
+      f.updateSpec = parseJsonObjectFlag("--update-spec-json", updateSpecJsonRaw);
+    }
+  }
+
+  if (offeringId !== null) {
+    if (!isIdentifier(offeringId)) {
+      throw new Error(`--offering-id must be a valid Identifier: ${offeringId}`);
+    }
+    ensureFixtures().offeringId = offeringId;
+  }
+
+  if (refForm !== null) {
+    if (!isExactUrl(refForm)) {
+      throw new Error(`--ref-form must be a valid ExactUrl (https://...): ${refForm}`);
+    }
+    const refSpec = parseJsonObjectFlag("--ref-spec-json", refSpecJsonRaw);
+    if (!hasTargetUidPlaceholder(refSpec)) {
+      throw new Error(`--ref-spec-json must include the ${TARGET_UID_PLACEHOLDER} placeholder`);
+    }
+    const f = ensureFixtures();
+    f.refForm = refForm;
+    f.refSpec = refSpec;
+  }
+
+  return {
+    help: false,
+    runSettlement: flags.has("--settlement"),
+    json: flags.has("--json"),
+    options: {
+      origin,
+      token: values.get("--token") ?? null,
+      secondaryToken: values.get("--secondary-token") ?? null,
+      readOnlyToken: values.get("--read-only-token") ?? null,
+      disposable: flags.has("--disposable"),
+      allowLocalHttp: flags.has("--allow-local-http"),
+      ...(fixtures ? { fixtures } : {}),
+    },
+  };
+}
+
+if (import.meta.main) {
+  let parsed;
+  try {
+    parsed = parseProbeCliArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`probe: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(PROBE_CLI_USAGE);
+    process.exit(2);
+  }
+  if (parsed.help) {
+    console.log(parsed.usage);
+    process.exit(0);
+  }
+
+  const coreReport = await runCoreConformance(parsed.options);
+  const settlementReport = parsed.runSettlement ? await runSettlementConformance(parsed.options) : null;
   const ok = coreReport.ok && (!settlementReport || settlementReport.ok);
 
-  if (hasFlag("--json")) {
+  if (parsed.json) {
     console.log(JSON.stringify({ ok, core: coreReport, settlement: settlementReport }, null, 2));
   } else {
     console.log(

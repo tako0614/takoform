@@ -10,9 +10,11 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ReferenceHostHarness, startReferenceHost, stopAllHosts } from "./harness.mjs";
 import {
   CORE_REQUIREMENT_IDS,
@@ -22,6 +24,7 @@ import {
   FORM_NOTE,
   PROBLEM_PREFIX,
   SETTLEMENT_REQUIREMENT_IDS,
+  TARGET_UID_PLACEHOLDER,
   assertAllowanceInvariants,
   assertBillingSummaryInvariants,
   assertFormSupportInvariants,
@@ -48,12 +51,14 @@ import {
   isTimestamp,
   isVerificationUrl,
   parseDecimal,
+  parseProbeCliArgs,
   pickMethodAmount,
   pickWindowSeconds,
   rawHttpRequest,
   redactSecrets,
   runCoreConformance,
   runSettlementConformance,
+  substituteTargetUid,
 } from "./probe.mjs";
 
 const TOK_A = "tok-a";
@@ -1895,6 +1900,474 @@ describe("Probe Self-Verification", () => {
       expect(settDiscCheck?.error).toContain("takoform.com/v1");
     } finally {
       await v2Mock.close();
+    }
+  });
+
+  test("[CORE-RES-01][CORE-RES-05][CORE-REF-01][SETT-OFF-01] Probe CLI parses --form/--spec-json/--update-spec-json/--offering-id/--ref-form/--ref-spec-json and executes end-to-end against custom Host catalogs", async () => {
+    const dbFormUrl = "https://forms.custom.example/database/1.0.0";
+    const workerFormUrl = "https://forms.custom.example/worker/1.0.0";
+
+    // Unit-test CLI parser & __TARGET_UID__ substitution
+    const parsed = parseProbeCliArgs([
+      "--origin",
+      "https://host.example",
+      "--token=tok-1",
+      "--form",
+      dbFormUrl,
+      "--spec-json",
+      '{"tier":"small"}',
+      "--update-spec-json",
+      '{"tier":"medium"}',
+      "--offering-id",
+      "db-pinned",
+      "--ref-form",
+      workerFormUrl,
+      "--ref-spec-json",
+      '{"db":{"resourceUid":"__TARGET_UID__"},"name":"edge"}',
+      "--disposable",
+      "--json",
+    ]);
+    expect(parsed.help).toBe(false);
+    expect(parsed.json).toBe(true);
+    expect(parsed.runSettlement).toBe(false);
+    expect(parsed.options.origin).toBe("https://host.example");
+    expect(parsed.options.token).toBe("tok-1");
+    expect(parsed.options.disposable).toBe(true);
+    expect(parsed.options.fixtures).toEqual({
+      form: dbFormUrl,
+      createSpec: { tier: "small" },
+      updateSpec: { tier: "medium" },
+      offeringId: "db-pinned",
+      refForm: workerFormUrl,
+      refSpec: { db: { resourceUid: TARGET_UID_PLACEHOLDER }, name: "edge" },
+    });
+    expect(substituteTargetUid(parsed.options.fixtures.refSpec, "res-42")).toEqual({
+      db: { resourceUid: "res-42" },
+      name: "edge",
+    });
+
+    // Reject invalid / unpaired CLI fixture flags cleanly
+    expect(() => parseProbeCliArgs([])).toThrow(/--origin/);
+    expect(() => parseProbeCliArgs(["--origin", "https://host.example", "--form", dbFormUrl])).toThrow(/--spec-json/);
+    expect(() => parseProbeCliArgs(["--origin", "https://host.example", "--spec-json", '{"a":1}'])).toThrow(/--form/);
+    expect(() =>
+      parseProbeCliArgs(["--origin", "https://host.example", "--update-spec-json", '{"a":2}'])
+    ).toThrow(/--update-spec-json/);
+    expect(() =>
+      parseProbeCliArgs(["--origin", "https://host.example", "--form", "http://bad.example/f", "--spec-json", "{}"])
+    ).toThrow(/ExactUrl/);
+    expect(() =>
+      parseProbeCliArgs(["--origin", "https://host.example", "--form", dbFormUrl, "--spec-json", "[]"])
+    ).toThrow(/JSON object/);
+    expect(() =>
+      parseProbeCliArgs(["--origin", "https://host.example", "--offering-id", "bad/id"])
+    ).toThrow(/Identifier/);
+    expect(() =>
+      parseProbeCliArgs(["--origin", "https://host.example", "--ref-form", workerFormUrl])
+    ).toThrow(/--ref-spec-json/);
+    expect(() =>
+      parseProbeCliArgs([
+        "--origin",
+        "https://host.example",
+        "--ref-form",
+        workerFormUrl,
+        "--ref-spec-json",
+        '{"db":{"resourceUid":"hardcoded"}}',
+      ])
+    ).toThrow(/__TARGET_UID__/);
+    expect(() => parseProbeCliArgs(["--origin", "https://host.example", "--bogus-flag"])).toThrow(/Unknown/);
+
+    // End-to-end CLI execution against a local custom-catalog Host with Settlement + references
+    const resources = new Map();
+    const resourceClientRefs = new Map();
+    const operations = new Map();
+    const idemMap = new Map();
+    const usedDbOfferings = [];
+    let seq = 0;
+    const offeringsList = [
+      {
+        id: "db-alt",
+        revision: "rev-1",
+        form: dbFormUrl,
+        title: "Database Alt Free",
+        pricing: "free",
+        termsUrl: null,
+      },
+      {
+        id: "db-pinned",
+        revision: "rev-2",
+        form: dbFormUrl,
+        title: "Database Pinned Free",
+        pricing: "free",
+        termsUrl: null,
+      },
+      {
+        id: "worker-free",
+        revision: "rev-1",
+        form: workerFormUrl,
+        title: "Worker Free",
+        pricing: "free",
+        termsUrl: null,
+      },
+    ];
+
+    const cliMock = await startMockServer(({ req, res, origin, text, json }) => {
+      const u = new URL(req.url, origin);
+      const send = (status, obj, headers = {}) => {
+        if (status === 204) {
+          res.writeHead(204, { "Cache-Control": "no-store", ...headers });
+          res.end();
+          return;
+        }
+        res.writeHead(status, {
+          "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+          "Cache-Control": "no-store",
+          ...headers,
+        });
+        res.end(JSON.stringify(obj));
+      };
+
+      const expectedHost = new URL(origin).host;
+      if (req.headers.host !== expectedHost) {
+        return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad Host", status: 400 });
+      }
+      const rawOrigins = [];
+      const rawFetchSites = [];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i].toLowerCase();
+        if (k === "origin") rawOrigins.push(req.rawHeaders[i + 1]);
+        if (k === "sec-fetch-site") rawFetchSites.push(req.rawHeaders[i + 1]);
+      }
+      if (
+        rawOrigins.length > 1 ||
+        (rawOrigins.length === 1 && (rawOrigins[0].includes(",") || rawOrigins[0] !== origin)) ||
+        rawFetchSites.length > 1 ||
+        (rawFetchSites.length === 1 && rawFetchSites[0] === "cross-site")
+      ) {
+        return send(403, { type: `${PROBLEM_PREFIX}forbidden`, title: "Forbidden", status: 403 });
+      }
+
+      if (u.pathname === "/.well-known/takoform") {
+        if (req.method !== "GET") {
+          return send(405, { type: "about:blank", title: "Method Not Allowed", status: 405 }, { Allow: "GET" });
+        }
+        return send(200, {
+          api: "takoform.com/v1",
+          baseUrl: `${origin}/takoform/v1`,
+          authentication: { schemes: [] },
+          publicForms: true,
+          login: false,
+          privateInputs: false,
+          extensions: {},
+          limits: { maxRequestBytes: 65536, maxPageSize: 50, replayWindowSeconds: 86400 },
+          settlement: {
+            publicOfferings: true,
+            taxMode: "exclusive",
+            termsUrl: "https://terms.custom.example/v1",
+            reconcileLimitSeconds: 600,
+            usageDelayLimitSeconds: 300,
+            paymentMethods: [],
+          },
+        });
+      }
+
+      if (req.method === "GET" && u.pathname === "/takoform/v1/forms") {
+        if (
+          u.searchParams.get("form") === "not-an-exact-url" ||
+          u.searchParams.get("interface") === "not-an-exact-url" ||
+          u.searchParams.get("limit") === "0" ||
+          u.searchParams.get("limit") === "51" ||
+          u.searchParams.has("cursor")
+        ) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        let items = [
+          { form: dbFormUrl, update: true, privateInputs: false, interfaces: [] },
+          { form: workerFormUrl, update: true, privateInputs: false, interfaces: [] },
+        ];
+        if (u.searchParams.has("form")) items = items.filter((f) => f.form === u.searchParams.get("form"));
+        return send(200, { items, nextCursor: null });
+      }
+
+      if (req.method === "GET" && u.pathname === "/takoform/v1/offerings") {
+        return send(200, { items: offeringsList, nextCursor: null });
+      }
+
+      if (req.method === "GET" && u.pathname === "/takoform/v1/me") {
+        return send(200, { principal: "local", label: "Local", actor: null, sessionId: null });
+      }
+
+      if (req.method === "POST" && u.pathname === "/takoform/v1/resources") {
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (!ct.startsWith("application/json")) {
+          return send(415, { type: "about:blank", title: "Unsupported Media Type", status: 415 });
+        }
+        if (Buffer.byteLength(text, "utf8") > 65536) {
+          return send(413, { type: "about:blank", title: "Content Too Large", status: 413 });
+        }
+        if (json === null || typeof json !== "object" || Array.isArray(json)) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad JSON", status: 400 });
+        }
+        const allowedKeys = new Set(["form", "name", "clientReference", "spec", "privateInputs", "extensions", "settlement"]);
+        if (Object.keys(json).some((k) => !allowedKeys.has(k))) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Unknown field", status: 400 });
+        }
+        const key = req.headers["idempotency-key"];
+        if (!key || key.length < 16 || key.includes('"')) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad key", status: 400 });
+        }
+        if (json.form !== dbFormUrl && json.form !== workerFormUrl) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Unknown form", status: 422 });
+        }
+        if (json.clientReference && json.clientReference.length > 128) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Long ref", status: 400 });
+        }
+        if (json.extensions || json.privateInputs) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Unsupported", status: 422 });
+        }
+        if (idemMap.has(key)) {
+          const prev = idemMap.get(key);
+          if (prev.body !== text) {
+            return send(409, {
+              type: `${PROBLEM_PREFIX}idempotency-conflict`,
+              title: "Conflict",
+              status: 409,
+              operationId: prev.op.id,
+            });
+          }
+          return send(200, prev.op);
+        }
+        const off = offeringsList.find(
+          (o) => o.id === json.settlement?.offering?.id && o.revision === json.settlement?.offering?.revision && o.form === json.form
+        );
+        if (!off) {
+          return send(422, { type: `${PROBLEM_PREFIX}invalid-spec`, title: "Bad offering", status: 422 });
+        }
+        let targetRefUid = null;
+        if (json.form === workerFormUrl) {
+          targetRefUid = json.spec?.db?.resourceUid ?? null;
+          if (!targetRefUid || !resources.has(targetRefUid)) {
+            return send(422, { type: `${PROBLEM_PREFIX}reference-not-found`, title: "Missing target", status: 422 });
+          }
+        }
+        if ([...resources.values()].some((r) => r.name === json.name)) {
+          return send(409, { type: `${PROBLEM_PREFIX}name-conflict`, title: "Dup name", status: 409 });
+        }
+        if (json.form === dbFormUrl) usedDbOfferings.push(off.id);
+        seq++;
+        const now = `2026-12-05T04:00:${String(seq).padStart(2, "0")}Z`;
+        const uid = `r-${String(seq).padStart(4, "0")}`;
+        const op = {
+          id: `op-${String(seq).padStart(4, "0")}`,
+          resourceUid: uid,
+          action: "create",
+          generation: 1,
+          status: "succeeded",
+          reconciling: false,
+          effect: "complete",
+          createdAt: now,
+          updatedAt: now,
+        };
+        const r = {
+          uid,
+          form: json.form,
+          name: json.name,
+          clientReference: json.clientReference ?? null,
+          generation: 1,
+          confirmed: { generation: 1, spec: json.spec },
+          observedAt: now,
+          phase: "idle",
+          spec: json.spec,
+          observed: json.spec,
+          output: {},
+          lastOperation: op.id,
+          lastError: null,
+          createdAt: now,
+          settlement: {
+            offering: { id: off.id, revision: off.revision },
+            allowanceId: null,
+            exitGraceSeconds: 86400,
+            exitDeadline: null,
+            paused: false,
+          },
+          _refUid: targetRefUid,
+        };
+        resources.set(uid, r);
+        resourceClientRefs.set(uid, r.clientReference);
+        operations.set(op.id, op);
+        idemMap.set(key, { body: text, op });
+        return send(200, op);
+      }
+
+      if (req.method === "GET" && u.pathname === "/takoform/v1/resources") {
+        if (
+          text.length > 0 ||
+          u.searchParams.has("unknownFilter") ||
+          u.searchParams.getAll("limit").length > 1 ||
+          u.searchParams.get("phase") === "bogus" ||
+          (u.searchParams.get("name") || "").includes("/") ||
+          (u.searchParams.get("references") || "").includes("/")
+        ) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad", status: 400 });
+        }
+        let items = [...resources.values()].sort((a, b) => compareCodePoint(a.uid, b.uid));
+        if (u.searchParams.has("name")) items = items.filter((r) => r.name === u.searchParams.get("name"));
+        if (u.searchParams.has("form")) items = items.filter((r) => r.form === u.searchParams.get("form"));
+        if (u.searchParams.has("phase")) items = items.filter((r) => r.phase === u.searchParams.get("phase"));
+        if (u.searchParams.has("clientReference")) {
+          items = items.filter((r) => r.clientReference === u.searchParams.get("clientReference"));
+        }
+        if (u.searchParams.has("references")) {
+          items = items.filter((r) => r._refUid === u.searchParams.get("references"));
+        }
+        return send(200, {
+          items: items.map(({ _refUid, ...pub }) => pub),
+          nextCursor: null,
+        });
+      }
+
+      if (u.pathname.startsWith("/takoform/v1/resources/")) {
+        const rawResPath = req.url.split("?")[0];
+        if (rawResPath.includes("%2F") || rawResPath.includes("/..") || rawResPath.includes("%ZZ")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad path", status: 400 });
+        }
+        const uid = u.pathname.slice("/takoform/v1/resources/".length);
+        const r = resources.get(uid);
+        if (!r) return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing", status: 404 });
+        if (req.method === "GET") {
+          if (u.searchParams.has("refresh") && !["true", "false"].includes(u.searchParams.get("refresh"))) {
+            return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad refresh", status: 400 });
+          }
+          const { _refUid, ...pub } = r;
+          return send(200, pub);
+        }
+        const genH = req.headers["expected-generation"];
+        if (!genH || !/^[1-9][0-9]*$/.test(genH)) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad gen", status: 400 });
+        }
+        if (Number(genH) !== r.generation) {
+          return send(412, { type: `${PROBLEM_PREFIX}generation-mismatch`, title: "Mismatch", status: 412 });
+        }
+        if (req.method === "PUT") {
+          if (!json.force && JSON.stringify(json.spec) === JSON.stringify(r.spec)) {
+            return send(204);
+          }
+          seq++;
+          const now = `2026-12-05T04:00:${String(seq).padStart(2, "0")}Z`;
+          r.generation++;
+          r.spec = json.spec;
+          r.confirmed = { generation: r.generation, spec: json.spec };
+          r.observed = json.spec;
+          const op = {
+            id: `op-${String(seq).padStart(4, "0")}`,
+            resourceUid: uid,
+            action: "update",
+            generation: r.generation,
+            status: "succeeded",
+            reconciling: false,
+            effect: "complete",
+            createdAt: now,
+            updatedAt: now,
+          };
+          r.lastOperation = op.id;
+          operations.set(op.id, op);
+          return send(200, op);
+        }
+        if (req.method === "DELETE") {
+          if (text.length > 0) return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Body", status: 400 });
+          if ([...resources.values()].some((other) => other._refUid === uid)) {
+            return send(409, { type: `${PROBLEM_PREFIX}dependency-conflict`, title: "Referenced", status: 409 });
+          }
+          seq++;
+          const now = `2026-12-05T04:00:${String(seq).padStart(2, "0")}Z`;
+          const op = {
+            id: `op-${String(seq).padStart(4, "0")}`,
+            resourceUid: uid,
+            action: "delete",
+            generation: r.generation + 1,
+            status: "succeeded",
+            reconciling: false,
+            effect: "complete",
+            createdAt: now,
+            updatedAt: now,
+          };
+          resources.delete(uid);
+          operations.set(op.id, op);
+          return send(200, op);
+        }
+      }
+
+      if (req.method === "GET" && u.pathname === "/takoform/v1/operations") {
+        if (u.searchParams.get("status") === "bogus" || (u.searchParams.get("resourceUid") || "").includes("/")) {
+          return send(400, { type: `${PROBLEM_PREFIX}invalid-request`, title: "Bad query", status: 400 });
+        }
+        let items = [...operations.values()].sort((a, b) =>
+          a.createdAt === b.createdAt ? compareCodePoint(b.id, a.id) : a.createdAt < b.createdAt ? 1 : -1
+        );
+        if (u.searchParams.has("resourceUid")) items = items.filter((o) => o.resourceUid === u.searchParams.get("resourceUid"));
+        if (u.searchParams.has("clientReference")) {
+          items = items.filter((o) => resourceClientRefs.get(o.resourceUid) === u.searchParams.get("clientReference"));
+        }
+        return send(200, { items, nextCursor: null });
+      }
+
+      if (req.method === "GET" && u.pathname.startsWith("/takoform/v1/operations/")) {
+        const op = operations.get(u.pathname.slice("/takoform/v1/operations/".length));
+        return op ? send(200, op) : send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Missing", status: 404 });
+      }
+
+      return send(404, { type: `${PROBLEM_PREFIX}not-found`, title: "Not found", status: 404 });
+    });
+
+    try {
+      const probePath = fileURLToPath(new URL("./probe.mjs", import.meta.url));
+      const cliResult = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            probePath,
+            "--origin",
+            cliMock.origin,
+            "--form",
+            dbFormUrl,
+            "--spec-json",
+            '{"tier":"small"}',
+            "--update-spec-json",
+            '{"tier":"medium"}',
+            "--offering-id",
+            "db-pinned",
+            "--ref-form",
+            workerFormUrl,
+            "--ref-spec-json",
+            '{"db":{"resourceUid":"__TARGET_UID__"}}',
+            "--disposable",
+            "--allow-local-http",
+            "--json",
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] }
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+
+      expect(cliResult.code, `probe CLI stderr: ${cliResult.stderr}\nstdout: ${cliResult.stdout}`).toBe(0);
+      const report = JSON.parse(cliResult.stdout);
+      expect(report.ok).toBe(true);
+      expect(report.core.failed).toBe(0);
+      expect(report.core.cleanupFailures).toEqual([]);
+      expect(report.core.results.find((r) => r.id === "resource-create-read-refresh-list")?.status).toBe("pass");
+      expect(report.core.results.find((r) => r.id === "resource-update-noop-and-force")?.status).toBe("pass");
+      expect(report.core.results.find((r) => r.id === "references-and-dependency-conflict")?.status).toBe("pass");
+      expect(report.core.results.find((r) => r.id === "resource-delete-and-operation-discovery")?.status).toBe("pass");
+      expect(report.core.requirements.executed).toContain("CORE-REF-01");
+      expect(usedDbOfferings.length).toBeGreaterThan(0);
+      expect(usedDbOfferings.every((id) => id === "db-pinned")).toBe(true);
+    } finally {
+      await cliMock.close();
     }
   });
 });

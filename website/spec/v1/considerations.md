@@ -101,6 +101,27 @@ internal key version alongside each digest lets Operators rotate keys cleanly
 without invalidating in-flight or retained idempotency records; destroying a
 compromised key intentionally fails verification with `409 idempotency-conflict`.
 
+### 1.5 Browser confirmation and hosted redirects
+
+- **Same-origin form `POST` and `Referrer-Policy`**: Under the Fetch Standard,
+  serving `Referrer-Policy: no-referrer` on a direct-login confirmation page
+  causes browsers to transmit `Origin: null` rather than the page's origin on
+  same-origin HTML form submissions. Hosts should serve
+  `Referrer-Policy: same-origin` on browser confirmation pages (preserving
+  cross-origin referrer privacy while transmitting the exact `Origin` on
+  same-origin `POST`s) and, if accepting `Origin: null` for privacy-hardened
+  user agents, must require `Sec-Fetch-Site: same-origin` plus a session-bound
+  CSRF token.
+- **Cross-site return navigations and CSP `form-action`**: After external
+  identity or hosted payment redirects (`verificationUrl` or `nextAction`),
+  browsers retain `Sec-Fetch-Site: cross-site` or `same-site` on the landing
+  `GET` navigation. Hosts should allow safe, side-effect-free top-level document
+  `GET` navigations (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`)
+  while rejecting cross-site `POST`s and never performing financial mutations on
+  `GET`; when a browser form `POST` redirects to an external hosted payment URL,
+  CSP `form-action` must allow that exact payment origin (or present an explicit
+  confirmation link).
+
 ## 2. Privacy considerations
 
 This section is informative.

@@ -27,6 +27,14 @@ bun conformance/v1/probe.mjs --origin https://host.example --token <token> --set
 
 # Run mutating checks against a disposable test Host
 bun conformance/v1/probe.mjs --origin http://127.0.0.1:8701 --token tok-a --secondary-token tok-b --read-only-token tok-ro --settlement --disposable --allow-local-http
+
+# Run mutating checks against a Host with custom Forms, Offerings, and references
+bun conformance/v1/probe.mjs --origin https://host.example --token <token> --disposable \
+  --form https://forms.example/database/1.0.0 --spec-json '{"tier":"small"}' \
+  --update-spec-json '{"tier":"medium"}' --offering-id db-free \
+  --ref-form https://forms.example/worker/1.0.0 --ref-spec-json '{"db":{"resourceUid":"__TARGET_UID__"}}'
 ```
 
 Mutating checks in `probe.mjs` (including `/login*` probes and `POST`/`PUT`/`DELETE` framing checks) are strictly gated behind `--disposable` (`disposable: true`). Without `--disposable`, the probe sends **only `GET` requests** and reports skipped requirement IDs in `requirements.untested`.
+
+For Hosts whose catalog does not advertise the built-in reference Forms, pass `--form <exactUrl>` with `--spec-json <json>` (plus optional `--update-spec-json <json>` and `--offering-id <id>`). Pass `--ref-form <exactUrl>` with `--ref-spec-json <json>` containing the `__TARGET_UID__` placeholder to exercise `references-and-dependency-conflict` against custom referencing Forms.
